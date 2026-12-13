@@ -1,6 +1,6 @@
 create table public.learned_aliases (
   id bigint generated always as identity primary key,
-  word text not null check (char_length(btrim(word)) between 1 and 120),
+  word text not null check (char_length(btrim(word)) between 1 and 120 and word ~ '\S'),
   sku text not null references public.products(sku),
   customer_id uuid references public.customers(id) on delete cascade,
   source text not null check (source in ('buyer', 'auto', 'staff')),
@@ -24,8 +24,8 @@ create table public.word_log (
   message_id uuid references public.messages(id) on delete set null,
   customer_id uuid not null references public.customers(id) on delete cascade,
   order_id uuid references public.orders(id) on delete set null,
-  word text not null check (char_length(btrim(word)) between 1 and 120),
-  quantity numeric(10,2) check (quantity is null or quantity > 0),
+  word text not null check (char_length(btrim(word)) between 1 and 120 and word ~ '\S'),
+  quantity numeric(10,2) check (quantity is null or (quantity > 0 and quantity < 'Infinity'::numeric)),
   question_kind text not null check (question_kind in ('did_you_mean', 'not_sold', 'general_word')),
   offered_skus text[] not null default '{}' check (cardinality(offered_skus) <= 3),
   chosen_sku text references public.products(sku),
@@ -66,12 +66,13 @@ grant usage, select on sequence public.word_log_id_seq to service_role;
 create or replace function public.teach_word(p_word_log_id bigint, p_sku text)
 returns text
 language plpgsql
-security definer
-set search_path = public
+security invoker
+set search_path = pg_catalog, public, pg_temp
 as $$
 declare
   v_log public.word_log%rowtype;
   v_word text;
+  v_shared_sku text;
   v_account_count bigint;
   v_sku_count bigint;
 begin
@@ -101,12 +102,30 @@ begin
     from public.learned_aliases
     where lower(btrim(word)) = v_word and customer_id is null
   ) then
+    select sku into v_shared_sku
+    from public.learned_aliases
+    where lower(btrim(word)) = v_word and customer_id is null;
+
+    if v_shared_sku = p_sku then
+      update public.word_log
+      set chosen_sku = p_sku,
+          status = 'shared'
+      where id = v_log.id;
+
+      return 'already_shared';
+    end if;
+
+    insert into public.learned_aliases (word, sku, customer_id, source)
+    values (v_word, p_sku, v_log.customer_id, 'buyer')
+    on conflict (lower(btrim(word)), customer_id) where customer_id is not null
+    do update set sku = excluded.sku, source = 'buyer';
+
     update public.word_log
     set chosen_sku = p_sku,
-        status = 'shared'
+        status = 'taught'
     where id = v_log.id;
 
-    return 'already_shared';
+    return 'conflict';
   end if;
 
   insert into public.learned_aliases (word, sku, customer_id, source)
@@ -153,7 +172,7 @@ create or replace function public.review_word(p_word_log_id bigint, p_decision t
 returns text
 language plpgsql
 security definer
-set search_path = public
+set search_path = pg_catalog, public, pg_temp
 as $$
 declare
   v_staff_id uuid := auth.uid();

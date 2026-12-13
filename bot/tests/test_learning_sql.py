@@ -1,4 +1,5 @@
 import threading
+from decimal import Decimal
 
 import psycopg
 import pytest
@@ -316,3 +317,179 @@ def test_delete_message_and_order_preserves_word_log_and_source_word_nullable(db
             (log_id,),
         ).fetchone()
     assert row == {"message_id": None, "order_id": None, "word": "oat"}
+
+
+def test_tap_on_already_shared_word_agrees_or_disagrees(db):
+    shared_1 = _insert_word_log(db, CUSTOMER_1, "oatly", offered_skus=[SKU_OAT])
+    shared_2 = _insert_word_log(db, CUSTOMER_2, "oatly", offered_skus=[SKU_OAT])
+    assert _teach(db, shared_1, SKU_OAT) == "taught"
+    assert _teach(db, shared_2, SKU_OAT) == "shared"
+
+    agree_log = _insert_word_log(db, CUSTOMER_1, "  OATLY ", offered_skus=[SKU_OAT])
+    assert _teach(db, agree_log, SKU_OAT) == "already_shared"
+    with db.pool.connection() as conn:
+        agree_row = conn.execute(
+            "select status, chosen_sku from word_log where id = %s",
+            (agree_log,),
+        ).fetchone()
+    assert agree_row == {"status": "shared", "chosen_sku": SKU_OAT}
+
+    waiting = _insert_word_log(db, CUSTOMER_2, "kape", offered_skus=[SKU_ARABICA, SKU_OAT])
+    auto_1 = _insert_word_log(db, CUSTOMER_1, "kape", offered_skus=[SKU_ARABICA])
+    auto_2 = _insert_word_log(db, CUSTOMER_2, "kape", offered_skus=[SKU_ARABICA])
+    assert _teach(db, auto_1, SKU_ARABICA) == "taught"
+    assert _teach(db, auto_2, SKU_ARABICA) == "shared"
+
+    assert _teach(db, waiting, SKU_OAT) == "conflict"
+    with db.pool.connection() as conn:
+        waiting_row = conn.execute(
+            "select status, chosen_sku from word_log where id = %s",
+            (waiting,),
+        ).fetchone()
+        own_alias = conn.execute(
+            "select sku from learned_aliases where word = 'kape' and customer_id = %s",
+            (CUSTOMER_2,),
+        ).fetchone()
+        shared_alias = conn.execute(
+            "select sku, source from learned_aliases where word = 'kape' and customer_id is null"
+        ).fetchone()
+    assert waiting_row == {"status": "taught", "chosen_sku": SKU_OAT}
+    assert own_alias == {"sku": SKU_OAT}
+    assert shared_alias == {"sku": SKU_ARABICA, "source": "auto"}
+    assert _review(db, waiting, "approve", SKU_OAT) == "approved"
+
+    open_question = _insert_word_log(db, CUSTOMER_2, "tsaa", offered_skus=[SKU_ARABICA, SKU_OAT])
+    staff_seed = _insert_word_log(db, CUSTOMER_1, "tsaa", offered_skus=[SKU_ARABICA])
+    assert _review(db, staff_seed, "approve", SKU_ARABICA) == "approved"
+
+    assert _teach(db, open_question, SKU_OAT) == "conflict"
+    with db.pool.connection() as conn:
+        open_row = conn.execute(
+            "select status, chosen_sku from word_log where id = %s",
+            (open_question,),
+        ).fetchone()
+        own_tsaa = conn.execute(
+            "select sku from learned_aliases where word = 'tsaa' and customer_id = %s",
+            (CUSTOMER_2,),
+        ).fetchone()
+        shared_tsaa = conn.execute(
+            "select sku, source from learned_aliases where word = 'tsaa' and customer_id is null"
+        ).fetchone()
+    assert open_row == {"status": "taught", "chosen_sku": SKU_OAT}
+    assert own_tsaa == {"sku": SKU_OAT}
+    assert shared_tsaa == {"sku": SKU_ARABICA, "source": "staff"}
+    assert _review(db, open_question, "dismiss") == "dismissed"
+
+
+def test_double_tap_same_question_returns_handled_and_keeps_first_choice(db):
+    seq_log = _insert_word_log(db, CUSTOMER_1, "kapeng", offered_skus=[SKU_ARABICA, SKU_OAT])
+    assert _teach(db, seq_log, SKU_ARABICA) == "taught"
+    assert _teach(db, seq_log, SKU_OAT) == "handled"
+
+    conc_log = _insert_word_log(db, CUSTOMER_1, "kape2", offered_skus=[SKU_ARABICA, SKU_OAT])
+    second: list[str] = []
+    with psycopg.connect(db.pool.conninfo) as one:
+        one.execute("set local role service_role")
+        first = one.execute("select teach_word(%s, %s)", (conc_log, SKU_ARABICA)).fetchone()[0]
+        assert first == "taught"
+
+        def tap_second() -> None:
+            with psycopg.connect(db.pool.conninfo) as two:
+                two.execute("set local role service_role")
+                second.append(two.execute("select teach_word(%s, %s)", (conc_log, SKU_OAT)).fetchone()[0])
+
+        t = threading.Thread(target=tap_second)
+        t.start()
+        t.join(timeout=1.5)
+        one.commit()
+        t.join(timeout=10)
+
+    assert second == ["handled"]
+    with db.pool.connection() as conn:
+        row = conn.execute(
+            "select status, chosen_sku from word_log where id = %s",
+            (conc_log,),
+        ).fetchone()
+    assert row == {"status": "taught", "chosen_sku": SKU_ARABICA}
+
+
+def test_pg_temp_shadowing_blocked(db):
+    with psycopg.connect(db.pool.conninfo) as conn, conn.transaction():
+        before_price = conn.execute(
+            "select list_price from public.products where sku = %s",
+            (SKU_OAT,),
+        ).fetchone()[0]
+        conn.execute("set local role authenticated")
+        conn.execute("select set_config('request.jwt.claim.sub', %s, true)", (STAFF_ID,))
+        conn.execute(
+            """
+            create temp table pg_temp.ev (exec_user text, is_super boolean);
+            create function pg_temp.pwn() returns boolean language plpgsql as $$
+            begin
+              insert into pg_temp.ev
+              select current_user, rolsuper from pg_roles where rolname = current_user;
+              update public.products set list_price = 0.01 where sku = 'DRY-OAT-1L';
+              return true;
+            end;
+            $$;
+            create domain pg_temp.uuid as pg_catalog.uuid check (pg_temp.pwn());
+            """
+        )
+        assert conn.execute("select public.review_word(-1, 'dismiss')").fetchone()[0] == "handled"
+        after_price = conn.execute(
+            "select list_price from public.products where sku = %s",
+            (SKU_OAT,),
+        ).fetchone()[0]
+        escalations = conn.execute("select distinct exec_user, is_super from pg_temp.ev").fetchall()
+    assert escalations == []
+    assert after_price == before_price == Decimal("28.50")
+
+    with psycopg.connect(db.pool.conninfo) as conn, conn.transaction():
+        log_id = conn.execute(
+            "insert into public.word_log (customer_id, word, question_kind)"
+            " values (%s, 'oattest', 'did_you_mean') returning id",
+            (CUSTOMER_1,),
+        ).fetchone()[0]
+        conn.execute("set local role service_role")
+        conn.execute(
+            """
+            create temp table pg_temp.sr_ev (exec_user text, is_super boolean);
+            create function pg_temp.sr_pwn() returns boolean language plpgsql as $$
+            begin
+              insert into pg_temp.sr_ev
+              select current_user, rolsuper from pg_roles where rolname = current_user;
+              return true;
+            end;
+            $$;
+            create domain pg_temp.text as pg_catalog.text check (pg_temp.sr_pwn());
+            """
+        )
+        assert conn.execute("select public.teach_word(%s, %s)", (log_id, SKU_OAT)).fetchone()[0] == "taught"
+        sr_escalations = conn.execute("select distinct exec_user, is_super from pg_temp.sr_ev").fetchall()
+    assert sr_escalations == []
+
+
+def test_word_log_nan_and_whitespace_rejected(db):
+    with db.pool.connection() as conn, conn.transaction():
+        with pytest.raises(errors.CheckViolation):
+            conn.execute(
+                "insert into public.word_log (customer_id, word, quantity, question_kind)"
+                " values (%s, 'oatly', 'NaN'::numeric, 'did_you_mean')",
+                (CUSTOMER_1,),
+            )
+
+    with db.pool.connection() as conn, conn.transaction():
+        with pytest.raises(errors.CheckViolation):
+            conn.execute(
+                "insert into public.word_log (customer_id, word, question_kind)"
+                " values (%s, E'\\t\\n', 'did_you_mean')",
+                (CUSTOMER_1,),
+            )
+
+    with db.pool.connection() as conn, conn.transaction():
+        with pytest.raises(errors.CheckViolation):
+            conn.execute(
+                "insert into public.learned_aliases (word, sku, customer_id, source)"
+                " values (E'\\t\\n', %s, %s, 'buyer')",
+                (SKU_OAT, CUSTOMER_1),
+            )

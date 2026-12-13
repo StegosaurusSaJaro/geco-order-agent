@@ -56,6 +56,33 @@ begin
         null;
     end;
 
+    begin
+      insert into word_log (customer_id, word, quantity, question_kind)
+      values (v_customer_1, 'oat', 'NaN'::numeric, 'did_you_mean');
+      raise exception 'Expected check_violation when quantity is NaN';
+    exception
+      when check_violation then
+        null;
+    end;
+
+    begin
+      insert into word_log (customer_id, word, question_kind)
+      values (v_customer_1, E'\t\n', 'did_you_mean');
+      raise exception 'Expected check_violation when word_log.word is whitespace only';
+    exception
+      when check_violation then
+        null;
+    end;
+
+    begin
+      insert into learned_aliases (word, sku, customer_id, source)
+      values (E'\t\n', v_sku_1, v_customer_1, 'buyer');
+      raise exception 'Expected check_violation when learned_aliases.word is whitespace only';
+    exception
+      when check_violation then
+        null;
+    end;
+
     insert into messages (conversation_id, direction, author, kind, body)
     values (v_conv_1, 'in', 'customer', 'text', '2 oatmilk pls')
     returning id into v_msg_id;
