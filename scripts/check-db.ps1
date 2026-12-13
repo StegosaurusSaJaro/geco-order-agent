@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Stop'
 
-$pgBin = 'C:\Program Files\PostgreSQL\18\bin'
+$pgBin = if ($env:PG_BIN) { $env:PG_BIN } else { 'C:\Program Files\PostgreSQL\18\bin' }
 $initdb = Join-Path $pgBin 'initdb.exe'
 $pgCtl = Join-Path $pgBin 'pg_ctl.exe'
 $psql = Join-Path $pgBin 'psql.exe'
