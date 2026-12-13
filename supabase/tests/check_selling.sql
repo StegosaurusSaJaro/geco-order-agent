@@ -156,6 +156,105 @@ begin
       reset role;
     end loop;
 
+    update products set cost = 66.67 where sku = v_sku;
+    update tier_prices set unit_price = 100.00 where sku = v_sku;
+
+    set local role authenticated;
+    perform set_config('request.jwt.claim.sub', v_staff_id::text, true);
+
+    begin
+      perform save_offer(v_sku, 30.005, '2026-12-15T00:00:00Z', '2026-12-22T00:00:00Z', 0);
+      raise exception 'Expected save_offer to refuse 30.005 when rounded percent 30.01 breaches floor';
+    exception
+      when invalid_parameter_value then
+        null;
+    end;
+
+    begin
+      perform save_offer(v_sku, 0.004, '2026-12-15T00:00:00Z', '2026-12-22T00:00:00Z', 0);
+      raise exception 'Expected save_offer to refuse 0.004 rounding to 0.00';
+    exception
+      when invalid_parameter_value then
+        null;
+    end;
+
+    begin
+      perform save_offer(v_sku, 99.996, '2026-12-15T00:00:00Z', '2026-12-22T00:00:00Z', 0);
+      raise exception 'Expected save_offer to refuse 99.996 rounding to 100.00';
+    exception
+      when invalid_parameter_value then
+        null;
+    end;
+
+    reset role;
+
+    update products set cost = 10.00 where sku = v_sku;
+    update tier_prices set unit_price = 15.00 where sku = v_sku;
+
+    set local role authenticated;
+    perform set_config('request.jwt.claim.sub', v_staff_id::text, true);
+    v_offer_id := save_offer(v_sku, 30.03, '2026-12-15T00:00:00Z', '2026-12-22T00:00:00Z', 0);
+    if v_offer_id is null then
+      raise exception 'Expected save_offer to round offer price 10.4955 to nearest cent 10.50';
+    end if;
+    reset role;
+
+    update products set cost = 10.01 where sku = v_sku;
+    update tier_prices set unit_price = 15.01 where sku = v_sku;
+
+    set local role authenticated;
+    perform set_config('request.jwt.claim.sub', v_staff_id::text, true);
+    begin
+      perform save_offer(v_sku, 30.00, '2026-12-15T00:00:00Z', '2026-12-22T00:00:00Z', 0);
+      raise exception 'Expected save_offer to round floor up to cent and refuse 10.51 < 10.5105';
+    exception
+      when invalid_parameter_value then
+        null;
+    end;
+    reset role;
+
+    update tier_prices set unit_price = 15.03 where sku = v_sku;
+
+    set local role authenticated;
+    perform set_config('request.jwt.claim.sub', v_staff_id::text, true);
+    v_offer_id := save_offer(v_sku, 30.00, '2026-12-15T00:00:00Z', '2026-12-22T00:00:00Z', 0);
+    if v_offer_id is null then
+      raise exception 'Expected save_offer to accept offer price 10.52 at rounded-up floor';
+    end if;
+    reset role;
+
+    delete from tier_prices where tier_id = 2 and sku = v_sku;
+
+    set local role authenticated;
+    perform set_config('request.jwt.claim.sub', v_staff_id::text, true);
+    begin
+      perform save_offer(v_sku, 10.00, '2026-12-15T00:00:00Z', '2026-12-22T00:00:00Z', 0);
+      raise exception 'Expected save_offer to refuse when a tier price is missing';
+    exception
+      when invalid_parameter_value then
+        null;
+    end;
+    reset role;
+
+    insert into tier_prices (tier_id, sku, unit_price) values (2, v_sku, 15.03);
+
+    set local role authenticated;
+    perform set_config('request.jwt.claim.sub', v_staff_id::text, true);
+    execute $q$
+      create function pg_temp.escalate(u pg_catalog.uuid) returns boolean language plpgsql as $f$
+      begin
+        raise exception 'pg_temp.escalate ran inside save_offer';
+      end;
+      $f$;
+      create domain pg_temp.uuid as pg_catalog.uuid check (pg_temp.escalate(value));
+    $q$;
+    v_offer_id := save_offer(v_sku, 10.00, '2026-12-15T00:00:00Z', '2026-12-22T00:00:00Z', 0);
+    if v_offer_id is null then
+      raise exception 'Expected save_offer to succeed while ignoring pg_temp shadowing';
+    end if;
+    execute 'drop domain pg_temp.uuid; drop function pg_temp.escalate(pg_catalog.uuid);';
+    reset role;
+
     set local role anon;
     begin
       perform save_offer(v_sku, 10.00, '2026-12-15T00:00:00Z', '2026-12-22T00:00:00Z', 0);

@@ -99,11 +99,12 @@ create or replace function public.save_offer(
 returns bigint
 language plpgsql
 security definer
-set search_path = public
+set search_path = pg_catalog, public, pg_temp
 as $$
 declare
   v_staff_id uuid := auth.uid();
   v_cost numeric(10,2);
+  v_discount_pct numeric;
   v_floor numeric(10,2);
   v_tier_count bigint;
   v_offer_id bigint;
@@ -128,7 +129,9 @@ begin
     raise exception using errcode = '22023', message = 'product cost required to save an offer';
   end if;
 
-  if p_discount_pct is null or not (p_discount_pct > 0 and p_discount_pct < 100) then
+  v_discount_pct := round(p_discount_pct, 2);
+
+  if v_discount_pct is null or not (v_discount_pct > 0 and v_discount_pct < 100) then
     raise exception using errcode = '22023', message = 'invalid discount percent';
   end if;
 
@@ -140,7 +143,7 @@ begin
     raise exception using errcode = '22023', message = 'invalid minimum completed orders';
   end if;
 
-  v_floor := round(v_cost * 1.05, 2);
+  v_floor := ceil(v_cost * 105) / 100;
 
   select count(*) into v_tier_count
   from public.tiers;
@@ -155,13 +158,13 @@ begin
     left join public.tier_prices tp
       on tp.tier_id = t.id and tp.sku = p_sku
     where tp.unit_price is null
-       or round(tp.unit_price * (1 - p_discount_pct / 100.0), 2) < v_floor
+       or round(tp.unit_price * (1 - v_discount_pct / 100.0), 2) < v_floor
   ) then
     raise exception using errcode = '22023', message = 'offer price below cost plus 5%';
   end if;
 
   insert into public.offers (sku, discount_pct, starts_at, ends_at, min_completed_orders, created_by)
-  values (p_sku, round(p_discount_pct, 2), p_starts_at, p_ends_at, p_min_completed_orders, v_staff_id)
+  values (p_sku, v_discount_pct, p_starts_at, p_ends_at, p_min_completed_orders, v_staff_id)
   returning id into v_offer_id;
 
   return v_offer_id;

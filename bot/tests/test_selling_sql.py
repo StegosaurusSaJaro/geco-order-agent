@@ -158,3 +158,104 @@ def test_events_offers_follow_ups_and_order_lines(db):
     assert scalar(db, "select count(*) from follow_ups") == 1
     assert scalar(db, "select count(*) from order_lines where offer_id is not null") == 1
     assert scalar(db, "select follow_ups_stopped_at is not null from customers where id = %s", "10000000-0000-4000-8000-000000000001") is True
+
+
+def test_offer_rounds_discount_pct_to_cents_before_checks(db):
+    with db.pool.connection() as conn:
+        with conn.transaction():
+            conn.execute("update products set cost = %s where sku = %s", (Decimal("66.67"), TEST_SKU))
+            conn.execute("update tier_prices set unit_price = %s where sku = %s", (Decimal("100.00"), TEST_SKU))
+
+        with pytest.raises(psycopg.errors.InvalidParameterValue, match="below cost plus 5%"):
+            with conn.transaction():
+                _call_save_offer(conn, TEST_SKU, Decimal("30.005"), START_AT, END_AT)
+
+        with conn.transaction():
+            conn.execute("update products set cost = %s where sku = %s", (Decimal("10.00"), TEST_SKU))
+            conn.execute("update tier_prices set unit_price = %s where sku = %s", (Decimal("23.00"), TEST_SKU))
+
+        with pytest.raises(psycopg.errors.InvalidParameterValue, match="below cost plus 5%"):
+            with conn.transaction():
+                _call_save_offer(conn, TEST_SKU, Decimal("54.369"), START_AT, END_AT)
+
+        for pct in (Decimal("0.004"), Decimal("99.996")):
+            with pytest.raises(psycopg.errors.InvalidParameterValue, match="invalid discount percent"):
+                with conn.transaction():
+                    _call_save_offer(conn, TEST_SKU, pct, START_AT, END_AT)
+
+        with conn.transaction():
+            conn.execute("update tier_prices set unit_price = %s where sku = %s", (Decimal("15.00"), TEST_SKU))
+            offer_id = _call_save_offer(conn, TEST_SKU, Decimal("29.996"), START_AT, END_AT)
+            saved_pct = conn.execute("select discount_pct from offers where id = %s", (offer_id,)).fetchone()["discount_pct"]
+        assert saved_pct == Decimal("30.00")
+
+
+def test_offer_rounds_price_to_nearest_cent_and_floor_up_to_cent(db):
+    with db.pool.connection() as conn:
+        with conn.transaction():
+            conn.execute("update products set cost = %s where sku = %s", (Decimal("10.00"), TEST_SKU))
+            conn.execute("update tier_prices set unit_price = %s where sku = %s", (Decimal("15.00"), TEST_SKU))
+            offer_id = _call_save_offer(conn, TEST_SKU, Decimal("30.03"), START_AT, END_AT)
+            assert offer_id is not None
+
+        with conn.transaction():
+            conn.execute("update products set cost = %s where sku = %s", (Decimal("10.01"), TEST_SKU))
+            conn.execute("update tier_prices set unit_price = %s where sku = %s", (Decimal("15.01"), TEST_SKU))
+
+        with pytest.raises(psycopg.errors.InvalidParameterValue, match="below cost plus 5%"):
+            with conn.transaction():
+                _call_save_offer(conn, TEST_SKU, Decimal("30.00"), START_AT, END_AT)
+
+        with conn.transaction():
+            conn.execute("update tier_prices set unit_price = %s where sku = %s", (Decimal("15.03"), TEST_SKU))
+            offer_id = _call_save_offer(conn, TEST_SKU, Decimal("30.00"), START_AT, END_AT)
+            assert offer_id is not None
+
+        with conn.transaction():
+            conn.execute("update products set cost = %s where sku = %s", (Decimal("0.09"), TEST_SKU))
+            conn.execute("update tier_prices set unit_price = %s where sku = %s", (Decimal("0.18"), TEST_SKU))
+
+        with pytest.raises(psycopg.errors.InvalidParameterValue, match="below cost plus 5%"):
+            with conn.transaction():
+                _call_save_offer(conn, TEST_SKU, Decimal("50.00"), START_AT, END_AT)
+
+
+def test_offer_missing_tier_price_refused(db):
+    with db.pool.connection() as conn:
+        with conn.transaction():
+            conn.execute("update products set cost = %s where sku = %s", (Decimal("10.00"), TEST_SKU))
+            conn.execute("delete from tier_prices where tier_id = 2 and sku = %s", (TEST_SKU,))
+
+        with pytest.raises(psycopg.errors.InvalidParameterValue, match="below cost plus 5%"):
+            with conn.transaction():
+                _call_save_offer(conn, TEST_SKU, Decimal("10.00"), START_AT, END_AT)
+
+
+def test_save_offer_ignores_pg_temp_shadowing(db):
+    with db.pool.connection() as conn:
+        with conn.transaction():
+            conn.execute("update products set cost = %s where sku = %s", (Decimal("10.00"), TEST_SKU))
+
+        with conn.transaction():
+            conn.execute("set local role authenticated")
+            conn.execute("select set_config('request.jwt.claim.sub', %s, true)", (STAFF_ID,))
+            conn.execute(
+                """
+                create function pg_temp.escalate(u pg_catalog.uuid) returns boolean language plpgsql as $$
+                begin
+                  insert into public.offers (sku, discount_pct, starts_at, ends_at)
+                  values ('DRY-OAT-1L', 99.00, '2026-12-15T00:00:00Z', '2026-12-22T00:00:00Z');
+                  return true;
+                end;
+                $$;
+                create domain pg_temp.uuid as pg_catalog.uuid check (pg_temp.escalate(value));
+                """
+            )
+            offer_id = conn.execute(
+                "select save_offer(%s, %s, %s, %s, %s)",
+                (TEST_SKU, Decimal("10.00"), START_AT, END_AT, 0),
+            ).fetchone()["save_offer"]
+            assert offer_id is not None
+
+        rows = conn.execute("select discount_pct from offers order by id").fetchall()
+        assert [r["discount_pct"] for r in rows] == [Decimal("10.00")]
