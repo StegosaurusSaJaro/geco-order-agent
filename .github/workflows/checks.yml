@@ -2,6 +2,7 @@ name: checks
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited]
     branches: [capstone, main]
   push:
     branches: [capstone, main]

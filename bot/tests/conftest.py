@@ -15,20 +15,12 @@ from geco_bot.reader import Reader
 
 REPO = Path(__file__).resolve().parents[2]
 PG_BIN = Path(os.environ.get("PG_BIN", r"C:\Program Files\PostgreSQL\18\bin"))
+MIGRATIONS = [p for p in (REPO / "supabase/migrations").iterdir() if p.is_file() and p.name.endswith(".sql")]
 SQL_FILES = [
-    "supabase/tests/stubs.sql",
-    "supabase/migrations/20261123000000_init.sql",
-    "supabase/migrations/20261124000000_staff_order_message_links.sql",
-    "supabase/migrations/20261124000100_product_stock.sql",
-    "supabase/migrations/20261125000000_review_order.sql",
-    "supabase/migrations/20261126000000_realtime.sql",
-    "supabase/migrations/20261127000000_receipts.sql",
-    "supabase/migrations/20261127000100_flagged_messages.sql",
-    "supabase/migrations/20261127000200_signups.sql",
-    "supabase/migrations/20261127000300_reject_notice.sql",
-    "supabase/migrations/20261127000400_one_open_draft.sql",
-    "supabase/seed.sql",
-    "supabase/stock.sql",
+    REPO / "supabase/tests/stubs.sql",
+    *sorted(MIGRATIONS, key=lambda p: p.name),
+    REPO / "supabase/seed.sql",
+    REPO / "supabase/stock.sql",
 ]
 TEMPLATE_DB = "geco_template"
 
@@ -52,8 +44,8 @@ def server():
     try:
         with psycopg.connect(f"{base}/postgres", autocommit=True) as conn:
             conn.execute(f"create database {TEMPLATE_DB}")
-        for rel in SQL_FILES:
-            subprocess.run([PG_BIN / "psql", f"{base}/{TEMPLATE_DB}", "-v", "ON_ERROR_STOP=1", "-q", "-f", REPO / rel],
+        for sql_file in SQL_FILES:
+            subprocess.run([PG_BIN / "psql", f"{base}/{TEMPLATE_DB}", "-v", "ON_ERROR_STOP=1", "-q", "-f", sql_file],
                            check=True, capture_output=True)
         yield base
     finally:
