@@ -32,3 +32,13 @@ Changes to row policies, grants, `security definer` functions or sign-in are Hig
 - Cite a file and line for every finding.
 - At most 3 nits per review.
 - Open the summary with the finding count, or say "nothing to fix".
+
+## When no model qualifies to verify
+
+The usual order of models is in the maintainer's own setup. Use this section only when that order leaves nobody, because each model there built the change, reported one of its findings, or is unavailable.
+
+- Verifier: Gemini 4 Hydrogen, medium effort.
+- Second opinion: Gemini 4 Neon, medium effort, even if Neon reported some of the findings.
+- Both run as fresh workers that never saw the build, and every finding they judge has a command they rerun.
+- Say in the verdict comment that this fallback was used and why.
+- If Hydrogen built the change or reported a finding in it, do not use this fallback for the verdict. Ask Ryan.
