@@ -9,9 +9,13 @@ QUESTION_KIND_MAP = {
 }
 UNIT_WORDS = {
     "btl": "BTL",
+    "btls": "BTL",
     "bottle": "BTL",
     "bottles": "BTL",
+    "bote": "BTL",
+    "botes": "BTL",
     "ctn": "CTN12",
+    "ctns": "CTN12",
     "ctn12": "CTN12",
     "carton": "CTN12",
     "cartons": "CTN12",
@@ -19,6 +23,7 @@ UNIT_WORDS = {
     "bags": "BAG1KG",
     "bag1kg": "BAG1KG",
     "kg": "BAG1KG",
+    "kgs": "BAG1KG",
     "sack": "SACK5KG",
     "sacks": "SACK5KG",
     "sack5kg": "SACK5KG",
@@ -31,6 +36,14 @@ UNIT_WORDS = {
     "case": "CASE6",
     "cases": "CASE6",
     "case6": "CASE6",
+    "box": "BOX",
+    "boxes": "BOX",
+    "kahon": "BOX",
+    "kahons": "BOX",
+    "pc": "PC",
+    "pcs": "PC",
+    "piece": "PC",
+    "pieces": "PC",
 }
 
 
@@ -68,7 +81,7 @@ def _buyer_named_different_unit(raw_text: str, product_words: str, catalog_unit:
     words = normalize_word(product_words)
     if words and words in text:
         text = text.replace(words, " ", 1)
-    tokens = re.findall(r"[a-z0-9]+", text)
+    tokens = [t.lstrip("0123456789") for t in re.findall(r"[a-z0-9]+", text)]
     return any(UNIT_WORDS[t] != catalog_unit for t in tokens if t in UNIT_WORDS)
 
 
@@ -94,7 +107,7 @@ def resolve_line(
             updates["suggestions"] = []
             if catalog_by_sku is not None:
                 catalog_unit = catalog_by_sku[matched_sku]["unit_code"]
-                if line.unit == NO_MATCH or not _buyer_named_different_unit(
+                if not _buyer_named_different_unit(
                     getattr(line, "raw_text", ""),
                     getattr(line, "product_words", ""),
                     catalog_unit,
