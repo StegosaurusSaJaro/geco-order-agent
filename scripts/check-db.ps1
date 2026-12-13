@@ -5,6 +5,12 @@ $initdb = Join-Path $pgBin 'initdb.exe'
 $pgCtl = Join-Path $pgBin 'pg_ctl.exe'
 $psql = Join-Path $pgBin 'psql.exe'
 
+function Get-SqlFiles($folder, $pattern) {
+  [string[]]$names = @(Get-ChildItem -LiteralPath $folder -File -Force | ForEach-Object { $_.Name } | Where-Object { $_ -clike $pattern })
+  [System.Array]::Sort($names, [System.StringComparer]::Ordinal)
+  $names | ForEach-Object { Join-Path $folder $_ }
+}
+
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().ToString())
 $dataDir = Join-Path $tempDir 'data'
@@ -33,12 +39,10 @@ try {
 
   $supabase = Join-Path $repoRoot 'supabase'
   $tests = Join-Path $supabase 'tests'
-  $migrations = Get-ChildItem -Path (Join-Path $supabase 'migrations') -Filter '*.sql' | Sort-Object Name
-  $extraChecks = Get-ChildItem -Path $tests -Filter 'check_*.sql' | Sort-Object Name
   $sqlFiles = @(Join-Path $tests 'stubs.sql') +
-    @($migrations.FullName) +
+    @(Get-SqlFiles (Join-Path $supabase 'migrations') '*.sql') +
     @((Join-Path $supabase 'seed.sql'), (Join-Path $supabase 'stock.sql'), (Join-Path $tests 'check.sql')) +
-    @($extraChecks | ForEach-Object { $_.FullName })
+    @(Get-SqlFiles $tests 'check_*.sql')
 
   foreach ($sqlFile in $sqlFiles) {
     & $psql -h 127.0.0.1 -p $port -U postgres -d postgres -v ON_ERROR_STOP=1 -f $sqlFile

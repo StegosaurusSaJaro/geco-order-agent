@@ -15,9 +15,10 @@ from geco_bot.reader import Reader
 
 REPO = Path(__file__).resolve().parents[2]
 PG_BIN = Path(os.environ.get("PG_BIN", r"C:\Program Files\PostgreSQL\18\bin"))
+MIGRATIONS = [p for p in (REPO / "supabase/migrations").iterdir() if p.is_file() and p.name.endswith(".sql")]
 SQL_FILES = [
     REPO / "supabase/tests/stubs.sql",
-    *sorted((REPO / "supabase/migrations").glob("*.sql")),
+    *sorted(MIGRATIONS, key=lambda p: p.name),
     REPO / "supabase/seed.sql",
     REPO / "supabase/stock.sql",
 ]
