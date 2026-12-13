@@ -6,6 +6,7 @@ from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
 from geco_bot import orders
+from geco_bot.learning import normalize_word
 from geco_bot.receipt import order_ref
 
 RECENT_MESSAGE_COUNT = 6
@@ -209,6 +210,18 @@ class Database:
     def unit_codes(self) -> list[str]:
         with self.pool.connection() as conn:
             return [r["code"] for r in conn.execute("select code from units_of_measure order by code")]
+
+    def known_words(self, customer_id: str) -> dict[str, str]:
+        with self.pool.connection() as conn:
+            rows = conn.execute(
+                "select la.word, la.sku"
+                " from learned_aliases la"
+                " join products p on p.sku = la.sku"
+                " where p.active and (la.customer_id = %s or la.customer_id is null)"
+                " order by (la.customer_id is null) desc, la.created_at, la.id",
+                (customer_id,),
+            ).fetchall()
+        return {normalize_word(r["word"]): r["sku"] for r in rows}
 
     def price_and_stock(self, tier_id: int, skus: list[str]) -> dict[str, dict]:
         with self.pool.connection() as conn:
