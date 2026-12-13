@@ -5,7 +5,20 @@ import { useRouter } from 'next/navigation';
 import { createBrowserClient } from '@supabase/ssr';
 
 export type LiveSubscription = {
-  table: 'messages' | 'orders' | 'screening_log' | 'signups';
+  table:
+    | 'messages'
+    | 'orders'
+    | 'screening_log'
+    | 'signups'
+    | 'word_log'
+    | 'product_facts'
+    | 'knowledge_entries'
+    | 'open_questions'
+    | 'offers'
+    | 'goals'
+    | 'jobs'
+    | 'agent_actions'
+    | 'supplier_orders';
   event: 'INSERT' | 'UPDATE' | '*';
   filter?: string;
 };
