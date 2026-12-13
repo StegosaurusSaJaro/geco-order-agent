@@ -22,7 +22,9 @@
 - `supabase/tests/`
 - `bot/tests/conftest.py`, `bot/pyproject.toml`
 - `bot/tests/guardrail_set.json`, `bot/tests/eval/`
+- `dashboard/package.json`, `dashboard/tsconfig.json`, `dashboard/next.config.ts` or any other `dashboard/next.config.*`
 - `.github/workflows/`
+- `REVIEW.md`
 
 Changes to row policies, grants, `security definer` functions or sign-in are High, even in a small PR.
 
