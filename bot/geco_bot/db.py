@@ -223,6 +223,45 @@ class Database:
             ).fetchall()
         return {normalize_word(r["word"]): r["sku"] for r in rows}
 
+    def log_words(
+        self, message_id: str | None, customer_id: str, order_id: str | None, items: list[dict]
+    ) -> list[dict]:
+        seen = {normalize_word(word) for word in self.pending_words(order_id)}
+        rows = []
+        with self.pool.connection() as conn, conn.transaction():
+            for item in items:
+                key = normalize_word(item["word"])
+                if key in seen:
+                    continue
+                seen.add(key)
+                rows.append(
+                    conn.execute(
+                        "insert into word_log (message_id, customer_id, order_id, word, quantity, question_kind,"
+                        " offered_skus) values (%s, %s, %s, %s, %s, %s, %s)"
+                        " returning id, word, question_kind, offered_skus",
+                        (message_id, customer_id, order_id, item["word"], item["quantity"],
+                         item["question_kind"], item["offered_skus"]),
+                    ).fetchone()
+                )
+        return rows
+
+    def pending_words(self, order_id: str | None) -> list[str]:
+        if order_id is None:
+            return []
+        with self.pool.connection() as conn:
+            rows = conn.execute(
+                "select word from word_log where order_id = %s and status = 'pending' order by id",
+                (order_id,),
+            ).fetchall()
+        return [r["word"] for r in rows]
+
+    def delete_stale_words(self, days: int) -> int:
+        with self.pool.connection() as conn:
+            return conn.execute(
+                "delete from word_log where status = 'pending' and created_at < now() - make_interval(days => %s)",
+                (days,),
+            ).rowcount
+
     def price_and_stock(self, tier_id: int, skus: list[str]) -> dict[str, dict]:
         with self.pool.connection() as conn:
             rows = conn.execute(
@@ -270,10 +309,10 @@ class Database:
                     ).fetchone()["id"]
                     for line_no, line in enumerate(lines, start=1):
                         conn.execute(
-                            "insert into order_lines (order_id, version, line_no, sku, quantity, unit_code, unit_price, line_total)"
-                            " values (%s, %s, %s, %s, %s, %s, %s, %s)",
+                            "insert into order_lines (order_id, version, line_no, sku, quantity, unit_code, unit_price,"
+                            " line_total, source_word) values (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
                             (order_id, LINE_VERSION, line_no, line["sku"], line["quantity"], line["unit_code"],
-                             line["unit_price"], line["line_total"]),
+                             line["unit_price"], line["line_total"], line.get("source_word")),
                         )
                 return order_id
             except errors.UniqueViolation as exc:
@@ -292,7 +331,7 @@ class Database:
             if order is None:
                 return None
             lines = conn.execute(
-                "select sku, quantity, unit_code from order_lines"
+                "select sku, quantity, unit_code, source_word from order_lines"
                 " where order_id = %s and version = %s order by line_no",
                 (order["id"], LINE_VERSION),
             ).fetchall()
@@ -320,10 +359,10 @@ class Database:
             )
             for line_no, line in enumerate(lines, start=1):
                 conn.execute(
-                    "insert into order_lines (order_id, version, line_no, sku, quantity, unit_code, unit_price, line_total)"
-                    " values (%s, %s, %s, %s, %s, %s, %s, %s)",
+                    "insert into order_lines (order_id, version, line_no, sku, quantity, unit_code, unit_price,"
+                    " line_total, source_word) values (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
                     (order_id, LINE_VERSION, line_no, line["sku"], line["quantity"], line["unit_code"],
-                     line["unit_price"], line["line_total"]),
+                     line["unit_price"], line["line_total"], line.get("source_word")),
                 )
         return True
 

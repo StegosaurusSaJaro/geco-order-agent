@@ -59,12 +59,19 @@ def price_lines(kept: list[dict], products: dict[str, dict]):
 
 
 def draft_text(
-    lines: list[dict], products: dict[str, dict], total: Decimal, dropped: list[str], heading: str = DRAFT_HEADING
+    lines: list[dict],
+    products: dict[str, dict],
+    total: Decimal,
+    dropped: list[str],
+    heading: str = DRAFT_HEADING,
+    not_included: list[str] | None = None,
 ) -> str:
     rows = [heading, ""]
     for n, line in enumerate(lines, start=1):
         p = products[line["sku"]]
         rows.append(f"{n}. {p['name']}")
+        if line.get("source_word"):
+            rows.append(f'   You said: "{line["source_word"]}"')
         rows.append(
             f"   {amount(line['quantity'])} × {p['unit_name']} @ {money(line['unit_price'])}"
             f" = {money(line['line_total'])}"
@@ -74,12 +81,18 @@ def draft_text(
     rows.extend([DRAFT_DIVIDER, f"Total: {money(total)}"])
     if dropped:
         rows.append("I couldn't match: " + ", ".join(dropped))
+    if not_included:
+        rows.append(not_included_text(not_included))
     rows.extend(["", "Tap Confirm to place it or Cancel to drop it."])
     return "\n".join(rows)
 
 
 def dropped_text(dropped: list[str]) -> str:
     return "I couldn't match: " + ", ".join(dropped) + ". Please check the product names and try again."
+
+
+def not_included_text(words: list[str]) -> str:
+    return "Not included yet: " + ", ".join(words) if words else ""
 
 
 def draft_token(lines: list[dict]) -> str:

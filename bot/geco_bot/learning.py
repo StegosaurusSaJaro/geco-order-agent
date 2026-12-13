@@ -1,7 +1,16 @@
 import re
+from decimal import Decimal
 
 NO_MATCH = "NO_MATCH"
 MAX_SUGGESTIONS = 3
+MAX_QUESTIONS = 3
+WORD_LOG_RETENTION_DAYS = 90
+MAX_WORD_LENGTH = 120
+MIN_LOGGED_QUANTITY = Decimal("0.01")
+MAX_LOGGED_QUANTITY = Decimal("99999999.99")
+WORD_CALLBACK = "word"
+NONE_CHOICE = "none"
+NONE_LABEL = "None of these"
 QUESTION_KIND_MAP = {
     "did_you_mean": "did_you_mean",
     "not_sold": "not_sold",
@@ -185,3 +194,38 @@ def unmatched_suggestions(lines, catalog_by_sku: dict[str, dict] | None = None) 
             }
         )
     return items
+
+
+def unknown_item(line, catalog_by_sku: dict[str, dict]) -> dict | None:
+    for item in unmatched_suggestions([line], catalog_by_sku):
+        word = (item["word"].strip() or item["raw_text"].strip())[:MAX_WORD_LENGTH].strip()
+        if word:
+            return {**item, "word": word, "quantity": _logged_quantity(item["quantity"])}
+    return None
+
+
+def _logged_quantity(quantity: float | None) -> Decimal | None:
+    if quantity is None:
+        return None
+    value = Decimal(str(quantity))
+    if value.is_finite() and MIN_LOGGED_QUANTITY <= value <= MAX_LOGGED_QUANTITY:
+        return value
+    return None
+
+
+def question_text(question_kind: str, word: str, names: list[str]) -> str:
+    if question_kind == "not_sold":
+        offer = f" Would you like {' or '.join(names)} instead?" if names else ""
+        return f"We don't have {word}.{offer}"
+    if not names:
+        return f'We couldn\'t match "{word}".'
+    ask = "Which one?" if question_kind == "general_word" else "Did you mean\u2026?"
+    return f'You asked for "{word}". {ask}'
+
+
+def rest_text(words: list[str]) -> str:
+    return "Also not included: " + ", ".join(words)
+
+
+def choice_data(log_id: int, choice: str) -> str:
+    return f"{WORD_CALLBACK}:{log_id}:{choice}"
