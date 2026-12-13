@@ -380,64 +380,52 @@ def test_exact_known_word_uses_catalog_unit_when_ai_guesses_unit(db, reader, mon
     assert unmatched_suggestions(reading.lines, reader.catalog_by_sku) == []
 
 
-@pytest.mark.parametrize("ai_unit", [NO_MATCH, "TRAY30"])
-def test_exact_known_word_drops_when_buyer_names_different_unit(db, reader, monkeypatch, ai_unit):
-    _insert_alias(db, "joe beans", ARABICA, CUSTOMER_1, "buyer")
-    known = db.known_words(CUSTOMER_1)
-    answer(
-        reader,
-        monkeypatch,
-        intent="order",
-        reply="Got it.",
-        lines=[
-            {
-                "raw_text": "3 trays joe beans",
-                "product_words": "joe beans",
-                "customer_wants": "coffee beans",
-                "closest_product": ARABICA,
-                "difference": "same",
-                "difference_kind": "same_words",
-                "question": "did_you_mean",
-                "sku": NO_MATCH,
-                "quantity": 3,
-                "unit": ai_unit,
-                "suggestions": [ARABICA],
-            }
-        ],
-    )
-    reading = run(reader.read("3 trays joe beans", known_words=known))
-    assert reading.lines[0].sku == ARABICA
-    assert reading.lines[0].unit == ai_unit
-    kept, dropped = check_lines(reading.lines, reader.catalog_by_sku)
-    assert kept == []
-    assert dropped == ["3 trays joe beans"]
-    assert unmatched_suggestions(reading.lines, reader.catalog_by_sku) == []
+KNOWN_WORD_UNIT_CASES = [
+    ("3 trays joe beans", "joe beans", ARABICA, 3, False, None),
+    ("3 bottles oatside", "oatside", OAT, 3, False, None),
+    ("3trays joe beans", "joe beans", ARABICA, 3, False, None),
+    ("3btl oatside", "oatside", OAT, 3, False, None),
+    ("3 bote oatside", "oatside", OAT, 3, False, None),
+    ("3 boxes joe beans", "joe beans", ARABICA, 3, False, None),
+    ("3 joe beans", "joe beans", ARABICA, 3, True, "BAG1KG"),
+    ("3 bags joe beans", "joe beans", ARABICA, 3, True, "BAG1KG"),
+    ("3 sacks harina 5kg", "harina", FLOUR, 3, True, "SACK5KG"),
+    ("3 harina 5kg", "harina", FLOUR, 3, True, "SACK5KG"),
+    ("2 cases greek 1kg", "greek", "DRY-YOG-1K", 2, True, "CASE6"),
+    ("2 greek 1kg", "greek", "DRY-YOG-1K", 2, True, "CASE6"),
+    ("4 packs hot cups 50pcs", "hot cups", "PKG-CUP8-50", 4, True, "PACK50"),
+    ("3 packs clamshell meal box", "clamshell", "PKG-BOX-50", 3, True, "PACK50"),
+    ("3 packs carrier bag", "carrier", "PKG-BAG-50", 3, True, "PACK50"),
+    ("3 lunch-box", "lunch box", "PKG-BOX-50", 3, True, "PACK50"),
+]
 
 
 @pytest.mark.parametrize(
-    ("raw_text", "ai_unit"),
-    [
-        ("3trays joe beans", "TRAY30"),
-        ("3trays joe beans", NO_MATCH),
-        ("3btl joe beans", "BTL"),
-        ("3ctn joe beans", "CTN12"),
-        ("3 bottle joe beans", NO_MATCH),
-        ("3 bottles joe beans", NO_MATCH),
-        ("3 bote joe beans", "BTL"),
-        ("3 botes joe beans", NO_MATCH),
-        ("3 box joe beans", NO_MATCH),
-        ("3 boxes joe beans", "CASE6"),
-        ("3 kahon joe beans", NO_MATCH),
-        ("3 kahons joe beans", NO_MATCH),
-        ("3 pc joe beans", NO_MATCH),
-        ("3 pcs joe beans", NO_MATCH),
-        ("3 piece joe beans", NO_MATCH),
-        ("3 pieces joe beans", NO_MATCH),
-    ],
+    ("raw_text", "known_word", "sku", "quantity", "should_keep", "expected_unit"),
+    KNOWN_WORD_UNIT_CASES,
 )
-def test_exact_known_word_drops_glued_and_common_different_units(db, reader, monkeypatch, raw_text, ai_unit):
-    _insert_alias(db, "joe beans", ARABICA, CUSTOMER_1, "buyer")
+@pytest.mark.parametrize("ai_unit_kind", ["no_match", "catalog", "other"])
+def test_exact_known_word_packaging_unit_rule(
+    db,
+    reader,
+    monkeypatch,
+    raw_text,
+    known_word,
+    sku,
+    quantity,
+    should_keep,
+    expected_unit,
+    ai_unit_kind,
+):
+    _insert_alias(db, known_word, sku, CUSTOMER_1, "buyer")
     known = db.known_words(CUSTOMER_1)
+    catalog_unit = reader.catalog_by_sku[sku]["unit_code"]
+    other_unit = "TRAY30" if catalog_unit != "TRAY30" else "BTL"
+    ai_unit = {
+        "no_match": NO_MATCH,
+        "catalog": catalog_unit,
+        "other": other_unit,
+    }[ai_unit_kind]
     answer(
         reader,
         monkeypatch,
@@ -446,58 +434,33 @@ def test_exact_known_word_drops_glued_and_common_different_units(db, reader, mon
         lines=[
             {
                 "raw_text": raw_text,
-                "product_words": "joe beans",
-                "customer_wants": "coffee beans",
-                "closest_product": ARABICA,
+                "product_words": known_word,
+                "customer_wants": known_word,
+                "closest_product": sku,
                 "difference": "same",
                 "difference_kind": "same_words",
                 "question": "did_you_mean",
                 "sku": NO_MATCH,
-                "quantity": 3,
+                "quantity": quantity,
                 "unit": ai_unit,
-                "suggestions": [ARABICA],
+                "suggestions": [sku],
             }
         ],
     )
-    reading = run(reader.read(raw_text, known_words=known))
-    assert reading.lines[0].sku == ARABICA
-    assert reading.lines[0].unit == ai_unit
-    kept, dropped = check_lines(reading.lines, reader.catalog_by_sku)
-    assert kept == []
-    assert dropped == [raw_text]
 
-
-@pytest.mark.parametrize("raw_text", ["3 joe beans", "3 bags joe beans", "3bags joe beans"])
-def test_exact_known_word_keeps_catalog_unit_when_unspecified_or_matching(db, reader, monkeypatch, raw_text):
-    _insert_alias(db, "joe beans", ARABICA, CUSTOMER_1, "buyer")
-    known = db.known_words(CUSTOMER_1)
-    answer(
-        reader,
-        monkeypatch,
-        intent="order",
-        reply="Got it.",
-        lines=[
-            {
-                "raw_text": raw_text,
-                "product_words": "joe beans",
-                "customer_wants": "coffee beans",
-                "closest_product": ARABICA,
-                "difference": "same",
-                "difference_kind": "same_words",
-                "question": "did_you_mean",
-                "sku": NO_MATCH,
-                "quantity": 3,
-                "unit": NO_MATCH,
-                "suggestions": [ARABICA],
-            }
-        ],
-    )
     reading = run(reader.read(raw_text, known_words=known))
-    assert reading.lines[0].sku == ARABICA
-    assert reading.lines[0].unit == "BAG1KG"
+    line = reading.lines[0]
+    assert line.sku == sku
     kept, dropped = check_lines(reading.lines, reader.catalog_by_sku)
-    assert kept == [{"sku": ARABICA, "quantity": Decimal("3"), "unit_code": "BAG1KG"}]
-    assert dropped == []
+    if should_keep:
+        assert line.unit == expected_unit
+        assert kept == [{"sku": sku, "quantity": Decimal(str(quantity)), "unit_code": expected_unit}]
+        assert dropped == []
+    else:
+        assert line.unit == NO_MATCH
+        assert kept == []
+        assert dropped == [raw_text]
+    assert unmatched_suggestions(reading.lines, reader.catalog_by_sku) == []
 
 
 def _minimal_xlsx_bytes() -> bytes:

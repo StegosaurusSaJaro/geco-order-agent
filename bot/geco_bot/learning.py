@@ -7,44 +7,38 @@ QUESTION_KIND_MAP = {
     "not_sold": "not_sold",
     "which_one": "general_word",
 }
-UNIT_WORDS = {
-    "btl": "BTL",
-    "btls": "BTL",
-    "bottle": "BTL",
-    "bottles": "BTL",
-    "bote": "BTL",
-    "botes": "BTL",
-    "ctn": "CTN12",
-    "ctns": "CTN12",
-    "ctn12": "CTN12",
-    "carton": "CTN12",
-    "cartons": "CTN12",
-    "bag": "BAG1KG",
-    "bags": "BAG1KG",
-    "bag1kg": "BAG1KG",
-    "kg": "BAG1KG",
-    "kgs": "BAG1KG",
-    "sack": "SACK5KG",
-    "sacks": "SACK5KG",
-    "sack5kg": "SACK5KG",
-    "tray": "TRAY30",
-    "trays": "TRAY30",
-    "tray30": "TRAY30",
-    "pack": "PACK50",
-    "packs": "PACK50",
-    "pack50": "PACK50",
-    "case": "CASE6",
-    "cases": "CASE6",
-    "case6": "CASE6",
-    "box": "BOX",
-    "boxes": "BOX",
-    "kahon": "BOX",
-    "kahons": "BOX",
-    "pc": "PC",
-    "pcs": "PC",
-    "piece": "PC",
-    "pieces": "PC",
+PACKAGING_WORDS = {
+    "bottle": "bottle",
+    "bottles": "bottle",
+    "btl": "bottle",
+    "btls": "bottle",
+    "bote": "bottle",
+    "carton": "carton",
+    "cartons": "carton",
+    "ctn": "carton",
+    "ctns": "carton",
+    "bag": "bag",
+    "bags": "bag",
+    "sack": "sack",
+    "sacks": "sack",
+    "sako": "sack",
+    "tray": "tray",
+    "trays": "tray",
+    "pack": "pack",
+    "packs": "pack",
+    "pk": "pack",
+    "case": "case",
+    "cases": "case",
+    "box": "box",
+    "boxes": "box",
+    "kahon": "box",
+    "pc": "piece",
+    "pcs": "piece",
+    "piece": "piece",
+    "pieces": "piece",
 }
+WORD_PATTERN = re.compile(r"[a-z0-9]+")
+LEADING_QUANTITY_WORD = re.compile(r"\d+([a-z]+)")
 
 
 def normalize_word(word: str) -> str:
@@ -76,13 +70,46 @@ def known_words_text(
     return "Known words for this account (match these to the given SKU):\n" + "\n".join(rows)
 
 
-def _buyer_named_different_unit(raw_text: str, product_words: str, catalog_unit: str) -> bool:
-    text = normalize_word(raw_text)
-    words = normalize_word(product_words)
-    if words and words in text:
-        text = text.replace(words, " ", 1)
-    tokens = [t.lstrip("0123456789") for t in re.findall(r"[a-z0-9]+", text)]
-    return any(UNIT_WORDS[t] != catalog_unit for t in tokens if t in UNIT_WORDS)
+def _split_words(text: str) -> list[str]:
+    return WORD_PATTERN.findall((text or "").lower())
+
+
+def _product_packaging_kind(product: dict) -> str | None:
+    for word in _split_words(product.get("unit_name", "")):
+        if word in PACKAGING_WORDS:
+            return PACKAGING_WORDS[word]
+    return None
+
+
+def _buyer_named_different_unit(
+    raw_text: str,
+    known_word: str,
+    product_words: str,
+    product: dict,
+) -> bool:
+    own_kind = _product_packaging_kind(product)
+    if own_kind is None:
+        return False
+    excluded = set(_split_words(known_word))
+    excluded.update(_split_words(product_words))
+    excluded.update(_split_words(product.get("name", "")))
+    for alias in product.get("aliases") or ():
+        excluded.update(_split_words(alias))
+    remaining = []
+    for index, word in enumerate(_split_words(raw_text)):
+        match = LEADING_QUANTITY_WORD.fullmatch(word)
+        if match:
+            if index == 0:
+                candidate = match.group(1)
+                if candidate not in excluded:
+                    remaining.append(candidate)
+            continue
+        if word not in excluded:
+            remaining.append(word)
+    return any(
+        word in PACKAGING_WORDS and PACKAGING_WORDS[word] != own_kind
+        for word in remaining
+    )
 
 
 def resolve_line(
@@ -100,19 +127,23 @@ def resolve_line(
     effective_sku = updates.get("sku", line.sku)
     if effective_sku == NO_MATCH and known_words:
         normalized = {normalize_word(word): sku for word, sku in known_words.items()}
-        matched_sku = normalized.get(normalize_word(getattr(line, "product_words", "")))
+        matched_word = normalize_word(getattr(line, "product_words", ""))
+        matched_sku = normalized.get(matched_word)
         if matched_sku and (catalog_by_sku is None or matched_sku in catalog_by_sku):
             updates["sku"] = matched_sku
             updates["question"] = "none"
             updates["suggestions"] = []
             if catalog_by_sku is not None:
-                catalog_unit = catalog_by_sku[matched_sku]["unit_code"]
-                if not _buyer_named_different_unit(
+                product = catalog_by_sku[matched_sku]
+                if _buyer_named_different_unit(
                     getattr(line, "raw_text", ""),
+                    matched_word,
                     getattr(line, "product_words", ""),
-                    catalog_unit,
+                    product,
                 ):
-                    updates["unit"] = catalog_unit
+                    updates["unit"] = NO_MATCH
+                else:
+                    updates["unit"] = product["unit_code"]
 
     return line.model_copy(update=updates) if updates else line
 
