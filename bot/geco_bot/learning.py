@@ -1,9 +1,36 @@
+import re
+
 NO_MATCH = "NO_MATCH"
 MAX_SUGGESTIONS = 3
 QUESTION_KIND_MAP = {
     "did_you_mean": "did_you_mean",
     "not_sold": "not_sold",
     "which_one": "general_word",
+}
+UNIT_WORDS = {
+    "btl": "BTL",
+    "bottle": "BTL",
+    "bottles": "BTL",
+    "ctn": "CTN12",
+    "ctn12": "CTN12",
+    "carton": "CTN12",
+    "cartons": "CTN12",
+    "bag": "BAG1KG",
+    "bags": "BAG1KG",
+    "bag1kg": "BAG1KG",
+    "kg": "BAG1KG",
+    "sack": "SACK5KG",
+    "sacks": "SACK5KG",
+    "sack5kg": "SACK5KG",
+    "tray": "TRAY30",
+    "trays": "TRAY30",
+    "tray30": "TRAY30",
+    "pack": "PACK50",
+    "packs": "PACK50",
+    "pack50": "PACK50",
+    "case": "CASE6",
+    "cases": "CASE6",
+    "case6": "CASE6",
 }
 
 
@@ -15,11 +42,34 @@ def word_log_question_kind(question: str) -> str | None:
     return QUESTION_KIND_MAP.get(question)
 
 
-def known_words_text(known_words: dict[str, str] | None) -> str:
+def known_words_text(
+    known_words: dict[str, str] | None,
+    catalog_by_sku: dict[str, dict] | None = None,
+) -> str:
     if not known_words:
         return ""
-    rows = [f"- {word} -> {sku}" for word, sku in sorted(known_words.items())]
+    cleaned = {}
+    for word, sku in known_words.items():
+        clean_word = normalize_word(word)
+        clean_sku = " ".join((sku or "").split())
+        if not clean_word or not clean_sku:
+            continue
+        if catalog_by_sku is not None and clean_sku not in catalog_by_sku:
+            continue
+        cleaned[clean_word] = clean_sku
+    if not cleaned:
+        return ""
+    rows = [f"- {word} -> {sku}" for word, sku in sorted(cleaned.items())]
     return "Known words for this account (match these to the given SKU):\n" + "\n".join(rows)
+
+
+def _buyer_named_different_unit(raw_text: str, product_words: str, catalog_unit: str) -> bool:
+    text = normalize_word(raw_text)
+    words = normalize_word(product_words)
+    if words and words in text:
+        text = text.replace(words, " ", 1)
+    tokens = re.findall(r"[a-z0-9]+", text)
+    return any(UNIT_WORDS[t] != catalog_unit for t in tokens if t in UNIT_WORDS)
 
 
 def resolve_line(
@@ -42,8 +92,14 @@ def resolve_line(
             updates["sku"] = matched_sku
             updates["question"] = "none"
             updates["suggestions"] = []
-            if line.unit == NO_MATCH and catalog_by_sku is not None:
-                updates["unit"] = catalog_by_sku[matched_sku]["unit_code"]
+            if catalog_by_sku is not None:
+                catalog_unit = catalog_by_sku[matched_sku]["unit_code"]
+                if line.unit == NO_MATCH or not _buyer_named_different_unit(
+                    getattr(line, "raw_text", ""),
+                    getattr(line, "product_words", ""),
+                    catalog_unit,
+                ):
+                    updates["unit"] = catalog_unit
 
     return line.model_copy(update=updates) if updates else line
 
