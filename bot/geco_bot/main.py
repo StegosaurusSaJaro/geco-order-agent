@@ -351,8 +351,10 @@ class OrderBot:
 
     async def on_button(
         self, user_id: int, chat_id: int, action: str, order_id: str, token: str | None = None
-    ) -> Reply:
+    ) -> Reply | None:
         customer = self.db.customer_by_telegram_id(user_id)
+        if action == learning.WORD_CALLBACK:
+            return self._on_word_choice(customer, chat_id, order_id, token)
         if customer is None:
             return Reply(UNKNOWN_SENDER)
         conversation_id = self.db.conversation_id(customer.id, chat_id)
@@ -415,6 +417,32 @@ class OrderBot:
         reply_id = self.db.save_message(conversation_id, "out", "bot", "text", text)
         self.db.link_messages(order_id, [pressed_id, reply_id])
         return Reply(text, order_id)
+
+    def _on_word_choice(self, customer, chat_id: int, log_id: str, choice: str | None) -> Reply | None:
+        if customer is None or choice is None or not learning.readable_log_id(log_id):
+            return None
+        conversation_id = self.db.conversation_id(customer.id, chat_id)
+        outcome, product = self.db.add_chosen_word(int(log_id), customer, conversation_id, choice)
+        if outcome is None:
+            return None
+        pressed_id = self.db.save_message(conversation_id, "in", "customer", "button", learning.WORD_CALLBACK)
+        order_id, token = None, None
+        if outcome in ("added", "started"):
+            draft = self.db.open_draft(customer.id, conversation_id)
+            body, order_id, token = self._render_draft(customer, draft)
+            text = join(learning.NEW_DRAFT_NOTE if outcome == "started" else "", body)
+        elif outcome == "ask_amount":
+            text = learning.amount_question(product)
+        elif outcome == "unavailable":
+            text = learning.UNAVAILABLE_REPLY
+        elif outcome == "none":
+            text = learning.NONE_REPLY
+        else:
+            text = ALREADY_HANDLED
+        reply_id = self.db.save_message(conversation_id, "out", "bot", "text", text)
+        if order_id:
+            self.db.link_messages(order_id, [pressed_id, reply_id])
+        return Reply(text, order_id, draft_token=token)
 
     async def on_file(
         self,
@@ -688,8 +716,10 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0) -> Applicati
         parts = query.data.split(":")
         action = parts[0]
         order_id = parts[1]
-        token = parts[2] if len(parts) > 2 else None
+        token = ":".join(parts[2:]) or None
         reply = await bot.on_button(user.id, query.message.chat_id, action, order_id, token=token)
+        if reply is None:
+            return
         with contextlib.suppress(TelegramError):
             await query.edit_message_reply_markup(reply_markup=None)
         if reply.document is not None:
@@ -806,6 +836,7 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0) -> Applicati
     app.add_handler(MessageHandler(filters.CONTACT & not_edited, contact_handler))
     app.add_handler(CallbackQueryHandler(button_handler, pattern=r"^(confirm|cancel|receipt):"))
     app.add_handler(CallbackQueryHandler(signup_handler, pattern=r"^signup:(submit|restart)$"))
+    app.add_handler(CallbackQueryHandler(button_handler, pattern=f"^{learning.WORD_CALLBACK}:"))
     app.add_handler(MessageHandler((filters.Document.ALL | filters.PHOTO) & not_edited, file_handler))
     return app
 

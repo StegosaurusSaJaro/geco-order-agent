@@ -14,6 +14,11 @@ MAX_LOGGED_QUANTITY = Decimal("99999999.99")
 WORD_CALLBACK = "word"
 NONE_CHOICE = "none"
 NONE_LABEL = "None of these"
+TEACHABLE_KIND = "did_you_mean"
+MAX_LOG_ID_DIGITS = 18
+NONE_REPLY = "Okay. Our team will look at it."
+UNAVAILABLE_REPLY = "Sorry, that product isn't available, so I didn't add it."
+NEW_DRAFT_NOTE = "You had no open draft, so I started a new one."
 QUESTION_KIND_MAP = {
     "did_you_mean": "did_you_mean",
     "not_sold": "not_sold",
@@ -166,3 +171,14 @@ def rest_text(words: list[str]) -> str:
 
 def choice_data(log_id: int, choice: str) -> str:
     return f"{WORD_CALLBACK}:{log_id}:{choice}"
+
+
+def readable_log_id(text: str) -> bool:
+    return text.isascii() and text.isdigit() and len(text) <= MAX_LOG_ID_DIGITS
+
+
+def amount_question(product: dict) -> str:
+    return (
+        f"I haven't added it yet. We sell {product['name']} by the {product['unit_name']}."
+        " How many do you need?"
+    )
