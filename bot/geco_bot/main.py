@@ -3,7 +3,7 @@ import contextlib
 import io
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 
 from telegram import (
@@ -17,7 +17,7 @@ from telegram import (
 from telegram.error import TelegramError
 from telegram.ext import Application, CallbackQueryHandler, ContextTypes, MessageHandler, filters
 
-from geco_bot import onboarding, orders
+from geco_bot import learning, onboarding, orders
 from geco_bot.config import Settings, load_settings
 from geco_bot.db import Customer, Database
 from geco_bot.reader import Reader, check_lines
@@ -53,6 +53,7 @@ class Reply:
     file_name: str | None = None
     reply_markup: object | None = None
     draft_token: str | None = None
+    follow_ups: list["Reply"] = field(default_factory=list)
 
 
 class OrderBot:
@@ -87,12 +88,30 @@ class OrderBot:
         history: list[dict],
         draft: dict | None,
     ) -> Reply:
-        reading = await self.reader.read(text, history, draft=draft)
-        reply = self.compose(customer, conversation_id, reading, draft=draft)
-        outbound_id = self.db.save_message(conversation_id, "out", "bot", "text", reply.text)
-        if reply.order_id:
-            self.db.link_messages(reply.order_id, [inbound_id, outbound_id])
+        reading = await self.reader.read(text, history, draft=draft, known_words=self.db.known_words(customer.id))
+        reply = self.compose(customer, conversation_id, reading, draft=draft, message_id=inbound_id)
+        self._record_reply(conversation_id, inbound_id, reply)
         return reply
+
+    def _record_reply(self, conversation_id: str, inbound_id: str, reply: Reply):
+        outbound_ids = [
+            self.db.save_message(conversation_id, "out", "bot", "text", sent.text)
+            for sent in (reply, *reply.follow_ups)
+        ]
+        if reply.order_id:
+            self.db.link_messages(reply.order_id, [inbound_id, *outbound_ids])
+
+    def _questions(self, rows: list[dict]) -> list[Reply]:
+        questions = []
+        for row in rows[: learning.MAX_QUESTIONS]:
+            products = [self.reader.catalog_by_sku[sku] for sku in row["offered_skus"]]
+            text = learning.question_text(row["question_kind"], row["word"], [p["name"] for p in products])
+            markup = choice_buttons(row["id"], products) if products else None
+            questions.append(Reply(text, reply_markup=markup))
+        rest = [row["word"] for row in rows[learning.MAX_QUESTIONS :]]
+        if rest:
+            questions.append(Reply(learning.rest_text(rest)))
+        return questions
 
     async def on_text(
         self,
@@ -151,6 +170,7 @@ class OrderBot:
         processed = 0
         while (flag := self.db.claim_released_flag()) is not None:
             try:
+                follow_ups = []
                 conversation_id = flag["conversation_id"]
                 chat_id = flag["telegram_chat_id"]
                 if flag["kind"] == "text":
@@ -171,12 +191,15 @@ class OrderBot:
                     )
                     markup = buttons(reply.order_id, reply.draft_token) if reply.order_id and reply.draft_token else None
                     text = reply.text
+                    follow_ups = reply.follow_ups
                 else:
                     text = RESEND_FILE_REPLY
                     markup = None
                     self.db.save_message(conversation_id, "out", "bot", "text", text)
                 if chat_id > 0:
                     await bot.send_message(chat_id=chat_id, text=text, reply_markup=markup)
+                    for question in follow_ups:
+                        await bot.send_message(chat_id=chat_id, text=question.text, reply_markup=question.reply_markup)
                 processed += 1
             except asyncio.CancelledError:
                 raise
@@ -191,13 +214,24 @@ class OrderBot:
         lines, unpriced, total = orders.price_lines(draft["lines"], products)
         if unpriced:
             return join(orders.dropped_text(unpriced), RESEND_ORDER_REPLY), None, None
-        return orders.draft_text(lines, products, total, [], heading=heading), draft["id"], orders.draft_token(lines)
+        body = orders.draft_text(
+            lines, products, total, [], heading=heading, not_included=self.db.pending_words(draft["id"])
+        )
+        return body, draft["id"], orders.draft_token(lines)
 
-    def compose(self, customer, conversation_id, reading, source: str = "text", draft: dict | None = None) -> Reply:
+    def compose(
+        self,
+        customer,
+        conversation_id,
+        reading,
+        source: str = "text",
+        draft: dict | None = None,
+        message_id: str | None = None,
+    ) -> Reply:
         if reading is None:
             return Reply(READ_FAILED)
         facts = orders.reply_facts(self.db.price_and_stock(customer.tier_id, orders.placeholder_skus(reading.reply)))
-        said = orders.fill_placeholders(reading.reply, facts).strip()
+        said = orders.fill_placeholders(reading.reply, facts).replace(learning.NUL, "").strip()
         if reading.intent == "price-list":
             return Reply(join(said, orders.price_list_text(self.db.price_list(customer.tier_id))))
         if reading.intent == "follow-up" and not reading.edit_draft and draft and draft.get("lines"):
@@ -210,29 +244,42 @@ class OrderBot:
             return Reply(join(said, body), order_id, draft_token=token)
         if reading.intent != "order" and not reading.edit_draft:
             return Reply(said)
-        kept, dropped = check_lines(reading.lines, self.reader.catalog_by_sku)
+        kept, dropped, unknown = sort_lines(reading.lines, self.reader.catalog_by_sku)
+        po_number = learning.clean_text(reading.po_number) or None
         products = self.db.price_and_stock(customer.tier_id, [line["sku"] for line in kept])
         lines, unpriced, total = orders.price_lines(kept, products)
         dropped += unpriced
         if not lines:
-            return Reply(join(said, orders.dropped_text(dropped)))
+            open_order_id = draft["id"] if draft else None
+            rows = self.db.log_words(message_id, customer.id, open_order_id, unknown)
+            words = self.db.pending_words(open_order_id) if open_order_id else [row["word"] for row in rows]
+            return Reply(
+                join(said, orders.not_included_text(words), orders.dropped_text(dropped) if dropped else ""),
+                follow_ups=self._questions(rows),
+            )
         if reading.edit_draft and draft and self.db.replace_draft_lines(
-            draft["id"], customer.id, lines, total, po_number=reading.po_number
+            draft["id"], customer.id, lines, total, po_number=po_number
         ):
             order_id = draft["id"]
         else:
             order_id = self.db.create_draft(
-                customer.id, conversation_id, lines, total, source=source, po_number=reading.po_number
+                customer.id, conversation_id, lines, total, source=source, po_number=po_number
             )
+        rows = self.db.log_words(message_id, customer.id, order_id, unknown)
         removed = (
             orders.removed_note(draft["lines"], lines, self.reader.catalog_by_sku)
             if draft and draft.get("lines")
             else ""
         )
         return Reply(
-            join(said, removed, orders.draft_text(lines, products, total, dropped)),
+            join(
+                said,
+                removed,
+                orders.draft_text(lines, products, total, dropped, not_included=self.db.pending_words(order_id)),
+            ),
             order_id,
             draft_token=orders.draft_token(lines),
+            follow_ups=self._questions(rows),
         )
 
     async def on_contact(
@@ -318,6 +365,8 @@ class OrderBot:
                 )
             else:
                 text = CONFIRM_REPLIES[outcome]
+            if outcome != "handled":
+                text = join(text, orders.not_included_text(self.db.pending_words(order_id)))
             reply_id = self.db.save_message(conversation_id, "out", "bot", "text", text)
             self.db.link_messages(order_id, [pressed_id, reply_id])
             return Reply(text, order_id, show_receipt_button=(outcome == "confirmed"))
@@ -379,12 +428,23 @@ class OrderBot:
             self.db.save_message(conversation_id, "out", "bot", "text", READ_FAILED)
             return Reply(READ_FAILED)
         reading = await self.reader.read(
-            caption or "", history, file_bytes=file_bytes, file_mime=file_mime, file_name=file_name, draft=draft
+            caption or "",
+            history,
+            file_bytes=file_bytes,
+            file_mime=file_mime,
+            file_name=file_name,
+            draft=draft,
+            known_words=self.db.known_words(customer.id),
         )
-        reply = self.compose(customer, conversation_id, reading, source=source, draft=draft)
-        outbound_id = self.db.save_message(conversation_id, "out", "bot", "text", reply.text)
-        if reply.order_id:
-            self.db.link_messages(reply.order_id, [inbound_id, outbound_id])
+        reply = self.compose(
+            customer,
+            conversation_id,
+            reading,
+            source=source,
+            draft=draft,
+            message_id=inbound_id,
+        )
+        self._record_reply(conversation_id, inbound_id, reply)
         return reply
 
 
@@ -398,6 +458,31 @@ def file_source(kind: str, file_name: str | None, file_mime: str | None) -> str 
     if file_mime == "application/vnd.ms-excel" or (file_name or "").lower().endswith(".xls"):
         return "xls"
     return None
+
+
+def sort_lines(lines, catalog_by_sku: dict[str, dict]) -> tuple[list[dict], list[str], list[dict]]:
+    kept, dropped, unknown = [], [], []
+    for line in lines:
+        item = learning.unknown_item(line, catalog_by_sku)
+        if item:
+            unknown.append(item)
+            continue
+        good, bad = check_lines([line], catalog_by_sku)
+        kept += good
+        dropped += bad
+    return kept, dropped, unknown
+
+
+def choice_buttons(log_id: int, products: list[dict]) -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton(
+            f"{p['name']} ({p['unit_name']})", callback_data=learning.choice_data(log_id, p["sku"])
+        )]
+        for p in products
+    ]
+    none_data = learning.choice_data(log_id, learning.NONE_CHOICE)
+    rows.append([InlineKeyboardButton(learning.NONE_LABEL, callback_data=none_data)])
+    return InlineKeyboardMarkup(rows)
 
 
 def join(*parts: str) -> str:
@@ -547,6 +632,7 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0) -> Applicati
             else (buttons(reply.order_id, reply.draft_token) if reply.order_id and reply.draft_token else None)
         )
         await msg.reply_text(reply.text, reply_markup=markup)
+        await send_follow_ups(msg, reply)
 
     async def contact_handler(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         msg = update.effective_message
@@ -637,6 +723,11 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0) -> Applicati
             reply.text,
             reply_markup=buttons(reply.order_id, reply.draft_token) if reply.order_id and reply.draft_token else None,
         )
+        await send_follow_ups(msg, reply)
+
+    async def send_follow_ups(msg, reply: Reply):
+        for question in reply.follow_ups:
+            await msg.reply_text(question.text, reply_markup=question.reply_markup)
 
     async def poll_loop(application: Application):
         while True:
@@ -664,6 +755,10 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0) -> Applicati
                 raise
             except Exception:
                 log.exception("Reject notice poll failed")
+            try:
+                bot.db.delete_stale_words(learning.WORD_LOG_RETENTION_DAYS)
+            except Exception:
+                log.exception("Word log clean-up failed")
             await asyncio.sleep(poll_seconds)
 
     async def post_init(application: Application):

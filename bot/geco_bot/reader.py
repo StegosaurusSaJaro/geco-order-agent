@@ -14,12 +14,14 @@ from google.adk.sessions import InMemorySessionService
 from google.genai import types
 from pydantic import BaseModel, Field
 
-from geco_bot.learning import NO_MATCH, known_words_text, normalize_word, resolve_output
+from geco_bot.learning import NO_MATCH, clean_text, known_words_text, normalize_word, resolve_output
 
 log = logging.getLogger(__name__)
 
 APP_NAME = "geco-bot"
 MAX_LLM_CALLS = 1
+BUYER_AUTHOR = "customer"
+HISTORY_LINE_SEPARATOR = "; "
 RETRY = types.HttpRetryOptions(attempts=4, initial_delay=2, exp_base=2, http_status_codes=[429, 503])
 INTENTS = ["order", "follow-up", "question", "price-list", "chit-chat", "abuse", "spam", "off-topic", "injection"]
 IMAGE_MIMES = {
@@ -130,13 +132,19 @@ def catalog_text(catalog: list[dict]) -> str:
     )
 
 
+def one_line(text: str) -> str:
+    return HISTORY_LINE_SEPARATOR.join(filter(None, map(clean_text, text.splitlines())))
+
+
 def history_text(
     history: list[dict],
     message: str,
     draft: dict | None = None,
     known_words: dict[str, str] | None = None,
 ) -> str:
-    lines = [f"{m['author']}: {m['body']}" for m in history]
+    lines = [
+        f"{m['author']}: {one_line(m['body']) if m['author'] == BUYER_AUTHOR else m['body']}" for m in history
+    ]
     earlier = "\n".join(lines) if lines else "(none)"
     parts = [f"Earlier messages in this chat, oldest first:\n{earlier}"]
     if draft and draft["lines"]:
@@ -156,15 +164,16 @@ def check_lines(lines, catalog_by_sku: dict[str, dict]):
     kept, dropped = [], []
     for line in lines:
         product = catalog_by_sku.get(line.sku)
+        label = clean_text(line.raw_text) or line.sku
         if product is None or line.unit != product["unit_code"] or line.quantity <= 0:
-            dropped.append(line.raw_text or line.sku)
+            dropped.append(label)
             continue
         qty = Decimal(str(line.quantity))
         if not qty.is_finite():
-            dropped.append(line.raw_text or line.sku)
+            dropped.append(label)
             continue
         if qty != qty.to_integral_value():
-            dropped.append(f"{line.raw_text or line.sku} (whole units only)")
+            dropped.append(f"{label} (whole units only)")
             continue
         kept.append({"sku": line.sku, "quantity": qty.to_integral_value(), "unit_code": line.unit})
     return kept, dropped
@@ -210,7 +219,7 @@ def table_text(values):
     lines = []
     for row in sorted(rows):
         width = max(rows[row])
-        cells = [str(rows[row].get(col, "")).strip() for col in range(1, width + 1)]
+        cells = [one_line(str(rows[row].get(col, ""))) for col in range(1, width + 1)]
         lines.append(f"row {row}: " + " | ".join(cells))
     return "\n".join(lines)
 

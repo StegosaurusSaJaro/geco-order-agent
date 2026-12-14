@@ -281,7 +281,7 @@ def test_learned_word_does_not_change_price(bot, db, reader, monkeypatch):
     orig_read = reader.read
 
     async def read_with_known(message="", history=None, **kwargs):
-        return await orig_read(message, history, known_words=known, **kwargs)
+        return await orig_read(message, history, **{**kwargs, "known_words": known})
 
     monkeypatch.setattr(reader, "read", read_with_known)
     reply = run(bot.on_text(CAFE, CHAT, "1 oatside"))
