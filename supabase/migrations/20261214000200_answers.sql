@@ -70,7 +70,8 @@ create or replace function public.search_knowledge(
 returns table (id bigint, title text, topic text, answer text, score real)
 language sql
 stable
-set search_path = public, extensions
+security invoker
+set search_path = pg_catalog, public, extensions, pg_temp
 as $$
   with words as (
     select word, plainto_tsquery('english', word) as query
@@ -89,7 +90,7 @@ as $$
     where e.status = 'approved'
       and e.audience = 'buyers'
       and e.replaced_by is null
-      and e.check_again_on >= current_date
+      and e.check_again_on >= (now() at time zone 'Asia/Manila')::date
     group by e.id
   )
   select s.id, s.title, s.topic, s.answer, s.score
@@ -103,12 +104,12 @@ create or replace function public.answer_question(p_id bigint, p_answer text)
 returns text
 language plpgsql
 security definer
-set search_path = public
+set search_path = pg_catalog, public, pg_temp
 as $$
 declare
   v_staff_id uuid := auth.uid();
   v_question public.open_questions%rowtype;
-  v_answer text := trim(p_answer);
+  v_answer text := regexp_replace(p_answer, '^\s+|\s+$', '', 'g');
 begin
   if v_staff_id is null then
     raise exception using errcode = '42501', message = 'sign-in required to answer a question';
@@ -152,15 +153,17 @@ $$;
 create or replace function public.confirm_answer(
   p_entry_id bigint default null,
   p_sku text default null,
-  p_fact text default null
+  p_fact text default null,
+  p_value text default null
 )
 returns text
 language plpgsql
 security definer
-set search_path = public
+set search_path = pg_catalog, public, pg_temp
 as $$
 declare
   v_staff_id uuid := auth.uid();
+  v_saved_value text;
 begin
   if v_staff_id is null then
     raise exception using errcode = '42501', message = 'sign-in required to confirm an answer';
@@ -170,7 +173,18 @@ begin
     update public.knowledge_entries
     set status = 'approved', approved_by = v_staff_id
     where id = p_entry_id and status = 'unconfirmed' and replaced_by is null;
+  elsif p_value is null then
+    return 'handled';
   else
+    select value into v_saved_value
+    from public.product_facts
+    where sku = p_sku and fact = p_fact
+    for update;
+
+    if v_saved_value is distinct from p_value and v_saved_value is not null then
+      raise exception using errcode = '22023', message = 'the saved value changed, read it again';
+    end if;
+
     update public.product_facts
     set confirmed_by = v_staff_id, confirmed_at = now()
     where sku = p_sku and fact = p_fact and value <> 'unknown' and confirmed_at is null;
@@ -192,7 +206,7 @@ create or replace function public.undo_save(
 returns text
 language plpgsql
 security definer
-set search_path = public
+set search_path = pg_catalog, public, pg_temp
 as $$
 begin
   if auth.uid() is null then
@@ -202,7 +216,7 @@ begin
   if p_entry_id is not null then
     update public.knowledge_entries
     set status = 'undone'
-    where id = p_entry_id and status <> 'undone';
+    where id = p_entry_id and status <> 'undone' and replaced_by is null;
 
     if not found then
       return 'handled';
@@ -231,10 +245,10 @@ revoke all on function public.search_knowledge(text, real, real, real, int) from
 grant execute on function public.search_knowledge(text, real, real, real, int) to service_role;
 
 revoke all on function public.answer_question(bigint, text) from public, anon, service_role;
-revoke all on function public.confirm_answer(bigint, text, text) from public, anon, service_role;
+revoke all on function public.confirm_answer(bigint, text, text, text) from public, anon, service_role;
 revoke all on function public.undo_save(bigint, text, text) from public, anon, service_role;
 grant execute on function public.answer_question(bigint, text) to authenticated;
-grant execute on function public.confirm_answer(bigint, text, text) to authenticated;
+grant execute on function public.confirm_answer(bigint, text, text, text) to authenticated;
 grant execute on function public.undo_save(bigint, text, text) to authenticated;
 
 alter publication supabase_realtime add table public.product_facts, public.knowledge_entries, public.open_questions;

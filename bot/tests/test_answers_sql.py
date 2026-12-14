@@ -9,6 +9,8 @@ from conftest import scalar
 STAFF_ID = "00000000-0000-4000-8000-000000000001"
 LOCK_WAIT_SECONDS = 10
 BUYERS, STAFF = "buyers", "staff"
+MANILA_TODAY = "(now() at time zone 'Asia/Manila')::date"
+ZONES_AROUND_MANILA = ("Etc/GMT+12", "Pacific/Kiritimati")
 
 
 def as_role(db, role, sql, *params, staff_id=STAFF_ID):
@@ -26,13 +28,45 @@ def add_entry(db, title, answer="Ask the team.", wordings="", audience=BUYERS, s
     return scalar(
         db,
         "insert into knowledge_entries (title, topic, answer, wordings, audience, source, status, check_again_on)"
-        " values (%s, 'delivery', %s, %s, %s, 'test', %s, current_date + %s::int) returning id",
+        f" values (%s, 'delivery', %s, %s, %s, 'test', %s, {MANILA_TODAY} + %s::int) returning id",
         title, answer, wordings, audience, status, days_left,
     )
 
 
 def found(db, question):
     return [row[0] for row in as_role(db, "service_role", "select id from search_knowledge(%s)", question)]
+
+
+def replace_entry(db, old, new):
+    scalar(db, "update knowledge_entries set replaced_by = %s where id = %s returning id", new, old)
+
+
+def answer_fact(db, value):
+    question = add_question(db, "product_fact", "DRY-OAT-1L", "contains_nuts", True)
+    assert as_staff(db, "select answer_question(%s, %s)", question, value) == "answered"
+
+
+def confirm_fact(db, seen):
+    return as_staff(
+        db, "select confirm_answer(p_sku => 'DRY-OAT-1L', p_fact => 'contains_nuts', p_value => %s)", seen,
+    )
+
+
+def saved_fact(db):
+    with db.pool.connection() as conn:
+        return tuple(conn.execute("select value, confirmed_by::text, confirmed_at from product_facts").fetchone().values())
+
+
+def sign_in(conn):
+    conn.execute("set local role authenticated")
+    conn.execute("select set_config('request.jwt.claim.sub', %s, true)", (STAFF_ID,))
+
+
+def wait_until_blocked(db, conn):
+    deadline = time.monotonic() + LOCK_WAIT_SECONDS
+    while not scalar(db, "select cardinality(pg_blocking_pids(%s)) > 0", conn.info.backend_pid):
+        assert time.monotonic() < deadline, "second connection never waited for the first"
+        time.sleep(0.05)
 
 
 def add_question(db, kind="policy", sku=None, fact=None, food_safety=False):
@@ -68,14 +102,14 @@ def test_hidden_entries_never_reach_a_buyer(db):
     add_entry(db, title, status="undone")
     old = add_entry(db, title)
     current = add_entry(db, title, days_left=0)
-    scalar(db, "update knowledge_entries set replaced_by = %s where id = %s returning id", current, old)
+    replace_entry(db, old, current)
     assert found(db, "delivery cutoff") == [current]
 
 
 def test_confirm_and_undo_an_entry(db):
     old = add_entry(db, "Delivery fee")
     new = add_entry(db, "Delivery fee", status="unconfirmed")
-    scalar(db, "update knowledge_entries set replaced_by = %s where id = %s returning id", new, old)
+    replace_entry(db, old, new)
     assert found(db, "delivery fee") == []
     assert as_staff(db, "select confirm_answer(p_entry_id => %s)", new) == "confirmed"
     assert as_staff(db, "select confirm_answer(p_entry_id => %s)", new) == "handled"
@@ -86,12 +120,83 @@ def test_confirm_and_undo_an_entry(db):
     assert found(db, "delivery fee") == [old]
 
 
+def test_undo_never_reaches_past_the_newest_entry(db):
+    first, second, third = (add_entry(db, "Delivery cutoff") for _ in range(3))
+    replace_entry(db, first, second)
+    replace_entry(db, second, third)
+    assert as_staff(db, "select undo_save(p_entry_id => %s)", second) == "handled"
+    assert found(db, "delivery cutoff") == [third]
+    assert as_staff(db, "select undo_save(p_entry_id => %s)", third) == "undone"
+    assert found(db, "delivery cutoff") == [second]
+
+
+@pytest.mark.parametrize("zone", ZONES_AROUND_MANILA)
+def test_check_again_date_is_counted_in_manila(db, zone):
+    add_entry(db, "Holiday hours", days_left=-1)
+    last_day = add_entry(db, "Holiday hours", days_left=0)
+    with db.pool.connection() as conn, conn.transaction():
+        conn.execute("select set_config('timezone', %s, true)", (zone,))
+        conn.execute("set local role service_role")
+        rows = conn.execute("select id from search_knowledge('holiday hours')").fetchall()
+    assert [row["id"] for row in rows] == [last_day]
+
+
+def test_confirm_and_undo_a_fact(db):
+    assert confirm_fact(db, "yes") == "handled"
+    answer_fact(db, "yes")
+    answer_fact(db, "no")
+    with pytest.raises(psycopg.errors.InvalidParameterValue):
+        confirm_fact(db, "yes")
+    assert as_staff(db, "select confirm_answer(p_sku => 'DRY-OAT-1L', p_fact => 'contains_nuts')") == "handled"
+    assert saved_fact(db) == ("no", None, None)
+    assert confirm_fact(db, "no") == "confirmed"
+    assert confirm_fact(db, "no") == "handled"
+    value, confirmed_by, confirmed_at = saved_fact(db)
+    assert (value, confirmed_by) == ("no", STAFF_ID) and confirmed_at is not None
+    assert as_staff(db, "select undo_save(p_sku => 'DRY-OAT-1L', p_fact => 'contains_nuts')") == "undone"
+    assert saved_fact(db) == ("unknown", None, None)
+    assert as_staff(db, "select undo_save(p_sku => 'DRY-OAT-1L', p_fact => 'contains_nuts')") == "handled"
+
+
+def test_confirm_waits_for_a_changing_fact(db):
+    answer_fact(db, "yes")
+    question = add_question(db, "product_fact", "DRY-OAT-1L", "contains_nuts", True)
+    outcome = []
+
+    def confirm(conn):
+        try:
+            conn.execute("select confirm_answer(p_sku => 'DRY-OAT-1L', p_fact => 'contains_nuts', p_value => 'yes')")
+            outcome.append("confirmed")
+        except psycopg.errors.InvalidParameterValue:
+            outcome.append("refused")
+
+    with psycopg.connect(db.pool.conninfo) as first, psycopg.connect(db.pool.conninfo) as second:
+        for conn in (first, second):
+            sign_in(conn)
+        first.execute("select answer_question(%s, 'no')", (question,))
+        late = threading.Thread(target=confirm, args=(second,))
+        late.start()
+        wait_until_blocked(db, second)
+        first.commit()
+        late.join(LOCK_WAIT_SECONDS)
+
+    assert outcome == ["refused"]
+    assert saved_fact(db) == ("no", None, None)
+
+
+@pytest.mark.parametrize("blank", ["", "  ", "\t\n", "\r\n"])
+def test_blank_answer_leaves_the_question_open(db, blank):
+    question = add_question(db)
+    with pytest.raises(psycopg.errors.InvalidParameterValue):
+        as_staff(db, "select answer_question(%s, %s)", question, blank)
+    assert as_staff(db, "select answer_question(%s, %s)", question, "\n Within 7 days.\t") == "answered"
+    assert scalar(db, "select answer from open_questions where id = %s", question) == "Within 7 days."
+
+
 def test_fact_answer_must_be_yes_or_no(db):
     question = add_question(db, "product_fact", "DRY-OAT-1L", "gluten_free", True)
     with pytest.raises(psycopg.errors.InvalidParameterValue):
         as_staff(db, "select answer_question(%s, %s)", question, "maybe")
-    with pytest.raises(psycopg.errors.InvalidParameterValue):
-        as_staff(db, "select answer_question(%s, %s)", question, "  ")
     assert scalar(db, "select count(*) from product_facts") == 0
     assert as_staff(db, "select answer_question(%s, %s)", question, " Yes ") == "answered"
     assert scalar(db, "select value from product_facts where confirmed_at is null") == "yes"
@@ -128,18 +233,14 @@ def test_two_staff_answer_at_once(db):
     results = []
 
     def answer(conn, text):
-        conn.execute("set local role authenticated")
-        conn.execute("select set_config('request.jwt.claim.sub', %s, true)", (STAFF_ID,))
+        sign_in(conn)
         results.append(conn.execute("select answer_question(%s, %s)", (question, text)).fetchone()[0])
 
     with psycopg.connect(db.pool.conninfo) as first, psycopg.connect(db.pool.conninfo) as second:
         answer(first, "First")
         late = threading.Thread(target=answer, args=(second, "Second"))
         late.start()
-        deadline = time.monotonic() + LOCK_WAIT_SECONDS
-        while not scalar(db, "select cardinality(pg_blocking_pids(%s)) > 0", second.info.backend_pid):
-            assert time.monotonic() < deadline, "second answer never waited for the first"
-            time.sleep(0.05)
+        wait_until_blocked(db, second)
         first.commit()
         late.join(LOCK_WAIT_SECONDS)
         second.commit()
