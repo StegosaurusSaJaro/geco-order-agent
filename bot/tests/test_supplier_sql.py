@@ -138,17 +138,40 @@ def test_waiting_or_rejected_order_cannot_be_received(db):
 
 def test_two_concurrent_drafts_for_one_product_leave_only_one(db):
     job_id = create_job(db)
-    barrier = threading.Barrier(2)
+    first_uncommitted = threading.Event()
+    second_done = threading.Event()
 
-    def attempt():
-        barrier.wait()
+    def first_attempt():
+        with db.pool.connection() as conn, conn.transaction():
+            conn.execute("set local role service_role")
+            order_id = conn.execute(
+                "select draft_supplier_order(%s, %s::jsonb, %s)",
+                (job_id, json.dumps([{"sku": SKU_A, "packs": 2}]), "Oat Co"),
+            ).fetchone()["draft_supplier_order"]
+            first_uncommitted.set()
+            second_done.wait(timeout=0.25)
+        return ("ok", order_id)
+
+    def second_attempt():
         try:
-            return ("ok", draft_order(db, job_id, [{"sku": SKU_A, "packs": 2}]))
+            with db.pool.connection() as conn, conn.transaction():
+                conn.execute("set local role service_role")
+                if not first_uncommitted.wait(timeout=5):
+                    raise TimeoutError("first draft did not start")
+                order_id = conn.execute(
+                    "select draft_supplier_order(%s, %s::jsonb, %s)",
+                    (job_id, json.dumps([{"sku": SKU_A, "packs": 2}]), "Oat Co"),
+                ).fetchone()["draft_supplier_order"]
+            return ("ok", order_id)
         except errors.ObjectNotInPrerequisiteState:
             return ("refused", None)
+        finally:
+            second_done.set()
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(lambda _: attempt(), range(2)))
+        f1 = pool.submit(first_attempt)
+        f2 = pool.submit(second_attempt)
+        results = [f1.result(), f2.result()]
 
     outcomes = sorted(r[0] for r in results)
     assert outcomes == ["ok", "refused"]
@@ -216,3 +239,51 @@ def test_pg_temp_domain_does_not_run_in_review_supplier_order(db):
 
     assert result == "sent"
     assert scalar(db, "select status from supplier_orders where id = %s", order_id) == "sent"
+
+
+def test_draft_line_missing_packs_is_refused(db):
+    job_id = create_job(db)
+    before_stock = scalar(db, "select stock_qty from products where sku = %s", SKU_A)
+
+    with pytest.raises(errors.InvalidParameterValue):
+        draft_order(db, job_id, [{"sku": SKU_A}])
+
+    assert scalar(db, "select count(*) from supplier_orders") == 0
+    assert scalar(db, "select stock_qty from products where sku = %s", SKU_A) == before_stock
+
+
+def test_review_line_missing_packs_is_refused(db):
+    job_id = create_job(db)
+    before_stock = scalar(db, "select stock_qty from products where sku = %s", SKU_A)
+    order_id = draft_order(db, job_id, [{"sku": SKU_A, "packs": 2}, {"sku": SKU_B, "packs": 1}])
+
+    with pytest.raises(errors.InvalidParameterValue):
+        review_order(db, order_id, "approve", [{"sku": SKU_A, "packs": 2}, {"sku": SKU_B}])
+
+    assert scalar(db, "select status from supplier_orders where id = %s", order_id) == "waiting"
+    assert scalar(
+        db,
+        "select approved_packs from supplier_order_lines where supplier_order_id = %s and sku = %s",
+        order_id,
+        SKU_A,
+    ) is None
+    assert scalar(db, "select stock_qty from products where sku = %s", SKU_A) == before_stock
+
+
+def test_receive_line_missing_qty_is_refused(db):
+    job_id = create_job(db)
+    before_stock = scalar(db, "select stock_qty from products where sku = %s", SKU_A)
+    order_id = draft_order(db, job_id, [{"sku": SKU_A, "packs": 2}])
+    assert review_order(db, order_id, "approve", [{"sku": SKU_A, "packs": 2}]) == "sent"
+
+    with pytest.raises(errors.InvalidParameterValue):
+        receive_order(db, order_id, [{"sku": SKU_A}])
+
+    assert scalar(db, "select status from supplier_orders where id = %s", order_id) == "sent"
+    assert scalar(
+        db,
+        "select received_qty from supplier_order_lines where supplier_order_id = %s and sku = %s",
+        order_id,
+        SKU_A,
+    ) is None
+    assert scalar(db, "select stock_qty from products where sku = %s", SKU_A) == before_stock

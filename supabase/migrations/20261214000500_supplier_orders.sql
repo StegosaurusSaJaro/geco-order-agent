@@ -74,10 +74,10 @@ begin
 
   for v_elem in select * from jsonb_array_elements(p_lines)
   loop
-    if jsonb_typeof(v_elem) <> 'object'
-       or jsonb_typeof(v_elem->'sku') <> 'string'
+    if jsonb_typeof(v_elem) is distinct from 'object'
+       or jsonb_typeof(v_elem->'sku') is distinct from 'string'
        or nullif(trim(v_elem->>'sku'), '') is null
-       or jsonb_typeof(v_elem->'packs') <> 'number' then
+       or jsonb_typeof(v_elem->'packs') is distinct from 'number' then
       raise exception using errcode = '22023', message = 'invalid order line';
     end if;
 
@@ -191,10 +191,10 @@ begin
 
   for v_elem in select * from jsonb_array_elements(p_lines)
   loop
-    if jsonb_typeof(v_elem) <> 'object'
-       or jsonb_typeof(v_elem->'sku') <> 'string'
+    if jsonb_typeof(v_elem) is distinct from 'object'
+       or jsonb_typeof(v_elem->'sku') is distinct from 'string'
        or nullif(trim(v_elem->>'sku'), '') is null
-       or jsonb_typeof(v_elem->'packs') <> 'number' then
+       or jsonb_typeof(v_elem->'packs') is distinct from 'number' then
       raise exception using errcode = '22023', message = 'invalid approved line';
     end if;
 
@@ -291,10 +291,10 @@ begin
 
   for v_elem in select * from jsonb_array_elements(p_lines)
   loop
-    if jsonb_typeof(v_elem) <> 'object'
-       or jsonb_typeof(v_elem->'sku') <> 'string'
+    if jsonb_typeof(v_elem) is distinct from 'object'
+       or jsonb_typeof(v_elem->'sku') is distinct from 'string'
        or nullif(trim(v_elem->>'sku'), '') is null
-       or jsonb_typeof(v_elem->'qty') <> 'number' then
+       or jsonb_typeof(v_elem->'qty') is distinct from 'number' then
       raise exception using errcode = '22023', message = 'invalid received line';
     end if;
 
