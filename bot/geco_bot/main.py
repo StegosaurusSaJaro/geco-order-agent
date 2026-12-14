@@ -42,6 +42,7 @@ REJECT_NOTICE_TEXT = "Sorry, we couldn't accept order {ref}. A member of the GEC
 OPEN_DRAFT_REMINDER = "You still have an open draft"
 DRAFT_REMINDER_INTENTS = ("question", "chit-chat")
 STALE_DRAFT_REPLY = "This draft has changed. Here is the latest one:"
+REFUSED_EDIT_UNCHANGED = "Your draft is unchanged. To change anything else, send that part again."
 
 
 @dataclass
@@ -247,8 +248,9 @@ class OrderBot:
         kept, dropped, refused, unknown = sort_lines(reading.lines, self.reader.catalog_by_sku)
         if refused:
             said = ""
-        if reading.edit_draft and draft and draft.get("lines") and refused:
-            kept = _preserve_refused_draft_lines(kept, refused, draft["lines"])
+        refused_edit = bool(refused and reading.edit_draft and draft and draft.get("lines"))
+        if refused_edit:
+            kept = []
         refused_note = orders.refused_text(refused, self.reader.catalog_by_sku)
         po_number = learning.clean_text(reading.po_number) or None
         products = self.db.price_and_stock(customer.tier_id, [line["sku"] for line in kept])
@@ -259,7 +261,13 @@ class OrderBot:
             rows = self.db.log_words(message_id, customer.id, open_order_id, unknown)
             words = self.db.pending_words(open_order_id) if open_order_id else [row["word"] for row in rows]
             return Reply(
-                join(said, refused_note, orders.not_included_text(words), orders.dropped_text(dropped) if dropped else ""),
+                join(
+                    said,
+                    refused_note,
+                    REFUSED_EDIT_UNCHANGED if refused_edit else "",
+                    orders.not_included_text(words),
+                    orders.dropped_text(dropped) if dropped else "",
+                ),
                 follow_ups=self._questions(rows),
             )
         if reading.edit_draft and draft and self.db.replace_draft_lines(
@@ -470,27 +478,6 @@ def file_source(kind: str, file_name: str | None, file_mime: str | None) -> str 
     if file_mime == "application/vnd.ms-excel" or (file_name or "").lower().endswith(".xls"):
         return "xls"
     return None
-
-
-def _preserve_refused_draft_lines(kept: list[dict], refused: list[dict], draft_lines: list[dict]) -> list[dict]:
-    refused_skus = {r["sku"] for r in refused}
-    draft_by_sku = {l["sku"]: l for l in draft_lines if l["sku"] in refused_skus}
-    if not draft_by_sku:
-        return kept
-    seen: set[str] = set()
-    merged: list[dict] = []
-    for line in kept:
-        sku = line["sku"]
-        if sku in draft_by_sku:
-            if sku not in seen:
-                merged.append(draft_by_sku[sku])
-                seen.add(sku)
-        else:
-            merged.append(line)
-    for sku, line in draft_by_sku.items():
-        if sku not in seen:
-            merged.append(line)
-    return merged
 
 
 def sort_lines(lines, catalog_by_sku: dict[str, dict]) -> tuple[list[dict], list[str], list[dict], list[dict]]:

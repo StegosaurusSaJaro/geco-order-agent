@@ -2,13 +2,14 @@ import hashlib
 import re
 from decimal import Decimal
 
-from geco_bot.learning import listed_words
+from geco_bot.learning import capped_text, listed_words
 
 PLACEHOLDER = re.compile(r"\$?\{(price|stock):([A-Z0-9-]+)\}")
 CENT = Decimal("0.01")
 DRAFT_HEADING = "Draft order"
 DRAFT_DIVIDER = "──────────"
 REMOVED_PREFIX = "Removed from your draft: "
+MAX_REFUSED_LINES = 5
 CATEGORY_LABELS = {
     "dairy": "DAIRY",
     "coffee_tea": "COFFEE & TEA",
@@ -94,11 +95,16 @@ def refused_text(refused: list[dict], catalog_by_sku: dict[str, dict]) -> str:
     if not refused:
         return ""
     lines = []
-    for entry in refused:
+    for entry in refused[:MAX_REFUSED_LINES]:
         product = catalog_by_sku[entry["sku"]]
+        label = capped_text(entry["label"])
         lines.append(
-            f'"{entry["label"]}": we don\'t sell {product["name"]} by that. We sell it by the {product["unit_name"]}.'
+            f'"{label}": we don\'t sell {product["name"]} by that. We sell it by the {product["unit_name"]}.'
         )
+    extra = len(refused) - MAX_REFUSED_LINES
+    if extra > 0:
+        noun = "item" if extra == 1 else "items"
+        lines.append(f"And {extra} more {noun} we don't sell by the unit you asked for.")
     return "\n".join(lines)
 
 

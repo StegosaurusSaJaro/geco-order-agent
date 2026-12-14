@@ -240,3 +240,44 @@ def test_mixed_order_charges_carton_and_refuses_weight(bot, db, reader, monkeypa
     assert '"5 kg sugar": we don\'t sell Fine Caster Sugar by that. We sell it by the 5 kg Sack.' in reply.text
     assert "I couldn't match" not in reply.text
     assert "I have added" not in reply.text
+
+
+def test_many_refused_lines_capped_under_telegram_limit(bot, reader, monkeypatch):
+    skus = list(reader.catalog_by_sku.values())
+    good = [
+        {"sku": p["sku"], "quantity": 1, "unit": p["unit_code"], "buyer_unit": "none", "raw_text": f"1 {p['name']}"}
+        for p in skus[:5]
+    ]
+    refused = [
+        {"sku": p["sku"], "quantity": 1, "unit": p["unit_code"], "buyer_unit": "part", "raw_text": f"1 part {p['name']}"}
+        for p in skus[5:40]
+    ]
+    answer(reader, monkeypatch, intent="order", reply="Added.", lines=good + refused)
+    reply = run(bot.on_text(CAFE, CHAT, "long mixed order"))
+    assert len(reply.text) < 4096
+    assert reply.text.count("We sell it by the ") == 5
+    assert "And 30 more items we don't sell by the unit you asked for." in reply.text
+
+
+def test_fractional_wrong_unit_refused_with_unit_sentence(bot, db, reader, monkeypatch):
+    orders_before = scalar(db, "select count(*) from orders")
+    answer(
+        reader,
+        monkeypatch,
+        intent="order",
+        reply="Added.",
+        lines=[
+            {
+                "sku": "DRY-EGG-30",
+                "quantity": 0.5,
+                "unit": "TRAY30",
+                "buyer_unit": "part",
+                "raw_text": "half egg",
+            }
+        ],
+    )
+    reply = run(bot.on_text(CAFE, CHAT, "half egg"))
+    assert reply.order_id is None
+    assert scalar(db, "select count(*) from orders") == orders_before
+    assert '"half egg": we don\'t sell Free-Range Large Eggs by that. We sell it by the Tray of 30.' in reply.text
+    assert "whole units only" not in reply.text
