@@ -388,6 +388,37 @@ class OrderBot:
         self.db.link_messages(order_id, [pressed_id, reply_id])
         return Reply(text, order_id)
 
+    async def on_word_button(self, user_id: int, chat_id: int, log_id: int, choice: str) -> Reply:
+        customer = self.db.customer_by_telegram_id(user_id)
+        if customer is None:
+            return Reply(UNKNOWN_SENDER)
+        conversation_id = self.db.conversation_id(customer.id, chat_id)
+        pressed_id = self.db.save_message(
+            conversation_id, "in", "customer", "button", learning.choice_data(log_id, choice)
+        )
+        question = self.db.word_question(log_id, customer.id)
+        text = self._word_choice_text(question, choice)
+        reply_id = self.db.save_message(conversation_id, "out", "bot", "text", text)
+        if question is not None and question["order_id"] is not None:
+            self.db.link_messages(question["order_id"], [pressed_id, reply_id])
+        return Reply(text)
+
+    def _word_choice_text(self, question: dict | None, choice: str) -> str:
+        if question is None or question["status"] != "pending":
+            return learning.WORD_ANSWERED
+        if choice == learning.NONE_CHOICE:
+            return learning.none_text(question["word"])
+        product = self.reader.catalog_by_sku.get(choice)
+        if choice not in question["offered_skus"] or product is None:
+            return learning.WORD_ANSWERED
+        product_name = product["name"]
+        if question["question_kind"] != learning.TEACHABLE_KIND:
+            return learning.picked_text(product_name)
+        outcome = self.db.teach_word(question["id"], choice)
+        if outcome not in learning.TAUGHT_OUTCOMES:
+            return learning.WORD_ANSWERED
+        return learning.taught_text(question["word"], product_name, question["quantity"])
+
     async def on_file(
         self,
         user_id: int,
@@ -692,6 +723,22 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0) -> Applicati
             await query.edit_message_reply_markup(reply_markup=None)
         await query.message.reply_text(reply.text, reply_markup=reply.reply_markup)
 
+    async def word_handler(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
+        query = update.callback_query
+        user = update.effective_user
+        if query is None or query.message is None or user is None or not query.data:
+            return
+        with contextlib.suppress(TelegramError):
+            await query.answer()
+        parsed = learning.parse_choice_data(query.data)
+        if parsed is None:
+            return
+        log_id, choice = parsed
+        reply = await bot.on_word_button(user.id, query.message.chat_id, log_id, choice)
+        with contextlib.suppress(TelegramError):
+            await query.edit_message_reply_markup(reply_markup=None)
+        await query.message.reply_text(reply.text)
+
     async def file_handler(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         msg = update.effective_message
         user = update.effective_user
@@ -777,6 +824,7 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0) -> Applicati
     app.add_handler(MessageHandler(filters.CONTACT & not_edited, contact_handler))
     app.add_handler(CallbackQueryHandler(button_handler, pattern=r"^(confirm|cancel|receipt):"))
     app.add_handler(CallbackQueryHandler(signup_handler, pattern=r"^signup:(submit|restart)$"))
+    app.add_handler(CallbackQueryHandler(word_handler, pattern=rf"^{learning.WORD_CALLBACK}:"))
     app.add_handler(MessageHandler((filters.Document.ALL | filters.PHOTO) & not_edited, file_handler))
     return app
 

@@ -15,6 +15,9 @@ MAX_LOGGED_QUANTITY = Decimal("99999999.99")
 WORD_CALLBACK = "word"
 NONE_CHOICE = "none"
 NONE_LABEL = "None of these"
+TEACHABLE_KIND = "did_you_mean"
+TAUGHT_OUTCOMES = ("taught", "shared", "already_shared", "conflict")
+WORD_ANSWERED = "This question was already answered."
 QUESTION_KIND_MAP = {
     "did_you_mean": "did_you_mean",
     "not_sold": "not_sold",
@@ -259,3 +262,32 @@ def rest_text(words: list[str]) -> str:
 
 def choice_data(log_id: int, choice: str) -> str:
     return f"{WORD_CALLBACK}:{log_id}:{choice}"
+
+
+def parse_choice_data(data: str) -> tuple[int, str] | None:
+    parts = (data or "").split(":", 2)
+    if len(parts) != 3 or parts[0] != WORD_CALLBACK or not parts[1].isdigit() or not parts[2]:
+        return None
+    return int(parts[1]), parts[2]
+
+
+def _add_hint(name: str, quantity: Decimal | None) -> str:
+    if quantity is None:
+        return f"reply with how many {name} you need"
+    amount = f"{Decimal(quantity).normalize():f}"
+    return f'reply with how many you need, for example "{amount} {name}"'
+
+
+def taught_text(word: str, product_name: str, quantity: Decimal | None) -> str:
+    return (
+        f'Got it. I\'ll read "{word}" as {product_name} from now on. '
+        f"It isn't on your draft yet, so {_add_hint(word, quantity)}."
+    )
+
+
+def picked_text(product_name: str) -> str:
+    return f"{product_name} isn't on your draft yet. To add it, {_add_hint(product_name, None)}."
+
+
+def none_text(word: str) -> str:
+    return f'OK, none of those. "{word}" stays off your order, and our team will look at it.'

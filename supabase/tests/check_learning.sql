@@ -104,8 +104,8 @@ begin
       raise exception 'Expected word_log row to remain with null message_id and order_id after delete';
     end if;
 
-    insert into word_log (customer_id, word, question_kind)
-    values (v_customer_2, 'oatmilk', 'did_you_mean')
+    insert into word_log (customer_id, word, question_kind, offered_skus)
+    values (v_customer_2, 'oatmilk', 'did_you_mean', array[v_sku_1])
     returning id into v_log_2;
 
     insert into word_log (customer_id, word, question_kind)

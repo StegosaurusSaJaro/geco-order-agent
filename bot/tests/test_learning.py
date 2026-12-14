@@ -377,3 +377,101 @@ def test_file_handler_sends_the_questions(bot, reader, monkeypatch):
     update = SimpleNamespace(effective_message=message, effective_user=SimpleNamespace(id=CAFE))
     run(file_handler.callback(update, None))
     assert_draft_then_question(sent)
+
+
+class FakeWordQuery:
+    def __init__(self, data, message):
+        self.data = data
+        self.message = message
+        self.answered = 0
+        self.markup_cleared = False
+
+    async def answer(self):
+        self.answered += 1
+
+    async def edit_message_reply_markup(self, reply_markup=None):
+        self.markup_cleared = reply_markup is None
+
+
+def callback_handlers(bot):
+    return [h for h in main.build_app("123:test-token", bot).handlers[0] if isinstance(h, main.CallbackQueryHandler)]
+
+
+def tap(bot, data, user_id=CAFE):
+    message, sent = telegram_message()
+    query = FakeWordQuery(data, message)
+    handler = next(h for h in callback_handlers(bot) if h.pattern.match(data))
+    update = SimpleNamespace(callback_query=query, effective_user=SimpleNamespace(id=user_id))
+    run(handler.callback(update, None))
+    return query, sent
+
+
+def ask_about_oatsyde(bot, db, reader, monkeypatch):
+    order(reader, monkeypatch, known_line(), unknown_line("oatsyde"))
+    reply = run(bot.on_text(CAFE, CHAT, "2 ctn oat milk and 1 oatsyde"))
+    log_id = scalar(db, "select id from word_log where word = 'oatsyde'")
+    return reply, log_id
+
+
+def word_row(db, log_id):
+    with db.pool.connection() as conn:
+        return conn.execute("select status, chosen_sku from word_log where id = %s", (log_id,)).fetchone()
+
+
+def test_every_word_button_has_a_handler(bot, db, reader, monkeypatch):
+    reply, _ = ask_about_oatsyde(bot, db, reader, monkeypatch)
+    patterns = [h.pattern for h in callback_handlers(bot)]
+    for question in reply.follow_ups:
+        for button in button_rows(question.reply_markup):
+            assert any(p.match(button.callback_data) for p in patterns), button.callback_data
+
+
+def test_tapping_the_offered_product_teaches_the_word(bot, db, reader, monkeypatch):
+    _, log_id = ask_about_oatsyde(bot, db, reader, monkeypatch)
+    query, sent = tap(bot, f"word:{log_id}:{OAT}")
+    assert query.answered == 1
+    assert query.markup_cleared
+    assert word_row(db, log_id) == {"status": "taught", "chosen_sku": OAT}
+    assert db.known_words(db.customer_by_telegram_id(CAFE).id) == {"oatsyde": OAT}
+    assert sent[0][0].startswith('Got it. I\'ll read "oatsyde" as Oat Milk 1L from now on.')
+    assert "isn't on your draft yet" in sent[0][0]
+
+
+def test_tapping_none_leaves_the_word_for_staff(bot, db, reader, monkeypatch):
+    _, log_id = ask_about_oatsyde(bot, db, reader, monkeypatch)
+    _, sent = tap(bot, f"word:{log_id}:none")
+    assert word_row(db, log_id) == {"status": "pending", "chosen_sku": None}
+    assert scalar(db, "select count(*) from learned_aliases") == 0
+    assert "oatsyde" in sent[0][0]
+
+
+def test_a_product_that_was_not_offered_is_not_taught(bot, db, reader, monkeypatch):
+    _, log_id = ask_about_oatsyde(bot, db, reader, monkeypatch)
+    _, sent = tap(bot, f"word:{log_id}:{ALMOND}")
+    assert sent[0][0] == learning.WORD_ANSWERED
+    assert word_row(db, log_id) == {"status": "pending", "chosen_sku": None}
+    assert scalar(db, "select count(*) from learned_aliases") == 0
+
+
+def test_another_accounts_tap_does_not_teach_the_word(bot, db, reader, monkeypatch):
+    _, log_id = ask_about_oatsyde(bot, db, reader, monkeypatch)
+    _, sent = tap(bot, f"word:{log_id}:{OAT}", user_id=OTHER_CAFE)
+    assert sent[0][0] == learning.WORD_ANSWERED
+    assert word_row(db, log_id) == {"status": "pending", "chosen_sku": None}
+
+
+def test_a_second_tap_is_already_answered(bot, db, reader, monkeypatch):
+    _, log_id = ask_about_oatsyde(bot, db, reader, monkeypatch)
+    tap(bot, f"word:{log_id}:{OAT}")
+    _, sent = tap(bot, f"word:{log_id}:{OAT}")
+    assert sent[0][0] == learning.WORD_ANSWERED
+
+
+def test_tapping_a_not_sold_offer_does_not_teach(bot, db, reader, monkeypatch):
+    order(reader, monkeypatch, known_line(), unknown_line("coconut milk", "not_sold", [ALMOND]))
+    run(bot.on_text(CAFE, CHAT, "order"))
+    log_id = scalar(db, "select id from word_log where word = 'coconut milk'")
+    _, sent = tap(bot, f"word:{log_id}:{ALMOND}")
+    assert word_row(db, log_id) == {"status": "pending", "chosen_sku": None}
+    assert scalar(db, "select count(*) from learned_aliases") == 0
+    assert sent[0][0].startswith("Barista Almond Milk 1L isn't on your draft yet.")

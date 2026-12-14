@@ -245,6 +245,18 @@ class Database:
                 )
         return rows
 
+    def word_question(self, log_id: int, customer_id: str) -> dict | None:
+        with self.pool.connection() as conn:
+            return conn.execute(
+                "select id, order_id, word, quantity, question_kind, offered_skus, status"
+                " from word_log where id = %s and customer_id = %s",
+                (log_id, customer_id),
+            ).fetchone()
+
+    def teach_word(self, log_id: int, sku: str) -> str:
+        with self.pool.connection() as conn:
+            return conn.execute("select teach_word(%s, %s) as outcome", (log_id, sku)).fetchone()["outcome"]
+
     def pending_words(self, order_id: str | None) -> list[str]:
         if order_id is None:
             return []

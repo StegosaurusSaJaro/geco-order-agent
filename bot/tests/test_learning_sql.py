@@ -446,9 +446,9 @@ def test_pg_temp_shadowing_blocked(db):
 
     with psycopg.connect(db.pool.conninfo) as conn, conn.transaction():
         log_id = conn.execute(
-            "insert into public.word_log (customer_id, word, question_kind)"
-            " values (%s, 'oattest', 'did_you_mean') returning id",
-            (CUSTOMER_1,),
+            "insert into public.word_log (customer_id, word, question_kind, offered_skus)"
+            " values (%s, 'oattest', 'did_you_mean', %s) returning id",
+            (CUSTOMER_1, [SKU_OAT]),
         ).fetchone()[0]
         conn.execute("set local role service_role")
         conn.execute(
@@ -493,3 +493,12 @@ def test_word_log_nan_and_whitespace_rejected(db):
                 " values (E'\\t\\n', %s, %s, 'buyer')",
                 (SKU_OAT, CUSTOMER_1),
             )
+
+
+def test_a_product_that_was_not_offered_cannot_be_taught(db):
+    log_id = _insert_word_log(db, CUSTOMER_1, "oatsyde", offered_skus=[SKU_OAT])
+    with pytest.raises(errors.InvalidParameterValue):
+        _teach(db, log_id, SKU_ARABICA)
+    assert scalar(db, "select count(*) from learned_aliases where lower(btrim(word)) = 'oatsyde'") == 0
+    assert scalar(db, "select status from word_log where id = %s", log_id) == "pending"
+    assert _teach(db, log_id, SKU_OAT) == "taught"
