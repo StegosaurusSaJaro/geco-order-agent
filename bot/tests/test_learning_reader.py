@@ -417,6 +417,9 @@ KNOWN_WORD_UNIT_CASES = [
     ("vanilya 750ml", "vanilya", "SAU-VAN-750", 1, True, "BTL"),
     ("vanilya 750ml x2", "vanilya", "SAU-VAN-750", 2, True, "BTL"),
     ("asukal puti 5kg x2", "asukal puti", SUGAR, 2, True, "SACK5KG"),
+    ("asukal puti 5 kilos", "asukal puti", SUGAR, 5, False, None),
+    ("asukal puti 5kg", "asukal puti", SUGAR, 1, True, "SACK5KG"),
+    ("joe beans 3kg", "joe beans", ARABICA, 3, True, "BAG1KG"),
 ]
 
 

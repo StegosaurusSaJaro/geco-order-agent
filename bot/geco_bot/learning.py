@@ -126,9 +126,9 @@ def _product_packaging_kind(product: dict) -> str | None:
     return None
 
 
-def _measures(text: str) -> list[tuple[int, Decimal | None, str]]:
+def _measures(text: str) -> list[tuple[int, int, Decimal | None, str]]:
     return [
-        (m.start(), Decimal(m.group(1)) if m.group(1) else None, MEASURE_UNITS[m.group(2)])
+        (m.start(), m.end(), Decimal(m.group(1)) if m.group(1) else None, MEASURE_UNITS[m.group(2)])
         for m in MEASURE_PHRASE.finditer(text)
     ]
 
@@ -137,7 +137,7 @@ def _sizes(*texts: str) -> set[tuple[Decimal, str]]:
     return {
         (amount, unit)
         for text in texts
-        for _, amount, unit in _measures((text or "").lower())
+        for _, _, amount, unit in _measures((text or "").lower())
         if amount is not None
     }
 
@@ -161,10 +161,13 @@ def _buyer_named_different_measure(
     pack_sizes = _sizes(product.get("unit_name", ""))
     item_sizes = pack_sizes | _sizes(product.get("name", ""), *(product.get("aliases") or ()))
     packs = Decimal(str(quantity))
-    for start, amount, unit in _measures(text):
+    pack_units = {own_unit for _, own_unit in pack_sizes}
+    for start, end, amount, unit in _measures(text):
         if amount is None:
             return True
-        if start > word_start or text[:start].strip():
+        names_count = re.search(r"\d", text[:start] + text[end:]) is not None
+        is_label = start > word_start or bool(text[:start].strip())
+        if is_label and (names_count or unit not in pack_units):
             if (amount, unit) not in item_sizes:
                 return True
         elif not any(unit == own_unit and amount == packs * size for size, own_unit in pack_sizes):
