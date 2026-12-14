@@ -1,0 +1,119 @@
+'use client';
+
+import { useEffect, useRef } from 'react';
+import { Bot } from 'lucide-react';
+import { Badge } from '@/components/ui/badge';
+import { formatDateTime } from '@/lib/format';
+import { PlanCard, type ReplyView } from './PlanCard';
+import { JobList, type JobRow } from './JobList';
+
+export type GoalRow = {
+  id: number;
+  kind: 'question' | 'goal' | 'opening' | 'supplier_order' | 'finished';
+  staff_text: string | null;
+  suggested_question: string | null;
+  picked_items: string[] | null;
+  reply: string | null;
+  reply_view: ReplyView | null;
+  goal_id: number | null;
+  created_at: string;
+  picked_up_at: string | null;
+  answered_at: string | null;
+  finished_at: string | null;
+};
+
+type ChatThreadProps = {
+  goals: GoalRow[];
+  jobsByGoal: Record<number, JobRow[]>;
+};
+
+const NEAR_BOTTOM_PX = 80;
+
+function renderStatusBadge(goal: GoalRow, jobCount: number) {
+  if (!goal.reply && !goal.reply_view && jobCount === 0) {
+    return <Badge variant="outline">Working</Badge>;
+  }
+  if (goal.reply_view?.advice_only === true) {
+    return <Badge variant="outline">Advice only</Badge>;
+  }
+  if (goal.kind === 'goal' || goal.reply_view?.advice_only === false || jobCount > 0) {
+    return <Badge variant="outline">Work started</Badge>;
+  }
+  return null;
+}
+
+export function ChatThread({ goals, jobsByGoal }: ChatThreadProps) {
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const mountedRef = useRef(false);
+  const nearBottomRef = useRef(true);
+  const prevLengthRef = useRef(0);
+
+  const latestGoal = goals[goals.length - 1];
+  const latestJobCount = latestGoal ? (jobsByGoal[latestGoal.id]?.length ?? 0) : 0;
+  const latestSignature = latestGoal
+    ? `${latestGoal.id}:${latestGoal.reply ?? ''}:${latestGoal.answered_at ?? ''}:${latestGoal.finished_at ?? ''}:${latestGoal.reply_view ? 1 : 0}:${latestJobCount}`
+    : '';
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    if (!mountedRef.current) {
+      mountedRef.current = true;
+      el.scrollTop = el.scrollHeight;
+      prevLengthRef.current = goals.length;
+      return;
+    }
+    if ((goals.length > prevLengthRef.current || nearBottomRef.current) && nearBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+    prevLengthRef.current = goals.length;
+  }, [goals.length, latestSignature]);
+
+  const handleScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    nearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < NEAR_BOTTOM_PX;
+  };
+
+  if (goals.length === 0) {
+    return (
+      <div ref={scrollRef} className="flex-1 overflow-y-auto p-4 grid place-items-center text-sm text-muted-foreground text-center">
+        No messages yet. Ask the Orchestrator a question below.
+      </div>
+    );
+  }
+
+  return (
+    <div ref={scrollRef} onScroll={handleScroll} className="flex-1 overflow-y-auto overflow-x-hidden p-4 space-y-6">
+      {goals.map((goal) => {
+        const jobs = jobsByGoal[goal.id] ?? [];
+        const badge = renderStatusBadge(goal, jobs.length);
+        return (
+          <div key={goal.id} className="space-y-3 min-w-0">
+            {goal.staff_text && (
+              <div className="flex justify-end">
+                <div className="bg-sidebar-accent text-foreground rounded-2xl rounded-br-sm px-3.5 py-2 text-sm max-w-[85%] break-words">
+                  {goal.staff_text}
+                </div>
+              </div>
+            )}
+            <div className="flex items-start gap-3 min-w-0">
+              <div className="size-8 shrink-0 rounded-lg bg-primary text-primary-foreground grid place-items-center">
+                <Bot className="size-4" />
+              </div>
+              <div className="min-w-0 flex-1 space-y-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-semibold text-sm">Orchestrator</span>
+                  <span className="text-xs text-muted-foreground tabular-nums">{formatDateTime(goal.created_at)}</span>
+                  {badge}
+                </div>
+                <PlanCard goalId={goal.id} kind={goal.kind} staffText={goal.staff_text} reply={goal.reply} replyView={goal.reply_view} />
+                <JobList jobs={jobs} />
+              </div>
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
