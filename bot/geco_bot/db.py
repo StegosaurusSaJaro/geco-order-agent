@@ -226,7 +226,7 @@ class Database:
     def log_words(
         self, message_id: str | None, customer_id: str, order_id: str | None, items: list[dict]
     ) -> list[dict]:
-        seen = {normalize_word(word) for word in self.pending_words(order_id)}
+        seen = {normalize_word(word) for word in self.listed_words(order_id)}
         rows = []
         with self.pool.connection() as conn, conn.transaction():
             for item in items:
@@ -245,7 +245,7 @@ class Database:
                 )
         return rows
 
-    def pending_words(self, order_id: str | None) -> list[str]:
+    def listed_words(self, order_id: str | None) -> list[str]:
         if order_id is None:
             return []
         with self.pool.connection() as conn:
@@ -343,16 +343,34 @@ class Database:
         customer_id: str,
         lines: list[dict],
         total: Decimal,
+        expected_token: str,
         po_number: str | None = None,
-    ) -> bool:
+    ) -> str:
         with self.pool.connection() as conn, conn.transaction():
-            updated = conn.execute(
-                "update orders set total = %s, po_number = coalesce(%s, po_number), updated_at = now()"
-                " where id = %s and customer_id = %s and status = 'draft' returning id",
-                (total, po_number, order_id, customer_id),
+            order = conn.execute(
+                "select status::text, conversation_id from orders where id = %s and customer_id = %s for update",
+                (order_id, customer_id),
             ).fetchone()
-            if updated is None:
-                return False
+            if order is None:
+                return "closed"
+            if order["status"] != "draft":
+                newer = conn.execute(
+                    "select 1 from orders where customer_id = %s and conversation_id = %s and status = 'draft'",
+                    (customer_id, order["conversation_id"]),
+                ).fetchone()
+                return "closed" if newer is None else "stale"
+            saved = conn.execute(
+                "select sku, quantity, unit_code from order_lines"
+                " where order_id = %s and version = %s order by line_no",
+                (order_id, LINE_VERSION),
+            ).fetchall()
+            if orders.draft_token(saved) != expected_token:
+                return "stale"
+            conn.execute(
+                "update orders set total = %s, po_number = coalesce(%s, po_number), updated_at = now()"
+                " where id = %s",
+                (total, po_number, order_id),
+            )
             conn.execute(
                 "delete from order_lines where order_id = %s and version = %s",
                 (order_id, LINE_VERSION),
@@ -364,7 +382,7 @@ class Database:
                     (order_id, LINE_VERSION, line_no, line["sku"], line["quantity"], line["unit_code"],
                      line["unit_price"], line["line_total"]),
                 )
-        return True
+        return "updated"
 
     def order_belongs_to(self, order_id: str, customer_id: str, conversation_id: str) -> bool:
         with self.pool.connection() as conn:
