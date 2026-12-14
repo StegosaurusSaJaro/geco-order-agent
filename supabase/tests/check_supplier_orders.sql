@@ -46,8 +46,8 @@ begin
     values ('goal', 'Restock check', array['restock'])
     returning id into v_goal_id;
 
-    insert into public.jobs (goal_id, agent, task, reason)
-    values (v_goal_id, 'restock', 'draft_supplier_order', 'Low stock')
+    insert into public.jobs (goal_id, agent, task, reason, status)
+    values (v_goal_id, 'restock', 'draft_supplier_order', 'Low stock', 'running')
     returning id into v_job_id;
 
     set local role service_role;
