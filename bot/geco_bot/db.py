@@ -236,10 +236,10 @@ class Database:
                 seen.add(key)
                 rows.append(
                     conn.execute(
-                        "insert into word_log (message_id, customer_id, order_id, word, quantity, question_kind,"
-                        " offered_skus) values (%s, %s, %s, %s, %s, %s, %s)"
+                        "insert into word_log (message_id, customer_id, order_id, word, quantity, buyer_unit,"
+                        " question_kind, offered_skus) values (%s, %s, %s, %s, %s, %s, %s, %s)"
                         " returning id, word, question_kind, offered_skus",
-                        (message_id, customer_id, order_id, item["word"], item["quantity"],
+                        (message_id, customer_id, order_id, item["word"], item["quantity"], item["buyer_unit"],
                          item["question_kind"], item["offered_skus"]),
                     ).fetchone()
                 )
@@ -250,7 +250,7 @@ class Database:
             return []
         with self.pool.connection() as conn:
             rows = conn.execute(
-                "select word from word_log where order_id = %s and status = 'pending' order by id",
+                "select word from word_log where order_id = %s and listed order by id",
                 (order_id,),
             ).fetchall()
         return [r["word"] for r in rows]

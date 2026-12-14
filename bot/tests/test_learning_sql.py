@@ -1,11 +1,13 @@
+import subprocess
 import threading
+import uuid
 from decimal import Decimal
 
 import psycopg
 import pytest
 from psycopg import errors
 
-from conftest import scalar
+from conftest import PG_BIN, REPO, scalar
 
 STAFF_ID = "40000000-0000-4000-8000-000000000001"
 CUSTOMER_1 = "10000000-0000-4000-8000-000000000001"
@@ -13,6 +15,8 @@ CUSTOMER_2 = "10000000-0000-4000-8000-000000000002"
 CONV_1 = "20000000-0000-4000-8000-000000000001"
 SKU_OAT = "DRY-OAT-1L"
 SKU_ARABICA = "COF-ARB-1K"
+WORD_CHOICE_MIGRATION = "20261215000100_word_choice.sql"
+EXISTING_STATUSES = ("pending", "taught", "shared", "approved", "dismissed", "expired")
 
 
 def _insert_word_log(
@@ -446,9 +450,9 @@ def test_pg_temp_shadowing_blocked(db):
 
     with psycopg.connect(db.pool.conninfo) as conn, conn.transaction():
         log_id = conn.execute(
-            "insert into public.word_log (customer_id, word, question_kind)"
-            " values (%s, 'oattest', 'did_you_mean') returning id",
-            (CUSTOMER_1,),
+            "insert into public.word_log (customer_id, word, question_kind, offered_skus)"
+            " values (%s, 'oattest', 'did_you_mean', %s) returning id",
+            (CUSTOMER_1, [SKU_OAT]),
         ).fetchone()[0]
         conn.execute("set local role service_role")
         conn.execute(
@@ -493,3 +497,56 @@ def test_word_log_nan_and_whitespace_rejected(db):
                 " values (E'\\t\\n', %s, %s, 'buyer')",
                 (SKU_OAT, CUSTOMER_1),
             )
+
+
+def test_old_decided_words_are_not_listed(server):
+    name = "m_" + uuid.uuid4().hex[:12]
+    url = f"{server}/{name}"
+    migrations = REPO / "supabase/migrations"
+    earlier = sorted(
+        (p for p in migrations.glob("*.sql") if p.name < WORD_CHOICE_MIGRATION), key=lambda p: p.name
+    )
+
+    def apply(path):
+        subprocess.run([PG_BIN / "psql", url, "-v", "ON_ERROR_STOP=1", "-q", "-f", path], check=True, capture_output=True)
+
+    with psycopg.connect(f"{server}/postgres", autocommit=True) as admin:
+        admin.execute(f"create database {name}")
+    try:
+        for path in [REPO / "supabase/tests/stubs.sql", *earlier, REPO / "supabase/seed.sql"]:
+            apply(path)
+        with psycopg.connect(url) as conn:
+            for status in EXISTING_STATUSES:
+                conn.execute(
+                    "insert into word_log (customer_id, word, question_kind, status)"
+                    " values (%s, %s, 'did_you_mean', %s)",
+                    (CUSTOMER_1, status, status),
+                )
+        apply(migrations / WORD_CHOICE_MIGRATION)
+        with psycopg.connect(url) as conn:
+            rows = conn.execute("select status, listed, buyer_unit from word_log").fetchall()
+    finally:
+        with psycopg.connect(f"{server}/postgres", autocommit=True) as admin:
+            admin.execute(f"drop database {name} with (force)")
+    assert sorted(rows) == sorted((status, status == "pending", "") for status in EXISTING_STATUSES)
+
+
+def test_a_product_that_was_not_offered_cannot_be_taught(db):
+    cases = [("oatsyde", [SKU_OAT]), ("oatsyda", []), ("oatsydo", [SKU_OAT, None])]
+    for word, offered in cases:
+        log_id = _insert_word_log(db, CUSTOMER_1, word, offered_skus=offered)
+        with pytest.raises(errors.InvalidParameterValue, match="product was not offered for this word"):
+            _teach(db, log_id, SKU_ARABICA)
+        assert scalar(db, "select count(*) from learned_aliases where lower(btrim(word)) = %s", word) == 0
+        assert scalar(db, "select status from word_log where id = %s", log_id) == "pending"
+        if SKU_OAT in offered:
+            assert _teach(db, log_id, SKU_OAT) == "taught"
+
+
+def test_chosen_is_an_allowed_status(db):
+    log_id = _insert_word_log(db, CUSTOMER_1, "oatsyde", offered_skus=[SKU_OAT])
+    with db.pool.connection() as conn:
+        conn.execute("update word_log set status = 'chosen' where id = %s", (log_id,))
+    assert scalar(db, "select status from word_log where id = %s", log_id) == "chosen"
+    with pytest.raises(errors.CheckViolation), db.pool.connection() as conn:
+        conn.execute("update word_log set status = 'guessed' where id = %s", (log_id,))
