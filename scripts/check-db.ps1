@@ -15,17 +15,49 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 $supabase = Join-Path $repoRoot 'supabase'
 
 $jsonTypeofHits = @()
-$jsonTypeofPattern = '(?is)\bjsonb?_typeof\s*\((?:[^()]+|\([^()]*\))*->(?:[^()]+|\([^()]*\))*\)\s*(?:<>|!=)'
+$jsonTypeofCallPattern = '(?is)\bjsonb?_typeof\s*\('
+$jsonTypeofOpPattern = '(?is)^\s*(?:<>|!=|not\s+in\b)'
 foreach ($sqlFile in @(Get-SqlFiles (Join-Path $supabase 'migrations') '*.sql')) {
   $content = [System.IO.File]::ReadAllText($sqlFile)
-  foreach ($match in [regex]::Matches($content, $jsonTypeofPattern)) {
-    $line = ($content.Substring(0, $match.Index).Split([char]"`n")).Length
-    $relPath = $sqlFile.Substring($repoRoot.Length + 1).Replace('\', '/')
-    $jsonTypeofHits += "${relPath}:$line"
+  foreach ($match in [regex]::Matches($content, $jsonTypeofCallPattern)) {
+    $start = $match.Index + $match.Length
+    $depth = 1
+    $inSingleQuote = $false
+    $i = $start
+    while ($i -lt $content.Length -and $depth -gt 0) {
+      $ch = $content[$i]
+      if ($inSingleQuote) {
+        if ($ch -eq "'") {
+          if ($i + 1 -lt $content.Length -and $content[$i + 1] -eq "'") {
+            $i++
+          } else {
+            $inSingleQuote = $false
+          }
+        }
+      } else {
+        if ($ch -eq "'") {
+          $inSingleQuote = $true
+        } elseif ($ch -eq '(') {
+          $depth++
+        } elseif ($ch -eq ')') {
+          $depth--
+        }
+      }
+      $i++
+    }
+    if ($depth -eq 0) {
+      $arg = $content.Substring($start, $i - 1 - $start)
+      $after = $content.Substring($i, [Math]::Min(256, $content.Length - $i))
+      if (($arg.Contains('->') -or $arg.Contains('#>')) -and [regex]::IsMatch($after, $jsonTypeofOpPattern)) {
+        $line = ($content.Substring(0, $match.Index).Split([char]"`n")).Length
+        $relPath = $sqlFile.Substring($repoRoot.Length + 1).Replace('\', '/')
+        $jsonTypeofHits += "${relPath}:$line"
+      }
+    }
   }
 }
 if ($jsonTypeofHits.Count -gt 0) {
-  throw "Unsafe json_typeof/jsonb_typeof comparison with <> or != on a JSON key (use is distinct from): $($jsonTypeofHits -join ', ')"
+  throw "Unsafe json_typeof/jsonb_typeof comparison with <> or != or not in on a JSON key (use is distinct from): $($jsonTypeofHits -join ', ')"
 }
 
 $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().ToString())
