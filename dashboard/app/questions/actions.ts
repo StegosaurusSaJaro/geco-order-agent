@@ -10,6 +10,14 @@ export type QuestionActionResult = {
   message: string;
 };
 
+export type ConfirmTarget =
+  | { kind: 'entry'; entryId: number }
+  | { kind: 'fact'; sku: string; fact: string; value: 'yes' | 'no' };
+
+export type UndoTarget =
+  | { kind: 'entry'; entryId: number }
+  | { kind: 'fact'; sku: string; fact: string };
+
 type Supabase = Awaited<ReturnType<typeof requireUser>>['supabase'];
 
 type RpcResponse = {
@@ -18,9 +26,16 @@ type RpcResponse = {
 };
 
 const QUESTIONS_PATH = '/questions';
+const STALE_VALUE_SQLSTATE = '22023';
 
 const SENT_TO_BUYER_MESSAGE = 'Sent to Buyer.';
 const ALREADY_HANDLED_MESSAGE = 'Already handled.';
+const CONFIRMED_MESSAGE = 'Confirmed.';
+const UNDONE_MESSAGE = 'Save undone.';
+const ALREADY_CHANGED_MESSAGE =
+  'Already changed, reload to see the current answer.';
+const STALE_VALUE_MESSAGE =
+  'The saved value changed since the page loaded. Reloading to see the current answer.';
 const UNEXPECTED_RESPONSE_MESSAGE = 'Unexpected action response.';
 
 export async function runQuestionAction(
@@ -60,5 +75,38 @@ export async function answerQuestionAction(
     'answered',
     SENT_TO_BUYER_MESSAGE,
     ALREADY_HANDLED_MESSAGE
+  );
+}
+
+export async function confirmAnswerAction(
+  target: ConfirmTarget
+): Promise<QuestionActionResult> {
+  const params =
+    target.kind === 'entry'
+      ? { p_entry_id: target.entryId }
+      : { p_sku: target.sku, p_fact: target.fact, p_value: target.value };
+
+  return runQuestionAction(
+    (supabase) => supabase.rpc('confirm_answer', params),
+    'confirmed',
+    CONFIRMED_MESSAGE,
+    ALREADY_CHANGED_MESSAGE,
+    { sqlState: STALE_VALUE_SQLSTATE, message: STALE_VALUE_MESSAGE }
+  );
+}
+
+export async function undoSaveAction(
+  target: UndoTarget
+): Promise<QuestionActionResult> {
+  const params =
+    target.kind === 'entry'
+      ? { p_entry_id: target.entryId }
+      : { p_sku: target.sku, p_fact: target.fact };
+
+  return runQuestionAction(
+    (supabase) => supabase.rpc('undo_save', params),
+    'undone',
+    UNDONE_MESSAGE,
+    ALREADY_CHANGED_MESSAGE
   );
 }
