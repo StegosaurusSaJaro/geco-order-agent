@@ -105,6 +105,22 @@ MEASURE_UNITS = {
     "dosenas": "dozen",
     "dosenang": "dozen",
 }
+FILLER_WORDS = frozenset({
+    "po",
+    "pa",
+    "na",
+    "ng",
+    "of",
+    "more",
+    "para",
+    "for",
+    "please",
+    "pls",
+    "and",
+    "at",
+    "thanks",
+    "salamat",
+})
 WORD_PATTERN = re.compile(r"[a-z0-9]+")
 LEADING_QUANTITY_WORD = re.compile(r"\d+([a-z]+)")
 _MEASURE_UNIT_ALTS = "|".join(sorted(MEASURE_UNITS, key=len, reverse=True))
@@ -113,6 +129,7 @@ PLAIN_NUMBER_BEFORE_UNIT = re.compile(r"(?:^|(?<=[\s(\[])|(?<=\dx))(\d+(?:\.\d+)
 PACK_COUNT_WORD_PATTERN = re.compile(r"(?<![a-z0-9])(\d+(?:\.\d+)?)\s*([a-z]+)(?![a-z0-9])")
 X_BEFORE_COUNT_PATTERN = re.compile(r"(?<![a-z0-9])x\s*(\d+(?:\.\d+)?)(?![a-z0-9])")
 COUNT_BEFORE_X_PATTERN = re.compile(r"(?<![a-z0-9])(\d+(?:\.\d+)?)\s*x(?![a-z0-9])")
+NUMBER_FOLLOWED_BY_WORD_PATTERN = re.compile(r"(?<![a-z0-9.,/\-])(\d+(?:\.\d+)?)\s*([a-z]+)(?![a-z0-9])")
 
 
 def clean_text(text: str | None) -> str:
@@ -272,17 +289,22 @@ def _has_separate_pack_count(
     return False
 
 
+def _strip_learned_word(raw_text: str, known_word: str) -> tuple[str, str | None]:
+    learned_regex = _learned_word_regex(known_word)
+    stripped = raw_text or ""
+    if learned_regex is not None:
+        pattern = re.compile(rf"(?<![a-z0-9]){learned_regex}(?![a-z0-9])", re.IGNORECASE)
+        stripped = pattern.sub(lambda m: " " * len(m.group(0)), stripped)
+    return stripped, learned_regex
+
+
 def _buyer_named_invalid_measure(
     raw_text: str,
     known_word: str,
     quantity: float | None,
     product: dict,
 ) -> bool:
-    learned_regex = _learned_word_regex(known_word)
-    stripped = raw_text or ""
-    if learned_regex is not None:
-        pattern = re.compile(rf"(?<![a-z0-9]){learned_regex}(?![a-z0-9])", re.IGNORECASE)
-        stripped = pattern.sub(lambda m: " " * len(m.group(0)), stripped)
+    stripped, learned_regex = _strip_learned_word(raw_text, known_word)
     measures, has_unreadable = _extract_measures(stripped)
     if not measures and not has_unreadable:
         return False
@@ -310,6 +332,45 @@ def _buyer_named_invalid_measure(
     return True
 
 
+def _buyer_named_unrecognised_unit_word(
+    raw_text: str,
+    known_word: str,
+    product_words: str,
+    quantity: float | None,
+    product: dict,
+) -> bool:
+    if quantity is None:
+        return False
+    qty = Decimal(str(quantity))
+    if not qty.is_finite() or qty <= 0:
+        return False
+    stripped, learned_regex = _strip_learned_word(raw_text, known_word)
+    measures, _ = _extract_measures(stripped)
+    own_kind = _product_packaging_kind(product)
+    if _has_separate_pack_count(
+        raw_text or "",
+        stripped,
+        measures,
+        qty,
+        learned_regex,
+        own_kind,
+    ):
+        return False
+    recognised = set(FILLER_WORDS)
+    recognised.add("x")
+    recognised.update(_split_words(product_words))
+    recognised.update(_split_words(product.get("name", "")))
+    for alias in product.get("aliases") or ():
+        recognised.update(_split_words(alias))
+    if own_kind is not None:
+        recognised.update(word for word, kind in PACKAGING_WORDS.items() if kind == own_kind)
+    non_measure_stripped = _mask_spans(stripped, [(start, end) for _, _, start, end in measures]).lower()
+    for match in NUMBER_FOLLOWED_BY_WORD_PATTERN.finditer(non_measure_stripped):
+        if Decimal(match.group(1)) == qty and match.group(2) not in recognised:
+            return True
+    return False
+
+
 def resolve_line(
     line,
     known_words: dict[str, str] | None = None,
@@ -334,16 +395,14 @@ def resolve_line(
             if catalog_by_sku is not None:
                 product = catalog_by_sku[matched_sku]
                 raw_text = getattr(line, "raw_text", "")
-                if _buyer_named_different_unit(
-                    raw_text,
-                    matched_word,
-                    getattr(line, "product_words", ""),
-                    product,
-                ) or _buyer_named_invalid_measure(
-                    raw_text,
-                    matched_word,
-                    getattr(line, "quantity", None),
-                    product,
+                product_words = getattr(line, "product_words", "")
+                quantity = getattr(line, "quantity", None)
+                if (
+                    _buyer_named_different_unit(raw_text, matched_word, product_words, product)
+                    or _buyer_named_invalid_measure(raw_text, matched_word, quantity, product)
+                    or _buyer_named_unrecognised_unit_word(
+                        raw_text, matched_word, product_words, quantity, product
+                    )
                 ):
                     updates["unit"] = NO_MATCH
                 else:
