@@ -136,7 +136,8 @@ def unknown_item(line, catalog_by_sku: dict[str, dict]) -> dict | None:
     for item in unmatched_suggestions([line], catalog_by_sku):
         word = capped_text(item["word"]) or capped_text(item["raw_text"])
         if word:
-            return {**item, "word": word, "quantity": _logged_quantity(item["quantity"])}
+            quantity = _logged_quantity(item["quantity"])
+            return {**item, "word": word, "quantity": quantity, "buyer_unit": line.buyer_unit}
     return None
 
 
