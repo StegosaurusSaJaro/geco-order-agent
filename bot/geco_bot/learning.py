@@ -150,21 +150,17 @@ def _buyer_named_different_measure(
     quantity: float,
 ) -> bool:
     text = (raw_text or "").lower()
-    word_starts = []
     for words in (known_word, product_words):
         key = normalize_word(words)
         if key:
-            pattern = rf"(?<![a-z0-9]){re.escape(key)}(?![a-z0-9])"
-            word_starts.extend(m.start() for m in re.finditer(pattern, text))
-            text = re.sub(pattern, lambda m: " " * len(m.group()), text)
-    word_start = min(word_starts, default=len(text))
+            text = re.sub(rf"(?<![a-z0-9]){re.escape(key)}(?![a-z0-9])", " ", text)
     pack_sizes = _sizes(product.get("unit_name", ""))
     item_sizes = pack_sizes | _sizes(product.get("name", ""), *(product.get("aliases") or ()))
     packs = Decimal(str(quantity))
     for start, amount, unit in _measures(text):
         if amount is None:
             return True
-        if start > word_start or text[:start].strip():
+        if text[:start].strip():
             if (amount, unit) not in item_sizes:
                 return True
         elif not any(unit == own_unit and amount == packs * size for size, own_unit in pack_sizes):
