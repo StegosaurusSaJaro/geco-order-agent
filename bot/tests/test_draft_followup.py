@@ -19,7 +19,7 @@ def create_almond_draft(bot, reader, monkeypatch, quantity=2):
         reader,
         monkeypatch,
         intent="order",
-        lines=[{"sku": ALMOND, "quantity": quantity, "unit": "CTN12", "raw_text": f"{quantity} ctn almond milk"}],
+        lines=[{"sku": ALMOND, "quantity": quantity, "unit": "CTN12", "raw_text": f"{quantity} ctn almond milk", "product_words": "Barista Almond Milk 1L"}],
         reply="Got it.",
     )
     draft = run(bot.on_text(CAFE, CHAT, f"{quantity} ctn almond milk"))
