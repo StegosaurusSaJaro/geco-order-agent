@@ -2,13 +2,14 @@ import hashlib
 import re
 from decimal import Decimal
 
-from geco_bot.learning import listed_words
+from geco_bot.learning import capped_text, listed_words
 
 PLACEHOLDER = re.compile(r"\$?\{(price|stock):([A-Z0-9-]+)\}")
 CENT = Decimal("0.01")
 DRAFT_HEADING = "Draft order"
 DRAFT_DIVIDER = "──────────"
 REMOVED_PREFIX = "Removed from your draft: "
+MAX_REFUSED_LINES = 5
 CATEGORY_LABELS = {
     "dairy": "DAIRY",
     "coffee_tea": "COFFEE & TEA",
@@ -67,6 +68,7 @@ def draft_text(
     dropped: list[str],
     heading: str = DRAFT_HEADING,
     not_included: list[str] | None = None,
+    refused_note: str = "",
 ) -> str:
     rows = [heading, ""]
     for n, line in enumerate(lines, start=1):
@@ -81,10 +83,29 @@ def draft_text(
     rows.extend([DRAFT_DIVIDER, f"Total: {money(total)}"])
     if dropped:
         rows.append("I couldn't match: " + ", ".join(dropped))
+    if refused_note:
+        rows.append(refused_note)
     if not_included:
         rows.append(not_included_text(not_included))
     rows.extend(["", "Tap Confirm to place it or Cancel to drop it."])
     return "\n".join(rows)
+
+
+def refused_text(refused: list[dict], catalog_by_sku: dict[str, dict]) -> str:
+    if not refused:
+        return ""
+    lines = []
+    for entry in refused[:MAX_REFUSED_LINES]:
+        product = catalog_by_sku[entry["sku"]]
+        label = capped_text(entry["label"])
+        lines.append(
+            f'"{label}": we don\'t sell {product["name"]} by that. We sell it by the {product["unit_name"]}.'
+        )
+    extra = len(refused) - MAX_REFUSED_LINES
+    if extra > 0:
+        noun = "item" if extra == 1 else "items"
+        lines.append(f"And {extra} more {noun} we don't sell by the unit you asked for.")
+    return "\n".join(lines)
 
 
 def dropped_text(dropped: list[str]) -> str:

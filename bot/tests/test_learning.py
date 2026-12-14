@@ -225,9 +225,8 @@ def test_unknown_words_are_kept_apart_from_dropped_lines(bot, db, reader, monkey
     order(reader, monkeypatch, *known, wrong_unit, unknown_line("oatsyde"))
     reply = run(bot.on_text(CAFE, CHAT, "order"))
     assert bool(reply.order_id) is with_draft
-    couldnt = next(row for row in reply.text.splitlines() if row.startswith("I couldn't match"))
-    assert "2 sacks almond" in couldnt
-    assert "oatsyde" not in couldnt
+    assert '"2 sacks almond": we don\'t sell Barista Almond Milk 1L by that. We sell it by the Carton of 12.' in reply.text
+    assert "I couldn't match" not in reply.text
     assert NOT_INCLUDED in reply.text
     assert [r["word"] for r in logged_rows(db)] == ["oatsyde"]
 
@@ -496,3 +495,36 @@ def test_an_edit_that_does_not_name_the_word_keeps_it_listed(bot, db, reader, mo
     edited = run(bot.on_text(CAFE, CHAT, "add 2 ctn almond milk"))
     assert edited.order_id == first.order_id
     assert NOT_INCLUDED in edited.text
+
+
+def test_missed_learned_word_with_weight_unit_is_refused_not_charged(bot, db, reader, monkeypatch):
+    customer = db.customer_by_telegram_id(CAFE)
+    lines_before = scalar(db, "select count(*) from order_lines")
+    with db.pool.connection() as conn:
+        conn.execute(
+            "insert into learned_aliases (word, sku, customer_id, source) values (%s, %s, %s, 'buyer')",
+            ("asukal puti", "DRG-SGR-5K", customer.id),
+        )
+    answer(
+        reader,
+        monkeypatch,
+        intent="order",
+        reply="I have added 5 kg asukal puti.",
+        lines=[
+            {
+                "sku": learning.NO_MATCH,
+                "quantity": 5,
+                "unit": learning.NO_MATCH,
+                "buyer_unit": "weight",
+                "raw_text": "5 kg asukal puti",
+                "product_words": "asukal puti",
+                "question": "did_you_mean",
+                "suggestions": ["DRG-SGR-5K"],
+            }
+        ],
+    )
+    reply = run(bot.on_text(CAFE, CHAT, "5 kg asukal puti"))
+    assert reply.order_id is None
+    assert scalar(db, "select count(*) from order_lines") == lines_before
+    assert '"5 kg asukal puti": we don\'t sell Fine Caster Sugar by that. We sell it by the 5 kg Sack.' in reply.text
+    assert "I have added" not in reply.text

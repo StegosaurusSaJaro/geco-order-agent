@@ -42,6 +42,7 @@ REJECT_NOTICE_TEXT = "Sorry, we couldn't accept order {ref}. A member of the GEC
 OPEN_DRAFT_REMINDER = "You still have an open draft"
 DRAFT_REMINDER_INTENTS = ("question", "chit-chat")
 STALE_DRAFT_REPLY = "This draft has changed. Here is the latest one:"
+REFUSED_EDIT_UNCHANGED = "Your draft is unchanged. To change anything else, send that part again."
 
 
 @dataclass
@@ -248,7 +249,13 @@ class OrderBot:
             return Reply(join(said, body), order_id, draft_token=token)
         if reading.intent != "order" and not reading.edit_draft:
             return Reply(said)
-        kept, dropped, unknown = sort_lines(reading.lines, self.reader.catalog_by_sku)
+        kept, dropped, refused, unknown = sort_lines(reading.lines, self.reader.catalog_by_sku)
+        if refused:
+            said = ""
+        refused_edit = bool(refused and reading.edit_draft and draft and draft.get("lines"))
+        if refused_edit:
+            kept = []
+        refused_note = orders.refused_text(refused, self.reader.catalog_by_sku)
         po_number = learning.clean_text(reading.po_number) or None
         products = self.db.price_and_stock(customer.tier_id, [line["sku"] for line in kept])
         lines, unpriced, total = orders.price_lines(kept, products)
@@ -258,7 +265,13 @@ class OrderBot:
             rows = self.db.log_words(message_id, customer.id, open_order_id, unknown)
             words = self.db.pending_words(open_order_id) if open_order_id else [row["word"] for row in rows]
             return Reply(
-                join(said, orders.not_included_text(words), orders.dropped_text(dropped) if dropped else ""),
+                join(
+                    said,
+                    refused_note,
+                    REFUSED_EDIT_UNCHANGED if refused_edit else "",
+                    orders.not_included_text(words),
+                    orders.dropped_text(dropped) if dropped else "",
+                ),
                 follow_ups=self._questions(rows),
             )
         if reading.edit_draft and draft and self.db.replace_draft_lines(
@@ -283,7 +296,14 @@ class OrderBot:
                 said,
                 removed,
                 learning.released_text(released),
-                orders.draft_text(lines, products, total, dropped, not_included=self.db.pending_words(order_id)),
+                orders.draft_text(
+                    lines,
+                    products,
+                    total,
+                    dropped,
+                    not_included=self.db.pending_words(order_id),
+                    refused_note=refused_note,
+                ),
             ),
             order_id,
             draft_token=orders.draft_token(lines),
@@ -500,17 +520,18 @@ def file_source(kind: str, file_name: str | None, file_mime: str | None) -> str 
     return None
 
 
-def sort_lines(lines, catalog_by_sku: dict[str, dict]) -> tuple[list[dict], list[str], list[dict]]:
-    kept, dropped, unknown = [], [], []
+def sort_lines(lines, catalog_by_sku: dict[str, dict]) -> tuple[list[dict], list[str], list[dict], list[dict]]:
+    kept, dropped, refused, unknown = [], [], [], []
     for line in lines:
         item = learning.unknown_item(line, catalog_by_sku)
         if item:
             unknown.append(item)
             continue
-        good, bad = check_lines([line], catalog_by_sku)
+        good, bad, wrong_unit = check_lines([line], catalog_by_sku)
         kept += good
         dropped += bad
-    return kept, dropped, unknown
+        refused += wrong_unit
+    return kept, dropped, refused, unknown
 
 
 def choice_buttons(log_id: int, products: list[dict]) -> InlineKeyboardMarkup:
