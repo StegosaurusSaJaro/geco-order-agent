@@ -475,3 +475,23 @@ def test_tapping_a_not_sold_offer_does_not_teach(bot, db, reader, monkeypatch):
     assert word_row(db, log_id) == {"status": "pending", "chosen_sku": None}
     assert scalar(db, "select count(*) from learned_aliases") == 0
     assert sent[0][0].startswith("Barista Almond Milk 1L isn't on your draft yet.")
+
+
+def test_dropping_the_word_in_an_edit_clears_not_included(bot, db, reader, monkeypatch):
+    first, log_id = ask_about_oatsyde(bot, db, reader, monkeypatch)
+    order(reader, monkeypatch, known_line(), edit_draft=True)
+    edited = run(bot.on_text(CAFE, CHAT, "forget the oatsyde, just the oat milk"))
+    assert edited.order_id == first.order_id
+    assert NOT_INCLUDED not in edited.text
+    confirmed = run(bot.on_button(CAFE, CHAT, "confirm", edited.order_id, token=edited.draft_token))
+    assert "confirmed" in confirmed.text
+    assert NOT_INCLUDED not in confirmed.text
+    assert word_row(db, log_id) == {"status": "pending", "chosen_sku": None}
+
+
+def test_an_edit_that_does_not_name_the_word_keeps_it_listed(bot, db, reader, monkeypatch):
+    first, _ = ask_about_oatsyde(bot, db, reader, monkeypatch)
+    order(reader, monkeypatch, known_line(), known_line(ALMOND), edit_draft=True)
+    edited = run(bot.on_text(CAFE, CHAT, "add 2 ctn almond milk"))
+    assert edited.order_id == first.order_id
+    assert NOT_INCLUDED in edited.text

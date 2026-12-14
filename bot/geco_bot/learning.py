@@ -291,3 +291,15 @@ def picked_text(product_name: str) -> str:
 
 def none_text(word: str) -> str:
     return f'OK, none of those. "{word}" stays off your order, and our team will look at it.'
+
+
+def words_dropped_in_edit(pending: list[str], unknown: list[dict], buyer_text: str) -> list[str]:
+    still_asked = {normalize_word(item["word"]) for item in unknown}
+    said = normalize_word(clean_text(buyer_text))
+    dropped = []
+    for word in pending:
+        key = normalize_word(word)
+        mentioned = re.search(rf"(?<![a-z0-9]){re.escape(key)}(?![a-z0-9])", said)
+        if key not in still_asked and mentioned:
+            dropped.append(key)
+    return dropped

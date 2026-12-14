@@ -89,7 +89,9 @@ class OrderBot:
         draft: dict | None,
     ) -> Reply:
         reading = await self.reader.read(text, history, draft=draft, known_words=self.db.known_words(customer.id))
-        reply = self.compose(customer, conversation_id, reading, draft=draft, message_id=inbound_id)
+        reply = self.compose(
+            customer, conversation_id, reading, draft=draft, message_id=inbound_id, buyer_text=text
+        )
         self._record_reply(conversation_id, inbound_id, reply)
         return reply
 
@@ -227,6 +229,7 @@ class OrderBot:
         source: str = "text",
         draft: dict | None = None,
         message_id: str | None = None,
+        buyer_text: str = "",
     ) -> Reply:
         if reading is None:
             return Reply(READ_FAILED)
@@ -261,6 +264,8 @@ class OrderBot:
             draft["id"], customer.id, lines, total, po_number=po_number
         ):
             order_id = draft["id"]
+            dropped_words = learning.words_dropped_in_edit(self.db.pending_words(order_id), unknown, buyer_text)
+            self.db.release_words(order_id, dropped_words)
         else:
             order_id = self.db.create_draft(
                 customer.id, conversation_id, lines, total, source=source, po_number=po_number
@@ -474,6 +479,7 @@ class OrderBot:
             source=source,
             draft=draft,
             message_id=inbound_id,
+            buyer_text=caption or "",
         )
         self._record_reply(conversation_id, inbound_id, reply)
         return reply

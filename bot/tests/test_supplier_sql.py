@@ -315,3 +315,15 @@ def test_only_a_running_job_drafts_a_supplier_order(db, status):
 def test_unknown_job_is_refused(db):
     with pytest.raises(errors.InvalidParameterValue, match="unknown job"):
         draft_order(db, 999999, [{"sku": SKU_A, "packs": 2}])
+
+
+def test_whole_packs_written_as_decimals_are_saved(db):
+    order_id = draft_order(db, create_job(db), [{"sku": SKU_A, "packs": 2.0}])
+    assert scalar(db, "select drafted_packs from supplier_order_lines where supplier_order_id = %s", order_id) == 2
+    assert review_order(db, order_id, "approve", [{"sku": SKU_A, "packs": 3.0}]) == "sent"
+    assert scalar(db, "select approved_packs from supplier_order_lines where supplier_order_id = %s", order_id) == 3
+
+
+def test_fractional_packs_are_still_refused(db):
+    with pytest.raises(errors.InvalidParameterValue):
+        draft_order(db, create_job(db), [{"sku": SKU_A, "packs": 2.5}])
