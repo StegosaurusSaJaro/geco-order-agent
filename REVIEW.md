@@ -37,10 +37,10 @@ Changes to row policies, grants, `security definer` functions or sign-in are Hig
 
 ## When no model qualifies to verify
 
-The usual order of models is in the maintainer's own setup. Use this section only when that order leaves nobody, because each model there built the change, reported one of its findings, or is unavailable.
+The usual order of models is in the maintainer's own setup. Use this section only when that order leaves nobody, because each model there built or fixed the change, reported one of its hunt findings, or is disabled, at its quota hard stop, or stalled.
 
 - Verifier: Gemini 4 Hydrogen, medium effort.
-- Second opinion: Gemini 4 Neon, medium effort, even if Neon reported some of the findings.
-- Both run as fresh workers that never saw the build, and every finding they judge has a command they rerun.
+- Second opinion: Gemini 4 Neon, medium effort, only when the usual second-opinion order also leaves nobody, even if Neon reported some of the findings.
+- If Hydrogen built, fixed or reported a finding in the change, or Neon built or fixed it, do not use this fallback for that model's role. Ask Ryan.
 - Say in the verdict comment that this fallback was used and why.
-- If Hydrogen built the change or reported a finding in it, do not use this fallback for the verdict. Ask Ryan.
+- All other review rules from the maintainer's setup still apply.
