@@ -414,6 +414,9 @@ KNOWN_WORD_UNIT_CASES = [
     ("10 kilong asukal puti", "asukal puti", SUGAR, 10, False, None),
     ("2 dosenang itlog", "itlog", EGGS, 2, False, None),
     ("kilo asukal puti", "asukal puti", SUGAR, 1, False, None),
+    ("vanilya 750ml", "vanilya", "SAU-VAN-750", 1, True, "BTL"),
+    ("vanilya 750ml x2", "vanilya", "SAU-VAN-750", 2, True, "BTL"),
+    ("asukal puti 5kg x2", "asukal puti", SUGAR, 2, True, "SACK5KG"),
 ]
 
 
