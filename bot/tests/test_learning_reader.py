@@ -168,9 +168,10 @@ def test_exact_known_word_missed_by_ai_is_matched_by_code(db, reader, monkeypatc
     assert line.question == "none"
     assert line.suggestions == []
 
-    kept, dropped = check_lines(reading.lines, reader.catalog_by_sku)
+    kept, dropped, refused = check_lines(reading.lines, reader.catalog_by_sku)
     assert kept == [{"sku": OAT, "quantity": Decimal("3"), "unit_code": "CTN12"}]
     assert dropped == []
+    assert refused == []
     assert unmatched_suggestions(reading.lines, reader.catalog_by_sku) == []
 
 
@@ -229,9 +230,10 @@ def test_wrong_unit_on_known_product_is_not_an_unknown_word(reader, monkeypatch)
     )
 
     reading = run(reader.read("2 trays flour"))
-    kept, dropped = check_lines(reading.lines, reader.catalog_by_sku)
+    kept, dropped, refused = check_lines(reading.lines, reader.catalog_by_sku)
     assert kept == []
-    assert dropped == ["2 trays flour"]
+    assert dropped == []
+    assert refused == [{"sku": FLOUR, "label": "2 trays flour"}]
     assert unmatched_suggestions(reading.lines, reader.catalog_by_sku) == []
 
 
@@ -307,6 +309,7 @@ def test_prompt_and_schema_contract(reader):
         "sku",
         "quantity",
         "unit",
+        "buyer_unit",
         "suggestions",
     ]
     assert resolve_output(
@@ -327,6 +330,7 @@ def test_all_eleven_line_fields_are_required_in_schema(reader):
         "sku",
         "quantity",
         "unit",
+        "buyer_unit",
         "suggestions",
     }
     with pytest.raises(ValidationError):
@@ -374,34 +378,35 @@ def test_exact_known_word_uses_catalog_unit_when_ai_guesses_unit(db, reader, mon
     reading = run(reader.read("3 joe beans", known_words=known))
     assert reading.lines[0].sku == ARABICA
     assert reading.lines[0].unit == "BAG1KG"
-    kept, dropped = check_lines(reading.lines, reader.catalog_by_sku)
+    kept, dropped, refused = check_lines(reading.lines, reader.catalog_by_sku)
     assert kept == [{"sku": ARABICA, "quantity": Decimal("3"), "unit_code": "BAG1KG"}]
     assert dropped == []
+    assert refused == []
     assert unmatched_suggestions(reading.lines, reader.catalog_by_sku) == []
 
 
 KNOWN_WORD_UNIT_CASES = [
-    ("3 trays joe beans", "joe beans", ARABICA, 3, False, None),
-    ("3 bottles oatside", "oatside", OAT, 3, False, None),
-    ("3trays joe beans", "joe beans", ARABICA, 3, False, None),
-    ("3btl oatside", "oatside", OAT, 3, False, None),
-    ("3 bote oatside", "oatside", OAT, 3, False, None),
-    ("3 boxes joe beans", "joe beans", ARABICA, 3, False, None),
-    ("3 joe beans", "joe beans", ARABICA, 3, True, "BAG1KG"),
-    ("3 bags joe beans", "joe beans", ARABICA, 3, True, "BAG1KG"),
-    ("3 sacks harina 5kg", "harina", FLOUR, 3, True, "SACK5KG"),
-    ("3 harina 5kg", "harina", FLOUR, 3, True, "SACK5KG"),
-    ("2 cases greek 1kg", "greek", "DRY-YOG-1K", 2, True, "CASE6"),
-    ("2 greek 1kg", "greek", "DRY-YOG-1K", 2, True, "CASE6"),
-    ("4 packs hot cups 50pcs", "hot cups", "PKG-CUP8-50", 4, True, "PACK50"),
-    ("3 packs clamshell meal box", "clamshell", "PKG-BOX-50", 3, True, "PACK50"),
-    ("3 packs carrier bag", "carrier", "PKG-BAG-50", 3, True, "PACK50"),
-    ("3 lunch-box", "lunch box", "PKG-BOX-50", 3, True, "PACK50"),
+    ("3 trays joe beans", "joe beans", ARABICA, 3, "tray", False, None),
+    ("3 bottles oatside", "oatside", OAT, 3, "bottle", False, None),
+    ("3trays joe beans", "joe beans", ARABICA, 3, "tray", False, None),
+    ("3btl oatside", "oatside", OAT, 3, "bottle", False, None),
+    ("3 bote oatside", "oatside", OAT, 3, "bottle", False, None),
+    ("3 boxes joe beans", "joe beans", ARABICA, 3, "box", False, None),
+    ("3 joe beans", "joe beans", ARABICA, 3, "none", True, "BAG1KG"),
+    ("3 bags joe beans", "joe beans", ARABICA, 3, "bag", True, "BAG1KG"),
+    ("3 sacks harina 5kg", "harina", FLOUR, 3, "sack", True, "SACK5KG"),
+    ("3 harina 5kg", "harina", FLOUR, 3, "none", True, "SACK5KG"),
+    ("2 cases greek 1kg", "greek", "DRY-YOG-1K", 2, "case", True, "CASE6"),
+    ("2 greek 1kg", "greek", "DRY-YOG-1K", 2, "none", True, "CASE6"),
+    ("4 packs hot cups 50pcs", "hot cups", "PKG-CUP8-50", 4, "pack", True, "PACK50"),
+    ("3 packs clamshell meal box", "clamshell", "PKG-BOX-50", 3, "pack", True, "PACK50"),
+    ("3 packs carrier bag", "carrier", "PKG-BAG-50", 3, "pack", True, "PACK50"),
+    ("3 lunch-box", "lunch box", "PKG-BOX-50", 3, "none", True, "PACK50"),
 ]
 
 
 @pytest.mark.parametrize(
-    ("raw_text", "known_word", "sku", "quantity", "should_keep", "expected_unit"),
+    ("raw_text", "known_word", "sku", "quantity", "buyer_unit", "should_keep", "expected_unit"),
     KNOWN_WORD_UNIT_CASES,
 )
 @pytest.mark.parametrize("ai_unit_kind", ["no_match", "catalog", "other"])
@@ -413,6 +418,7 @@ def test_exact_known_word_packaging_unit_rule(
     known_word,
     sku,
     quantity,
+    buyer_unit,
     should_keep,
     expected_unit,
     ai_unit_kind,
@@ -443,6 +449,7 @@ def test_exact_known_word_packaging_unit_rule(
                 "sku": NO_MATCH,
                 "quantity": quantity,
                 "unit": ai_unit,
+                "buyer_unit": buyer_unit,
                 "suggestions": [sku],
             }
         ],
@@ -451,15 +458,16 @@ def test_exact_known_word_packaging_unit_rule(
     reading = run(reader.read(raw_text, known_words=known))
     line = reading.lines[0]
     assert line.sku == sku
-    kept, dropped = check_lines(reading.lines, reader.catalog_by_sku)
+    assert line.unit == catalog_unit
+    kept, dropped, refused = check_lines(reading.lines, reader.catalog_by_sku)
     if should_keep:
-        assert line.unit == expected_unit
         assert kept == [{"sku": sku, "quantity": Decimal(str(quantity)), "unit_code": expected_unit}]
         assert dropped == []
+        assert refused == []
     else:
-        assert line.unit == NO_MATCH
         assert kept == []
-        assert dropped == [raw_text]
+        assert dropped == []
+        assert refused == [{"sku": sku, "label": raw_text}]
     assert unmatched_suggestions(reading.lines, reader.catalog_by_sku) == []
 
 
@@ -603,3 +611,39 @@ def test_reader_normalizes_known_words_drops_unknown_skus_and_marks_as_data(read
     prompt = captured[0]
     assert prompt.count("New customer message:") == 1
     assert "FAKE-SKU" not in prompt
+
+
+def test_schema_rejects_line_without_buyer_unit(reader):
+    with pytest.raises(ValidationError):
+        reader.schema.model_validate(
+            {
+                "intent": "order",
+                "po_number": None,
+                "reply": "",
+                "lines": [
+                    {
+                        "raw_text": "3 oat milk",
+                        "product_words": "oat milk",
+                        "customer_wants": "oat milk",
+                        "closest_product": OAT,
+                        "difference": "same",
+                        "difference_kind": "same_words",
+                        "question": "none",
+                        "sku": OAT,
+                        "quantity": 3,
+                        "unit": "CTN12",
+                        "suggestions": [],
+                    }
+                ],
+            }
+        )
+
+
+def test_unit_name_without_container_word_accepts_none_and_refuses_bottle():
+    catalog = {"MISC-1": {"sku": "MISC-1", "name": "Misc Item", "unit_code": "EA", "unit_name": "Each"}}
+    none_line = SimpleNamespace(sku="MISC-1", quantity=2.0, unit="EA", buyer_unit="none", raw_text="2 misc")
+    bottle_line = SimpleNamespace(sku="MISC-1", quantity=2.0, unit="EA", buyer_unit="bottle", raw_text="2 bottles misc")
+    kept, dropped, refused = check_lines([none_line, bottle_line], catalog)
+    assert kept == [{"sku": "MISC-1", "quantity": Decimal("2"), "unit_code": "EA"}]
+    assert dropped == []
+    assert refused == [{"sku": "MISC-1", "label": "2 bottles misc"}]

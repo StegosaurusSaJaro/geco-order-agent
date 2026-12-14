@@ -67,6 +67,7 @@ def draft_text(
     dropped: list[str],
     heading: str = DRAFT_HEADING,
     not_included: list[str] | None = None,
+    refused_note: str = "",
 ) -> str:
     rows = [heading, ""]
     for n, line in enumerate(lines, start=1):
@@ -81,10 +82,24 @@ def draft_text(
     rows.extend([DRAFT_DIVIDER, f"Total: {money(total)}"])
     if dropped:
         rows.append("I couldn't match: " + ", ".join(dropped))
+    if refused_note:
+        rows.append(refused_note)
     if not_included:
         rows.append(not_included_text(not_included))
     rows.extend(["", "Tap Confirm to place it or Cancel to drop it."])
     return "\n".join(rows)
+
+
+def refused_text(refused: list[dict], catalog_by_sku: dict[str, dict]) -> str:
+    if not refused:
+        return ""
+    lines = []
+    for entry in refused:
+        product = catalog_by_sku[entry["sku"]]
+        lines.append(
+            f'"{entry["label"]}": we don\'t sell {product["name"]} by that. We sell it by the {product["unit_name"]}.'
+        )
+    return "\n".join(lines)
 
 
 def dropped_text(dropped: list[str]) -> str:

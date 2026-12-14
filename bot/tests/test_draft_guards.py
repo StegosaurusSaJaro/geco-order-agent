@@ -313,12 +313,13 @@ def test_r4_closed_order_labeled_in_history_and_open_draft_unlabeled(bot, db, re
 
 def test_r5_whole_units_only(bot, reader, monkeypatch):
     raw_lines = [
-        SimpleNamespace(sku=EGGS, quantity=0.5, unit="TRAY30", raw_text="half tray eggs"),
-        SimpleNamespace(sku=OAT, quantity=2.0, unit="CTN12", raw_text="2 cartons oat milk"),
+        SimpleNamespace(sku=EGGS, quantity=0.5, unit="TRAY30", buyer_unit="none", raw_text="half tray eggs"),
+        SimpleNamespace(sku=OAT, quantity=2.0, unit="CTN12", buyer_unit="none", raw_text="2 cartons oat milk"),
     ]
-    kept, dropped = check_lines(raw_lines, reader.catalog_by_sku)
+    kept, dropped, refused = check_lines(raw_lines, reader.catalog_by_sku)
     assert kept == [{"sku": OAT, "quantity": Decimal("2"), "unit_code": "CTN12"}]
     assert dropped == ["half tray eggs (whole units only)"]
+    assert refused == []
 
     answer(
         reader,

@@ -88,6 +88,7 @@ def with_line_defaults(reader, lines):
                 "difference": "",
                 "difference_kind": "same_words",
                 "question": "none",
+                "buyer_unit": "none",
                 "suggestions": [],
                 **line,
             }

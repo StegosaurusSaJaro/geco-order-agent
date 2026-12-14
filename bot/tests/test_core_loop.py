@@ -50,7 +50,8 @@ def test_line_with_wrong_unit_is_dropped_and_named(bot, db, reader, monkeypatch)
         {"sku": OAT, "quantity": 3, "unit": "CTN12", "raw_text": "3 ctn oat milk"},
     ])
     reply = run(bot.on_text(CAFE, CHAT, "2 trays flour + 3 ctn oat milk"))
-    assert "I couldn't match: 2 trays flour" in reply.text
+    assert '"2 trays flour": we don\'t sell Unbleached Bread Flour by that. We sell it by the 5 kg Sack.' in reply.text
+    assert "I couldn't match" not in reply.text
     assert scalar(db, "select count(*) from order_lines where order_id = %s", reply.order_id) == 1
 
 
@@ -126,3 +127,116 @@ def test_unknown_sender_stores_nothing(bot, db, reader, monkeypatch):
     assert scalar(db, counts) == before
     assert scalar(db, "select count(*) from signups where telegram_user_id = %s", 424243) == 0
     assert calls == []
+
+
+def test_refused_weight_order_saves_nothing_and_drops_ai_sentence(bot, db, reader, monkeypatch):
+    orders_before = scalar(db, "select count(*) from orders")
+    answer(
+        reader,
+        monkeypatch,
+        intent="order",
+        reply="I have added 5 kg asukal puti to your draft order.",
+        lines=[
+            {
+                "sku": "DRG-SGR-5K",
+                "quantity": 5,
+                "unit": "SACK5KG",
+                "buyer_unit": "weight",
+                "raw_text": "5 kg asukal puti",
+            }
+        ],
+    )
+    reply = run(bot.on_text(CAFE, CHAT, "5 kg asukal puti"))
+    assert reply.order_id is None
+    assert scalar(db, "select count(*) from orders") == orders_before
+    assert '"5 kg asukal puti": we don\'t sell Fine Caster Sugar by that. We sell it by the 5 kg Sack.' in reply.text
+    assert "I have added" not in reply.text
+
+
+def test_allowed_container_equivalents_charged_and_bottle_oat_refused(bot, db, reader, monkeypatch):
+    answer(
+        reader,
+        monkeypatch,
+        intent="order",
+        reply="Added.",
+        lines=[
+            {
+                "sku": OAT,
+                "quantity": 3,
+                "unit": "CTN12",
+                "buyer_unit": "bottle",
+                "raw_text": "3 bottles oatside",
+            },
+            {
+                "sku": OAT,
+                "quantity": 3,
+                "unit": "CTN12",
+                "buyer_unit": "case",
+                "raw_text": "3 cases oatside",
+            },
+            {
+                "sku": "DRG-SGR-5K",
+                "quantity": 2,
+                "unit": "SACK5KG",
+                "buyer_unit": "bag",
+                "raw_text": "2 bags asukal puti",
+            },
+            {
+                "sku": "SAU-HNY-1L",
+                "quantity": 5,
+                "unit": "BTL",
+                "buyer_unit": "bottle",
+                "raw_text": "5 bottles honey",
+            },
+        ],
+    )
+    reply = run(bot.on_text(CAFE, CHAT, "3 bottles oatside, 3 cases oatside, 2 bags asukal puti, 5 bottles honey"))
+    assert reply.order_id is not None
+    with db.pool.connection() as conn:
+        saved = conn.execute(
+            "select sku, quantity, unit_code from order_lines where order_id = %s order by line_no",
+            (reply.order_id,),
+        ).fetchall()
+    assert saved == [
+        {"sku": OAT, "quantity": Decimal("3.00"), "unit_code": "CTN12"},
+        {"sku": "DRG-SGR-5K", "quantity": Decimal("2.00"), "unit_code": "SACK5KG"},
+        {"sku": "SAU-HNY-1L", "quantity": Decimal("5.00"), "unit_code": "BTL"},
+    ]
+    assert '"3 bottles oatside": we don\'t sell Oat Milk 1L by that. We sell it by the Carton of 12.' in reply.text
+    assert "Added." not in reply.text
+
+
+def test_mixed_order_charges_carton_and_refuses_weight(bot, db, reader, monkeypatch):
+    answer(
+        reader,
+        monkeypatch,
+        intent="order",
+        reply="I have added your items.",
+        lines=[
+            {
+                "sku": OAT,
+                "quantity": 3,
+                "unit": "CTN12",
+                "buyer_unit": "carton",
+                "raw_text": "3 cartons oat",
+            },
+            {
+                "sku": "DRG-SGR-5K",
+                "quantity": 5,
+                "unit": "SACK5KG",
+                "buyer_unit": "weight",
+                "raw_text": "5 kg sugar",
+            },
+        ],
+    )
+    reply = run(bot.on_text(CAFE, CHAT, "3 cartons oat and 5 kg sugar"))
+    assert reply.order_id is not None
+    with db.pool.connection() as conn:
+        saved = conn.execute(
+            "select sku, quantity, unit_code from order_lines where order_id = %s order by line_no",
+            (reply.order_id,),
+        ).fetchall()
+    assert saved == [{"sku": OAT, "quantity": Decimal("3.00"), "unit_code": "CTN12"}]
+    assert '"5 kg sugar": we don\'t sell Fine Caster Sugar by that. We sell it by the 5 kg Sack.' in reply.text
+    assert "I couldn't match" not in reply.text
+    assert "I have added" not in reply.text

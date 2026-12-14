@@ -180,3 +180,95 @@ def test_config_reads_review_threshold_usd(monkeypatch):
 
     monkeypatch.setenv("REVIEW_THRESHOLD_USD", "1500")
     assert config.load_settings().review_threshold_usd == Decimal("1500")
+
+
+def _seed_sugar_and_oat_draft(bot, reader, monkeypatch):
+    answer(
+        reader,
+        monkeypatch,
+        intent="order",
+        reply="Got it.",
+        lines=[
+            {"sku": "DRG-SGR-5K", "quantity": 2, "unit": "SACK5KG", "buyer_unit": "none", "raw_text": "2 sugar"},
+            {"sku": OAT, "quantity": 3, "unit": "CTN12", "buyer_unit": "none", "raw_text": "3 oat"},
+        ],
+    )
+    return run(bot.on_text(CAFE, CHAT, "2 sugar and 3 oat"))
+
+
+def _saved_lines(db, order_id: str):
+    with db.pool.connection() as conn:
+        return conn.execute(
+            "select sku, quantity, unit_code from order_lines where order_id = %s and version = 1 order by line_no",
+            (order_id,),
+        ).fetchall()
+
+
+def test_edit_with_merged_refused_line_keeps_draft_line_unchanged(bot, db, reader, monkeypatch):
+    draft = _seed_sugar_and_oat_draft(bot, reader, monkeypatch)
+    answer(
+        reader,
+        monkeypatch,
+        intent="order",
+        edit_draft=True,
+        reply="Updated.",
+        lines=[
+            {"sku": OAT, "quantity": 6, "unit": "CTN12", "buyer_unit": "bottle", "raw_text": "3 bottles oat"},
+            {"sku": "DRG-SGR-5K", "quantity": 2, "unit": "SACK5KG", "buyer_unit": "none", "raw_text": "2 sugar"},
+        ],
+    )
+    edited = run(bot.on_text(CAFE, CHAT, "add 3 bottles oat"))
+    assert edited.order_id == draft.order_id
+    assert _saved_lines(db, draft.order_id) == [
+        {"sku": "DRG-SGR-5K", "quantity": Decimal("2.00"), "unit_code": "SACK5KG"},
+        {"sku": OAT, "quantity": Decimal("3.00"), "unit_code": "CTN12"},
+    ]
+    assert "Removed from your draft:" not in edited.text
+    assert '"3 bottles oat": we don\'t sell Oat Milk 1L by that. We sell it by the Carton of 12.' in edited.text
+    assert "Updated." not in edited.text
+
+
+def test_edit_with_separate_refused_line_keeps_draft_line_unchanged(bot, db, reader, monkeypatch):
+    draft = _seed_sugar_and_oat_draft(bot, reader, monkeypatch)
+    answer(
+        reader,
+        monkeypatch,
+        intent="order",
+        edit_draft=True,
+        reply="Updated.",
+        lines=[
+            {"sku": "DRG-SGR-5K", "quantity": 2, "unit": "SACK5KG", "buyer_unit": "none", "raw_text": "2 sugar"},
+            {"sku": OAT, "quantity": 3, "unit": "CTN12", "buyer_unit": "none", "raw_text": "3 oat"},
+            {"sku": OAT, "quantity": 3, "unit": "CTN12", "buyer_unit": "bottle", "raw_text": "3 bottles oat"},
+        ],
+    )
+    edited = run(bot.on_text(CAFE, CHAT, "add 3 bottles oat"))
+    assert edited.order_id == draft.order_id
+    assert _saved_lines(db, draft.order_id) == [
+        {"sku": "DRG-SGR-5K", "quantity": Decimal("2.00"), "unit_code": "SACK5KG"},
+        {"sku": OAT, "quantity": Decimal("3.00"), "unit_code": "CTN12"},
+    ]
+    assert "Removed from your draft:" not in edited.text
+    assert '"3 bottles oat": we don\'t sell Oat Milk 1L by that. We sell it by the Carton of 12.' in edited.text
+    assert "Updated." not in edited.text
+
+
+def test_edit_with_only_refused_new_line_leaves_draft_unchanged(bot, db, reader, monkeypatch):
+    draft = _seed_sugar_and_oat_draft(bot, reader, monkeypatch)
+    answer(
+        reader,
+        monkeypatch,
+        intent="order",
+        edit_draft=True,
+        reply="Added 2 dozen itlog.",
+        lines=[
+            {"sku": EGGS, "quantity": 2, "unit": "TRAY30", "buyer_unit": "dozen", "raw_text": "2 dozen itlog"},
+        ],
+    )
+    reply = run(bot.on_text(CAFE, CHAT, "add 2 dozen itlog"))
+    assert _saved_lines(db, draft.order_id) == [
+        {"sku": "DRG-SGR-5K", "quantity": Decimal("2.00"), "unit_code": "SACK5KG"},
+        {"sku": OAT, "quantity": Decimal("3.00"), "unit_code": "CTN12"},
+    ]
+    assert '"2 dozen itlog": we don\'t sell Free-Range Large Eggs by that. We sell it by the Tray of 30.' in reply.text
+    assert "Added 2 dozen itlog." not in reply.text

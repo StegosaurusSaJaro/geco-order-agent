@@ -244,7 +244,12 @@ class OrderBot:
             return Reply(join(said, body), order_id, draft_token=token)
         if reading.intent != "order" and not reading.edit_draft:
             return Reply(said)
-        kept, dropped, unknown = sort_lines(reading.lines, self.reader.catalog_by_sku)
+        kept, dropped, refused, unknown = sort_lines(reading.lines, self.reader.catalog_by_sku)
+        if refused:
+            said = ""
+        if reading.edit_draft and draft and draft.get("lines") and refused:
+            kept = _preserve_refused_draft_lines(kept, refused, draft["lines"])
+        refused_note = orders.refused_text(refused, self.reader.catalog_by_sku)
         po_number = learning.clean_text(reading.po_number) or None
         products = self.db.price_and_stock(customer.tier_id, [line["sku"] for line in kept])
         lines, unpriced, total = orders.price_lines(kept, products)
@@ -254,7 +259,7 @@ class OrderBot:
             rows = self.db.log_words(message_id, customer.id, open_order_id, unknown)
             words = self.db.pending_words(open_order_id) if open_order_id else [row["word"] for row in rows]
             return Reply(
-                join(said, orders.not_included_text(words), orders.dropped_text(dropped) if dropped else ""),
+                join(said, refused_note, orders.not_included_text(words), orders.dropped_text(dropped) if dropped else ""),
                 follow_ups=self._questions(rows),
             )
         if reading.edit_draft and draft and self.db.replace_draft_lines(
@@ -275,7 +280,14 @@ class OrderBot:
             join(
                 said,
                 removed,
-                orders.draft_text(lines, products, total, dropped, not_included=self.db.pending_words(order_id)),
+                orders.draft_text(
+                    lines,
+                    products,
+                    total,
+                    dropped,
+                    not_included=self.db.pending_words(order_id),
+                    refused_note=refused_note,
+                ),
             ),
             order_id,
             draft_token=orders.draft_token(lines),
@@ -460,17 +472,39 @@ def file_source(kind: str, file_name: str | None, file_mime: str | None) -> str 
     return None
 
 
-def sort_lines(lines, catalog_by_sku: dict[str, dict]) -> tuple[list[dict], list[str], list[dict]]:
-    kept, dropped, unknown = [], [], []
+def _preserve_refused_draft_lines(kept: list[dict], refused: list[dict], draft_lines: list[dict]) -> list[dict]:
+    refused_skus = {r["sku"] for r in refused}
+    draft_by_sku = {l["sku"]: l for l in draft_lines if l["sku"] in refused_skus}
+    if not draft_by_sku:
+        return kept
+    seen: set[str] = set()
+    merged: list[dict] = []
+    for line in kept:
+        sku = line["sku"]
+        if sku in draft_by_sku:
+            if sku not in seen:
+                merged.append(draft_by_sku[sku])
+                seen.add(sku)
+        else:
+            merged.append(line)
+    for sku, line in draft_by_sku.items():
+        if sku not in seen:
+            merged.append(line)
+    return merged
+
+
+def sort_lines(lines, catalog_by_sku: dict[str, dict]) -> tuple[list[dict], list[str], list[dict], list[dict]]:
+    kept, dropped, refused, unknown = [], [], [], []
     for line in lines:
         item = learning.unknown_item(line, catalog_by_sku)
         if item:
             unknown.append(item)
             continue
-        good, bad = check_lines([line], catalog_by_sku)
+        good, bad, wrong_unit = check_lines([line], catalog_by_sku)
         kept += good
         dropped += bad
-    return kept, dropped, unknown
+        refused += wrong_unit
+    return kept, dropped, refused, unknown
 
 
 def choice_buttons(log_id: int, products: list[dict]) -> InlineKeyboardMarkup:
