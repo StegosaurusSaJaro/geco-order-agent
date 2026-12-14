@@ -229,7 +229,8 @@ class OrderBot:
         source: str = "text",
         draft: dict | None = None,
         message_id: str | None = None,
-        buyer_text: str = "",
+        *,
+        buyer_text: str,
     ) -> Reply:
         if reading is None:
             return Reply(READ_FAILED)
@@ -264,9 +265,10 @@ class OrderBot:
             draft["id"], customer.id, lines, total, po_number=po_number
         ):
             order_id = draft["id"]
-            dropped_words = learning.words_dropped_in_edit(self.db.pending_words(order_id), unknown, buyer_text)
-            self.db.release_words(order_id, dropped_words)
+            released = learning.words_dropped_in_edit(self.db.pending_words(order_id), unknown, buyer_text)
+            self.db.release_words(order_id, released)
         else:
+            released = []
             order_id = self.db.create_draft(
                 customer.id, conversation_id, lines, total, source=source, po_number=po_number
             )
@@ -280,6 +282,7 @@ class OrderBot:
             join(
                 said,
                 removed,
+                learning.released_text(released),
                 orders.draft_text(lines, products, total, dropped, not_included=self.db.pending_words(order_id)),
             ),
             order_id,
@@ -420,7 +423,7 @@ class OrderBot:
         if question["question_kind"] != learning.TEACHABLE_KIND:
             return learning.picked_text(product_name)
         outcome = self.db.teach_word(question["id"], choice)
-        if outcome not in learning.TAUGHT_OUTCOMES:
+        if outcome == learning.HANDLED_OUTCOME:
             return learning.WORD_ANSWERED
         return learning.taught_text(question["word"], product_name, question["quantity"])
 

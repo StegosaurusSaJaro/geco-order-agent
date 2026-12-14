@@ -483,6 +483,7 @@ def test_dropping_the_word_in_an_edit_clears_not_included(bot, db, reader, monke
     edited = run(bot.on_text(CAFE, CHAT, "forget the oatsyde, just the oat milk"))
     assert edited.order_id == first.order_id
     assert NOT_INCLUDED not in edited.text
+    assert "No longer listed: oatsyde. Send it again if you still need it." in edited.text
     confirmed = run(bot.on_button(CAFE, CHAT, "confirm", edited.order_id, token=edited.draft_token))
     assert "confirmed" in confirmed.text
     assert NOT_INCLUDED not in confirmed.text

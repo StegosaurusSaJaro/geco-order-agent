@@ -404,7 +404,16 @@ KNOWN_WORD_UNIT_CASES = [
     ("10 kilos asukal puti", "asukal puti", SUGAR, 10, False, None),
     ("2 dozen itlog", "itlog", EGGS, 2, False, None),
     ("3 liters oatside", "oatside", OAT, 3, False, None),
-    ("3 kg joe beans", "joe beans", ARABICA, 3, False, None),
+    ("3 kg joe beans", "joe beans", ARABICA, 3, True, "BAG1KG"),
+    ("10 kg asukal puti", "asukal puti", SUGAR, 2, True, "SACK5KG"),
+    ("2 sacks asukal puti 5 kg", "asukal puti", SUGAR, 2, True, "SACK5KG"),
+    ("2 ctn oatside 1 L", "oatside", OAT, 2, True, "CTN12"),
+    ("asukal puti 10kg", "asukal puti", SUGAR, 10, False, None),
+    ("asukal puti 10kg", "asukal puti", SUGAR, 1, False, None),
+    ("itlog 2doz", "itlog", EGGS, 2, False, None),
+    ("10 kilong asukal puti", "asukal puti", SUGAR, 10, False, None),
+    ("2 dosenang itlog", "itlog", EGGS, 2, False, None),
+    ("kilo asukal puti", "asukal puti", SUGAR, 1, False, None),
 ]
 
 

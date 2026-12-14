@@ -93,7 +93,7 @@ begin
     v_order_id,
     p.sku,
     p.pack_size,
-    (l.elem->>'packs')::int
+    (l.elem->>'packs')::numeric::int
   from jsonb_array_elements(p_lines) as l(elem)
   join public.products p on p.sku = trim(l.elem->>'sku');
 

@@ -267,15 +267,14 @@ class Database:
             ).fetchall()
         return [r["word"] for r in rows]
 
-    def release_words(self, order_id: str, words: list[str]) -> int:
+    def release_words(self, order_id: str, words: list[str]) -> None:
         if not words:
-            return 0
+            return
         with self.pool.connection() as conn:
-            return conn.execute(
-                "update word_log set order_id = null"
-                " where order_id = %s and status = 'pending' and lower(btrim(word)) = any(%s)",
+            conn.execute(
+                "update word_log set order_id = null where order_id = %s and status = 'pending' and word = any(%s)",
                 (order_id, words),
-            ).rowcount
+            )
 
     def delete_stale_words(self, days: int) -> int:
         with self.pool.connection() as conn:

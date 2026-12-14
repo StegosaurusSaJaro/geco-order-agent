@@ -16,7 +16,7 @@ WORD_CALLBACK = "word"
 NONE_CHOICE = "none"
 NONE_LABEL = "None of these"
 TEACHABLE_KIND = "did_you_mean"
-TAUGHT_OUTCOMES = ("taught", "shared", "already_shared", "conflict")
+HANDLED_OUTCOME = "handled"
 WORD_ANSWERED = "This question was already answered."
 QUESTION_KIND_MAP = {
     "did_you_mean": "did_you_mean",
@@ -54,14 +54,19 @@ PACKAGING_WORDS = {
     "piece": "piece",
     "pieces": "piece",
 }
-MEASURE_WORDS = frozenset({
-    "kg", "kgs", "kilo", "kilos", "kilogram", "kilograms",
-    "g", "gram", "grams", "gramo",
-    "lb", "lbs", "pound", "pounds",
-    "l", "liter", "liters", "litre", "litres", "ltr", "litro",
-    "ml",
-    "dozen", "dozens", "doz", "dosena",
-})
+MEASURE_UNITS = {
+    "kg": "kg", "kgs": "kg", "kilo": "kg", "kilos": "kg", "kilong": "kg", "kilogram": "kg", "kilograms": "kg",
+    "g": "g", "gram": "g", "grams": "g", "gramo": "g",
+    "lb": "lb", "lbs": "lb", "pound": "lb", "pounds": "lb",
+    "l": "l", "liter": "l", "liters": "l", "litre": "l", "litres": "l", "ltr": "l", "litro": "l", "litrong": "l",
+    "ml": "ml",
+    "dozen": "dozen", "dozens": "dozen", "doz": "dozen", "dosena": "dozen", "dosenang": "dozen",
+}
+MEASURE_PHRASE = re.compile(
+    r"(?<![a-z0-9.])(\d+(?:\.\d+)?)?\s*("
+    + "|".join(sorted(MEASURE_UNITS, key=len, reverse=True))
+    + r")(?![a-z0-9])"
+)
 WORD_PATTERN = re.compile(r"[a-z0-9]+")
 LEADING_QUANTITY_WORD = re.compile(r"\d+([a-z]+)")
 
@@ -121,12 +126,57 @@ def _product_packaging_kind(product: dict) -> str | None:
     return None
 
 
+def _measures(text: str) -> list[tuple[int, Decimal | None, str]]:
+    return [
+        (m.start(), Decimal(m.group(1)) if m.group(1) else None, MEASURE_UNITS[m.group(2)])
+        for m in MEASURE_PHRASE.finditer(text)
+    ]
+
+
+def _sizes(*texts: str) -> set[tuple[Decimal, str]]:
+    return {
+        (amount, unit)
+        for text in texts
+        for _, amount, unit in _measures((text or "").lower())
+        if amount is not None
+    }
+
+
+def _buyer_named_different_measure(
+    raw_text: str,
+    known_word: str,
+    product_words: str,
+    product: dict,
+    quantity: float,
+) -> bool:
+    text = (raw_text or "").lower()
+    for words in (known_word, product_words):
+        key = normalize_word(words)
+        if key:
+            text = re.sub(rf"(?<![a-z0-9]){re.escape(key)}(?![a-z0-9])", " ", text)
+    pack_sizes = _sizes(product.get("unit_name", ""))
+    item_sizes = pack_sizes | _sizes(product.get("name", ""), *(product.get("aliases") or ()))
+    packs = Decimal(str(quantity))
+    for start, amount, unit in _measures(text):
+        if amount is None:
+            return True
+        if text[:start].strip():
+            if (amount, unit) not in item_sizes:
+                return True
+        elif not any(unit == own_unit and amount == packs * size for size, own_unit in pack_sizes):
+            return True
+    return False
+
+
 def _buyer_named_different_unit(
     raw_text: str,
     known_word: str,
     product_words: str,
     product: dict,
+    quantity: float,
 ) -> bool:
+    if _buyer_named_different_measure(raw_text, known_word, product_words, product, quantity):
+        return True
     own_kind = _product_packaging_kind(product)
     excluded = set(_split_words(known_word))
     excluded.update(_split_words(product_words))
@@ -144,8 +194,6 @@ def _buyer_named_different_unit(
             continue
         if word not in excluded:
             remaining.append(word)
-    if any(word in MEASURE_WORDS for word in remaining):
-        return True
     if own_kind is None:
         return False
     return any(
@@ -182,6 +230,7 @@ def resolve_line(
                     matched_word,
                     getattr(line, "product_words", ""),
                     product,
+                    line.quantity,
                 ):
                     updates["unit"] = NO_MATCH
                 else:
@@ -301,5 +350,11 @@ def words_dropped_in_edit(pending: list[str], unknown: list[dict], buyer_text: s
         key = normalize_word(word)
         mentioned = re.search(rf"(?<![a-z0-9]){re.escape(key)}(?![a-z0-9])", said)
         if key not in still_asked and mentioned:
-            dropped.append(key)
+            dropped.append(word)
     return dropped
+
+
+def released_text(words: list[str]) -> str:
+    if not words:
+        return ""
+    return f"No longer listed: {listed_words(words)}. Send it again if you still need it."
