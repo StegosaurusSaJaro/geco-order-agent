@@ -231,7 +231,7 @@ class OrderBot:
         if reading is None:
             return Reply(READ_FAILED)
         facts = orders.reply_facts(self.db.price_and_stock(customer.tier_id, orders.placeholder_skus(reading.reply)))
-        said = orders.fill_placeholders(reading.reply, facts).strip()
+        said = orders.fill_placeholders(reading.reply, facts).replace(learning.NUL, "").strip()
         if reading.intent == "price-list":
             return Reply(join(said, orders.price_list_text(self.db.price_list(customer.tier_id))))
         if reading.intent == "follow-up" and not reading.edit_draft and draft and draft.get("lines"):
@@ -247,24 +247,25 @@ class OrderBot:
         kept, dropped, unknown = sort_lines(reading.lines, self.reader.catalog_by_sku)
         if reading.edit_draft and draft:
             keep_source_words(kept, draft["lines"])
+        po_number = learning.clean_text(reading.po_number) or None
         products = self.db.price_and_stock(customer.tier_id, [line["sku"] for line in kept])
         lines, unpriced, total = orders.price_lines(kept, products)
         dropped += unpriced
         if not lines:
             open_order_id = draft["id"] if draft else None
             rows = self.db.log_words(message_id, customer.id, open_order_id, unknown)
-            words = [item["word"] for item in unknown]
+            words = self.db.pending_words(open_order_id) if open_order_id else [row["word"] for row in rows]
             return Reply(
                 join(said, orders.not_included_text(words), orders.dropped_text(dropped) if dropped else ""),
                 follow_ups=self._questions(rows),
             )
         if reading.edit_draft and draft and self.db.replace_draft_lines(
-            draft["id"], customer.id, lines, total, po_number=reading.po_number
+            draft["id"], customer.id, lines, total, po_number=po_number
         ):
             order_id = draft["id"]
         else:
             order_id = self.db.create_draft(
-                customer.id, conversation_id, lines, total, source=source, po_number=reading.po_number
+                customer.id, conversation_id, lines, total, source=source, po_number=po_number
             )
         rows = self.db.log_words(message_id, customer.id, order_id, unknown)
         removed = (
@@ -466,19 +467,29 @@ def sort_lines(lines, catalog_by_sku: dict[str, dict]) -> tuple[list[dict], list
         good, bad = check_lines([line], catalog_by_sku)
         dropped += bad
         for entry in good:
-            words = line.product_words.strip()
+            words = learning.clean_text(line.product_words)
             name = catalog_by_sku[entry["sku"]]["name"]
             if words and learning.normalize_word(words) != learning.normalize_word(name):
-                entry["source_word"] = words
+                entry["source_word"] = learning.capped_text(words)
             kept.append(entry)
     return kept, dropped, unknown
 
 
 def keep_source_words(lines: list[dict], old_lines: list[dict]):
-    earlier = {line["sku"]: line["source_word"] for line in old_lines if line.get("source_word")}
-    for line in lines:
-        if "source_word" not in line and line["sku"] in earlier:
-            line["source_word"] = earlier[line["sku"]]
+    unpaired = list(old_lines)
+    pairs = {}
+    for words_must_match in (True, False):
+        for index, line in enumerate(lines):
+            words = line.get("source_word")
+            if index in pairs or (words_must_match and not words):
+                continue
+            for old in unpaired:
+                if old["sku"] == line["sku"] and (not words_must_match or old.get("source_word") == words):
+                    pairs[index] = old
+                    unpaired.remove(old)
+                    break
+    for index, old in pairs.items():
+        lines[index]["source_word"] = old.get("source_word")
 
 
 def choice_buttons(log_id: int, products: list[dict]) -> InlineKeyboardMarkup:

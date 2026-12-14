@@ -1,4 +1,5 @@
 import re
+import unicodedata
 from decimal import Decimal
 
 NO_MATCH = "NO_MATCH"
@@ -6,6 +7,9 @@ MAX_SUGGESTIONS = 3
 MAX_QUESTIONS = 3
 WORD_LOG_RETENTION_DAYS = 90
 MAX_WORD_LENGTH = 120
+MAX_LISTED_WORDS = 10
+NUL = "\x00"
+CONTROL_CATEGORY = "Cc"
 MIN_LOGGED_QUANTITY = Decimal("0.01")
 MAX_LOGGED_QUANTITY = Decimal("99999999.99")
 WORD_CALLBACK = "word"
@@ -15,6 +19,7 @@ QUESTION_KIND_MAP = {
     "did_you_mean": "did_you_mean",
     "not_sold": "not_sold",
     "which_one": "general_word",
+    "none": "general_word",
 }
 PACKAGING_WORDS = {
     "bottle": "bottle",
@@ -50,6 +55,21 @@ WORD_PATTERN = re.compile(r"[a-z0-9]+")
 LEADING_QUANTITY_WORD = re.compile(r"\d+([a-z]+)")
 
 
+def clean_text(text: str | None) -> str:
+    kept = (c for c in text or "" if c.isspace() or unicodedata.category(c) != CONTROL_CATEGORY)
+    return " ".join("".join(kept).split())
+
+
+def capped_text(text: str | None) -> str:
+    return clean_text(text)[:MAX_WORD_LENGTH].strip()
+
+
+def listed_words(words: list[str]) -> str:
+    shown = ", ".join(words[:MAX_LISTED_WORDS])
+    hidden = len(words) - MAX_LISTED_WORDS
+    return f"{shown} and {hidden} more" if hidden > 0 else shown
+
+
 def normalize_word(word: str) -> str:
     return " ".join((word or "").lower().split())
 
@@ -66,7 +86,7 @@ def known_words_text(
         return ""
     cleaned = {}
     for word, sku in known_words.items():
-        clean_word = normalize_word(word)
+        clean_word = normalize_word(clean_text(word))
         clean_sku = " ".join((sku or "").split())
         if not clean_word or not clean_sku:
             continue
@@ -198,7 +218,7 @@ def unmatched_suggestions(lines, catalog_by_sku: dict[str, dict] | None = None) 
 
 def unknown_item(line, catalog_by_sku: dict[str, dict]) -> dict | None:
     for item in unmatched_suggestions([line], catalog_by_sku):
-        word = (item["word"].strip() or item["raw_text"].strip())[:MAX_WORD_LENGTH].strip()
+        word = capped_text(item["word"]) or capped_text(item["raw_text"])
         if word:
             return {**item, "word": word, "quantity": _logged_quantity(item["quantity"])}
     return None
@@ -224,7 +244,7 @@ def question_text(question_kind: str, word: str, names: list[str]) -> str:
 
 
 def rest_text(words: list[str]) -> str:
-    return "Also not included: " + ", ".join(words)
+    return "Also not included: " + listed_words(words)
 
 
 def choice_data(log_id: int, choice: str) -> str:

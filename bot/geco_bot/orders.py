@@ -2,6 +2,8 @@ import hashlib
 import re
 from decimal import Decimal
 
+from geco_bot.learning import listed_words
+
 PLACEHOLDER = re.compile(r"\$?\{(price|stock):([A-Z0-9-]+)\}")
 CENT = Decimal("0.01")
 DRAFT_HEADING = "Draft order"
@@ -92,7 +94,7 @@ def dropped_text(dropped: list[str]) -> str:
 
 
 def not_included_text(words: list[str]) -> str:
-    return "Not included yet: " + ", ".join(words) if words else ""
+    return "Not included yet: " + listed_words(words) if words else ""
 
 
 def draft_token(lines: list[dict]) -> str:
