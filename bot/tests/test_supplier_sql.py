@@ -29,7 +29,7 @@ def acting_as(db, role: str, staff_id: str | None = None):
         yield conn
 
 
-def create_job(db) -> int:
+def create_job(db, status: str = "running") -> int:
     with acting_as(db, "authenticated", STAFF_ID) as conn:
         goal_id = conn.execute(
             "select create_goal('goal', 'Restock', null, %s)",
@@ -37,9 +37,9 @@ def create_job(db) -> int:
         ).fetchone()["create_goal"]
     with acting_as(db, "service_role") as conn:
         return conn.execute(
-            "insert into jobs (goal_id, agent, task, reason)"
-            " values (%s, 'restock', 'draft_supplier_order', 'Low stock') returning id",
-            (goal_id,),
+            "insert into jobs (goal_id, agent, task, reason, status)"
+            " values (%s, 'restock', 'draft_supplier_order', 'Low stock', %s) returning id",
+            (goal_id, status),
         ).fetchone()["id"]
 
 
@@ -287,3 +287,31 @@ def test_receive_line_missing_qty_is_refused(db):
         SKU_A,
     ) is None
     assert scalar(db, "select stock_qty from products where sku = %s", SKU_A) == before_stock
+
+
+def set_paused(db, paused: bool):
+    with acting_as(db, "authenticated", STAFF_ID) as conn:
+        conn.execute("select set_agents_paused(%s)", (paused,))
+
+
+def test_no_supplier_order_is_drafted_while_agents_are_paused(db):
+    job_id = create_job(db)
+    set_paused(db, True)
+    with pytest.raises(errors.ObjectNotInPrerequisiteState, match="agents are paused"):
+        draft_order(db, job_id, [{"sku": SKU_A, "packs": 2}])
+    assert scalar(db, "select count(*) from supplier_orders") == 0
+    set_paused(db, False)
+    assert draft_order(db, job_id, [{"sku": SKU_A, "packs": 2}]) > 0
+
+
+@pytest.mark.parametrize("status", ["queued", "completed", "failed"])
+def test_only_a_running_job_drafts_a_supplier_order(db, status):
+    job_id = create_job(db, status)
+    with pytest.raises(errors.ObjectNotInPrerequisiteState, match="job is not running"):
+        draft_order(db, job_id, [{"sku": SKU_A, "packs": 2}])
+    assert scalar(db, "select count(*) from supplier_orders") == 0
+
+
+def test_unknown_job_is_refused(db):
+    with pytest.raises(errors.InvalidParameterValue, match="unknown job"):
+        draft_order(db, 999999, [{"sku": SKU_A, "packs": 2}])
