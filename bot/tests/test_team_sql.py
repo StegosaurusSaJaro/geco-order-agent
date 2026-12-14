@@ -7,8 +7,15 @@ from conftest import scalar
 
 STAFF_ID = "00000000-0000-4000-8000-000000000001"
 TOO_LONG = 1001
+SUGGESTED_TOO_LONG = 121
+MAX_PICKED_ITEMS = 20
+PICKED_ITEM_TOO_LONG = 201
+AGENT_TOO_LONG = 41
 TASK_TOO_LONG = 61
+REASON_TOO_LONG = 301
+ACTION_TOO_LONG = 201
 CLAIM_TIMEOUT = "2s"
+LOCK_TIMEOUT = "200ms"
 TEAM_TABLES = ["goals", "jobs", "agent_actions", "team_settings"]
 STAFF_CALLS = ["select create_goal('question', 'Hi')", "select set_agents_paused(true)"]
 BOT_CALL = "select * from claim_next_job()"
@@ -40,12 +47,19 @@ def pause(db, paused: bool):
     assert staff_call(db, "select set_agents_paused(%s)", paused) is paused
 
 
-def add_job(db, goal_id: int, waits_for: int | None = None, task: str = "draft_order") -> int:
+def add_job(
+    db,
+    goal_id: int,
+    waits_for: int | None = None,
+    task: str = "draft_order",
+    agent: str = "restock",
+    reason: str = "Stock is low",
+) -> int:
     with acting_as(db, "service_role") as conn:
         return conn.execute(
             "insert into jobs (goal_id, agent, task, reason, waits_for)"
-            " values (%s, 'restock', %s, 'Stock is low', %s) returning id",
-            (goal_id, task, waits_for),
+            " values (%s, %s, %s, %s, %s) returning id",
+            (goal_id, agent, task, reason, waits_for),
         ).fetchone()["id"]
 
 
@@ -126,27 +140,110 @@ def test_wrong_caller_is_refused(db, role, staff_id, sql):
 @pytest.mark.parametrize(
     "arguments, error",
     [
-        (("opening", "Hi", None), errors.InvalidParameterValue),
-        ((None, "Hi", None), errors.InvalidParameterValue),
-        (("question", None, None), errors.CheckViolation),
-        (("question", "   ", None), errors.CheckViolation),
-        (("question", "x" * TOO_LONG, None), errors.CheckViolation),
-        (("question", "Hi", ["restock"]), errors.CheckViolation),
-        (("goal", "Do all", None), errors.CheckViolation),
-        (("goal", "Do all", []), errors.CheckViolation),
+        (("opening", "Hi", None, None), errors.InvalidParameterValue),
+        ((None, "Hi", None, None), errors.InvalidParameterValue),
+        (("question", None, None, None), errors.CheckViolation),
+        (("question", "   ", None, None), errors.CheckViolation),
+        (("question", "\n\n\n", None, None), errors.CheckViolation),
+        (("question", "\t", None, None), errors.CheckViolation),
+        (("question", "\r\n", None, None), errors.CheckViolation),
+        (("question", "x" * TOO_LONG, None, None), errors.CheckViolation),
+        (("question", "Hi", "x" * SUGGESTED_TOO_LONG, None), errors.CheckViolation),
+        (("question", "Hi", None, ["restock"]), errors.CheckViolation),
+        (("goal", "Do all", None, None), errors.CheckViolation),
+        (("goal", "Do all", None, []), errors.CheckViolation),
+        (("goal", "Do all", None, [None]), errors.CheckViolation),
+        (("goal", "Do all", None, ["", "   ", "\t\n"]), errors.CheckViolation),
+        (("goal", "Do all", None, ["x" * PICKED_ITEM_TOO_LONG]), errors.CheckViolation),
+        (("goal", "Do all", None, ["item"] * (MAX_PICKED_ITEMS + 1)), errors.CheckViolation),
     ],
 )
 def test_create_goal_refuses_bad_input(db, arguments, error):
-    kind, text, items = arguments
+    kind, text, suggested, items = arguments
     with pytest.raises(error):
-        staff_call(db, "select create_goal(%s, %s, null, %s::text[])", kind, text, items)
+        staff_call(db, "select create_goal(%s, %s, %s, %s::text[])", kind, text, suggested, items)
     assert scalar(db, "select count(*) from goals") == 0
 
 
-def test_over_long_task_is_refused(db):
+def test_create_goal_refuses_2d_picked_items(db):
+    with pytest.raises(errors.CheckViolation):
+        staff_call(db, "select create_goal('goal', 'Do all', null, array[['a', 'b']])")
+    assert scalar(db, "select count(*) from goals") == 0
+
+
+def test_create_goal_stores_trimmed_staff_text_and_picked_items(db):
+    padded = (" " * 5000) + "a" + ("\t\n" * 5)
+    gid = staff_call(db, "select create_goal('goal', %s, %s, %s::text[])", padded, "  next? \n", ["  restock \t"])
+    with db.pool.connection() as conn:
+        row = conn.execute(
+            "select staff_text, suggested_question, picked_items from goals where id = %s",
+            (gid,),
+        ).fetchone()
+    assert row["staff_text"] == "a"
+    assert row["suggested_question"] == "next?"
+    assert row["picked_items"] == ["restock"]
+
+
+def test_job_and_action_limits_are_enforced(db):
     goal_id = start_goal(db)
     with pytest.raises(errors.CheckViolation):
         add_job(db, goal_id, task="x" * TASK_TOO_LONG)
+    with pytest.raises(errors.CheckViolation):
+        add_job(db, goal_id, agent="x" * AGENT_TOO_LONG)
+    with pytest.raises(errors.CheckViolation):
+        add_job(db, goal_id, reason="x" * REASON_TOO_LONG)
+
+    first = add_job(db, goal_id)
+    with pytest.raises(errors.CheckViolation), acting_as(db, "service_role") as conn:
+        conn.execute("update jobs set waits_for = id where id = %s", (first,))
+
+    with pytest.raises(errors.CheckViolation), acting_as(db, "service_role") as conn:
+        conn.execute(
+            "insert into agent_actions (agent, action, reason, result) values ('restock', %s, 'ok', 'done')",
+            ("x" * ACTION_TOO_LONG,),
+        )
+
+
+def test_security_definer_functions_ignore_pg_temp_shadow(db):
+    shadow = """
+    create temp table pg_temp.shadow_runs (run_as text);
+    create function pg_temp.record_run() returns boolean language plpgsql as $f$
+    begin
+      insert into pg_temp.shadow_runs values (current_user);
+      return true;
+    end;
+    $f$;
+    create domain pg_temp.uuid as pg_catalog.uuid check (pg_temp.record_run());
+    """
+    for sql in STAFF_CALLS:
+        with db.pool.connection() as conn, conn.transaction(force_rollback=True):
+            conn.execute("set local role authenticated")
+            conn.execute("select set_config('request.jwt.claim.sub', %s, true)", (STAFF_ID,))
+            conn.execute(shadow)
+            conn.execute(sql)
+            runs = conn.execute("select run_as from pg_temp.shadow_runs").fetchall()
+        assert runs == []
+
+
+def test_pause_serializes_with_claim_and_new_goal(db):
+    job_id = add_job(db, start_goal(db))
+
+    with acting_as(db, "authenticated", STAFF_ID) as c_pause:
+        c_pause.execute("select set_agents_paused(true)")
+
+        with pytest.raises(errors.LockNotAvailable), acting_as(db, "service_role") as c_claim:
+            c_claim.execute(f"set local lock_timeout = '{LOCK_TIMEOUT}'")
+            c_claim.execute(BOT_CALL)
+
+        with pytest.raises(errors.LockNotAvailable), acting_as(db, "authenticated", STAFF_ID) as c_goal:
+            c_goal.execute(f"set local lock_timeout = '{LOCK_TIMEOUT}'")
+            c_goal.execute("select create_goal('goal', 'During pause', null, array['restock'])")
+
+    assert scalar(db, "select agents_paused from team_settings") is True
+    assert scalar(db, "select status from jobs where id = %s", job_id) == "queued"
+    assert claim(db) is None
+    with pytest.raises(errors.ObjectNotInPrerequisiteState):
+        start_goal(db)
 
 
 @pytest.mark.parametrize("table", TEAM_TABLES)

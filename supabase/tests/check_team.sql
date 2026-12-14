@@ -38,6 +38,17 @@ begin
     raise exception 'service_role can write team_settings directly';
   end if;
 
+  select count(*) into v_count
+  from pg_proc p
+  join pg_namespace n on n.oid = p.pronamespace
+  where n.nspname = 'public'
+    and p.proname in ('create_goal', 'set_agents_paused')
+    and p.prosecdef
+    and p.proconfig = array['search_path=pg_catalog, public, pg_temp'];
+  if v_count <> 2 then
+    raise exception 'Expected both security definer team functions to pin search_path, got %', v_count;
+  end if;
+
   begin
     insert into public.team_settings default values;
     raise exception 'Expected a second team_settings row to be refused';
