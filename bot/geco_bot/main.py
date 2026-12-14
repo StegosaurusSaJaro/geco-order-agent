@@ -42,6 +42,7 @@ REJECT_NOTICE_TEXT = "Sorry, we couldn't accept order {ref}. A member of the GEC
 OPEN_DRAFT_REMINDER = "You still have an open draft"
 DRAFT_REMINDER_INTENTS = ("question", "chit-chat")
 STALE_DRAFT_REPLY = "This draft has changed. Here is the latest one:"
+STALE_EDIT_NOT_SAVED = "Your last change was not saved. Send it again if you still need it."
 REFUSED_EDIT_UNCHANGED = "Your draft is unchanged. To change anything else, send that part again."
 
 
@@ -216,7 +217,7 @@ class OrderBot:
         if unpriced:
             return join(orders.dropped_text(unpriced), RESEND_ORDER_REPLY), None, None
         body = orders.draft_text(
-            lines, products, total, [], heading=heading, not_included=self.db.pending_words(draft["id"])
+            lines, products, total, [], heading=heading, not_included=self.db.listed_words(draft["id"])
         )
         return body, draft["id"], orders.draft_token(lines)
 
@@ -259,7 +260,7 @@ class OrderBot:
         if not lines:
             open_order_id = draft["id"] if draft else None
             rows = self.db.log_words(message_id, customer.id, open_order_id, unknown)
-            words = self.db.pending_words(open_order_id) if open_order_id else [row["word"] for row in rows]
+            words = self.db.listed_words(open_order_id) if open_order_id else [row["word"] for row in rows]
             return Reply(
                 join(
                     said,
@@ -270,9 +271,16 @@ class OrderBot:
                 ),
                 follow_ups=self._questions(rows),
             )
-        if reading.edit_draft and draft and self.db.replace_draft_lines(
-            draft["id"], customer.id, lines, total, po_number=po_number
-        ):
+        saved = None
+        if reading.edit_draft and draft:
+            saved = self.db.replace_draft_lines(
+                draft["id"], customer.id, lines, total, orders.draft_token(draft["lines"]), po_number=po_number
+            )
+        if saved == "stale":
+            latest = self.db.open_draft(customer.id, conversation_id)
+            body, order_id, token = self._render_draft(customer, latest, heading=STALE_DRAFT_REPLY)
+            return Reply(join(body, STALE_EDIT_NOT_SAVED), order_id, draft_token=token)
+        if saved == "updated":
             order_id = draft["id"]
         else:
             order_id = self.db.create_draft(
@@ -293,7 +301,7 @@ class OrderBot:
                     products,
                     total,
                     dropped,
-                    not_included=self.db.pending_words(order_id),
+                    not_included=self.db.listed_words(order_id),
                     refused_note=refused_note,
                 ),
             ),
@@ -386,7 +394,7 @@ class OrderBot:
             else:
                 text = CONFIRM_REPLIES[outcome]
             if outcome != "handled":
-                text = join(text, orders.not_included_text(self.db.pending_words(order_id)))
+                text = join(text, orders.not_included_text(self.db.listed_words(order_id)))
             reply_id = self.db.save_message(conversation_id, "out", "bot", "text", text)
             self.db.link_messages(order_id, [pressed_id, reply_id])
             return Reply(text, order_id, show_receipt_button=(outcome == "confirmed"))
