@@ -168,3 +168,38 @@ def test_image_document_mime_from_extension(bot, db, reader, monkeypatch):
         parts = calls[0][1]
         assert any(p.inline_data and p.inline_data.mime_type == expected_mime for p in parts)
         assert scalar(db, "select source::text from orders where id = %s", reply.order_id) == "photo"
+
+
+def test_xlsx_order_with_refused_line_charges_good_and_names_refused(bot, db, reader, monkeypatch):
+    capture_agent(
+        reader,
+        monkeypatch,
+        intent="order",
+        reply="Got it.",
+        lines=[
+            {"sku": OAT, "quantity": 4, "unit": "CTN12", "buyer_unit": "none", "raw_text": "4 oat milk"},
+            {
+                "sku": "DRG-SGR-5K",
+                "quantity": 5,
+                "unit": "SACK5KG",
+                "buyer_unit": "weight",
+                "raw_text": "5 kg sugar",
+            },
+        ],
+    )
+    reply = run(
+        bot.on_file(
+            CAFE,
+            CHAT,
+            "file",
+            None,
+            "order.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            build_xlsx_bytes(),
+        )
+    )
+    assert reply.order_id is not None
+    assert scalar(db, "select count(*) from order_lines where order_id = %s", reply.order_id) == 1
+    assert scalar(db, "select sku from order_lines where order_id = %s", reply.order_id) == OAT
+    assert '"5 kg sugar": we don\'t sell Fine Caster Sugar by that. We sell it by the 5 kg Sack.' in reply.text
+    assert "Got it." not in reply.text

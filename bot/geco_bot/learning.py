@@ -1,4 +1,3 @@
-import re
 import unicodedata
 from decimal import Decimal
 
@@ -21,38 +20,6 @@ QUESTION_KIND_MAP = {
     "which_one": "general_word",
     "none": "general_word",
 }
-PACKAGING_WORDS = {
-    "bottle": "bottle",
-    "bottles": "bottle",
-    "btl": "bottle",
-    "btls": "bottle",
-    "bote": "bottle",
-    "carton": "carton",
-    "cartons": "carton",
-    "ctn": "carton",
-    "ctns": "carton",
-    "bag": "bag",
-    "bags": "bag",
-    "sack": "sack",
-    "sacks": "sack",
-    "sako": "sack",
-    "tray": "tray",
-    "trays": "tray",
-    "pack": "pack",
-    "packs": "pack",
-    "pk": "pack",
-    "case": "case",
-    "cases": "case",
-    "box": "box",
-    "boxes": "box",
-    "kahon": "box",
-    "pc": "piece",
-    "pcs": "piece",
-    "piece": "piece",
-    "pieces": "piece",
-}
-WORD_PATTERN = re.compile(r"[a-z0-9]+")
-LEADING_QUANTITY_WORD = re.compile(r"\d+([a-z]+)")
 
 
 def clean_text(text: str | None) -> str:
@@ -99,48 +66,6 @@ def known_words_text(
     return "Known words for this account (match these to the given SKU):\n" + "\n".join(rows)
 
 
-def _split_words(text: str) -> list[str]:
-    return WORD_PATTERN.findall((text or "").lower())
-
-
-def _product_packaging_kind(product: dict) -> str | None:
-    for word in _split_words(product.get("unit_name", "")):
-        if word in PACKAGING_WORDS:
-            return PACKAGING_WORDS[word]
-    return None
-
-
-def _buyer_named_different_unit(
-    raw_text: str,
-    known_word: str,
-    product_words: str,
-    product: dict,
-) -> bool:
-    own_kind = _product_packaging_kind(product)
-    if own_kind is None:
-        return False
-    excluded = set(_split_words(known_word))
-    excluded.update(_split_words(product_words))
-    excluded.update(_split_words(product.get("name", "")))
-    for alias in product.get("aliases") or ():
-        excluded.update(_split_words(alias))
-    remaining = []
-    for index, word in enumerate(_split_words(raw_text)):
-        match = LEADING_QUANTITY_WORD.fullmatch(word)
-        if match:
-            if index == 0:
-                candidate = match.group(1)
-                if candidate not in excluded:
-                    remaining.append(candidate)
-            continue
-        if word not in excluded:
-            remaining.append(word)
-    return any(
-        word in PACKAGING_WORDS and PACKAGING_WORDS[word] != own_kind
-        for word in remaining
-    )
-
-
 def resolve_line(
     line,
     known_words: dict[str, str] | None = None,
@@ -163,16 +88,7 @@ def resolve_line(
             updates["question"] = "none"
             updates["suggestions"] = []
             if catalog_by_sku is not None:
-                product = catalog_by_sku[matched_sku]
-                if _buyer_named_different_unit(
-                    getattr(line, "raw_text", ""),
-                    matched_word,
-                    getattr(line, "product_words", ""),
-                    product,
-                ):
-                    updates["unit"] = NO_MATCH
-                else:
-                    updates["unit"] = product["unit_code"]
+                updates["unit"] = catalog_by_sku[matched_sku]["unit_code"]
 
     return line.model_copy(update=updates) if updates else line
 

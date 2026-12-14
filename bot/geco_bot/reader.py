@@ -1,4 +1,5 @@
 import logging
+import re
 import uuid
 from decimal import Decimal
 from io import BytesIO
@@ -49,7 +50,13 @@ Intent classes:
 Rules for order lines:
 - Match each requested product to exactly one SKU in the catalog below, using the name, aliases or the SKU code printed on the document.
 - If a product cannot be matched to the catalog with confidence, use NO_MATCH for sku and keep the customer's wording in raw_text.
-- unit is the unit code the catalog lists for that SKU. quantity is the number of those units the customer wants. Customer wording such as carton, case, sack, tray, pack, bag or bottle maps to the catalog unit of the matched SKU.
+- unit is always the unit code the catalog lists for that SKU. quantity is the customer's number. Never convert and never round.
+- buyer_unit says how the customer's own words count the product. Do not look at the catalog to choose it.
+  - none: only a number, in digits or in words and in any language ("4 paprika", "apat na paprika", "paprika x4"), or no number at all. The product's name is never a unit.
+  - bottle, carton, case, box, bag, sack, tray or pack: the customer names that container, in any language ("4 bags paprika", "4 bags paprika 1kg").
+  - weight, volume, dozen, piece, part (half or a fraction of a unit), or other for any other unit word ("4 kilos paprika" is weight, "4 jars paprika" is other).
+- When the customer adds to a product already on the draft, quantity is the new total: 3 on the draft and "add 4 paprika" gives 7. If the added amount is by weight, volume, dozen, piece, part or other, return the draft's own line unchanged and the added amount as a separate line.
+- A unit we do not sell by never changes which product it is: "2 liters paprika" still gets the paprika SKU.
 - Ignore prices, totals, subtotals, dates, phone numbers and notes. Do not invent lines.
 - po_number is the customer's purchase order number if the document or message gives one, otherwise null. Do not use invoice numbers, account numbers or phone numbers.
 - If a current open draft order is shown and the customer asks to change, add or remove items on it, set edit_draft to true, intent to order, and return the full new list of lines for the draft.
@@ -95,6 +102,33 @@ WHICH = """
 
 DIFFERENCE_KINDS = ("same_words", "spelling_or_language", "brand_or_nickname", "different_product", "unclear")
 QUESTION_KINDS = ("none", "did_you_mean", "which_one", "not_sold")
+BUYER_UNITS = (
+    "none",
+    "bottle",
+    "carton",
+    "case",
+    "box",
+    "bag",
+    "sack",
+    "tray",
+    "pack",
+    "weight",
+    "volume",
+    "dozen",
+    "piece",
+    "part",
+    "other",
+)
+CONTAINER_GROUP = {
+    "bottle": "bottle",
+    "carton": "carton",
+    "case": "carton",
+    "box": "box",
+    "bag": "bag",
+    "sack": "bag",
+    "tray": "tray",
+    "pack": "pack",
+}
 MAX_SUGGESTIONS = 3
 
 
@@ -114,6 +148,7 @@ def build_schema(skus: list[str], units: list[str]):
         sku: sku_type
         quantity: float
         unit: unit_type
+        buyer_unit: Literal[BUYER_UNITS]
         suggestions: list[sku_only_type] = Field(max_length=MAX_SUGGESTIONS)
 
     class ReaderOutput(BaseModel):
@@ -160,23 +195,36 @@ def history_text(
     return "\n\n".join(parts)
 
 
+def unit_allowed(buyer_unit: str, product: dict) -> bool:
+    if buyer_unit == "none":
+        return True
+    words = re.findall(r"[a-z0-9]+", product.get("unit_name", "").lower())
+    own_group = next((CONTAINER_GROUP[w] for w in words if w in CONTAINER_GROUP), None)
+    if own_group is None:
+        return False
+    return CONTAINER_GROUP.get(buyer_unit) == own_group
+
+
 def check_lines(lines, catalog_by_sku: dict[str, dict]):
-    kept, dropped = [], []
+    kept, dropped, refused = [], [], []
     for line in lines:
         product = catalog_by_sku.get(line.sku)
         label = clean_text(line.raw_text) or line.sku
-        if product is None or line.unit != product["unit_code"] or line.quantity <= 0:
+        if product is None or line.quantity <= 0:
             dropped.append(label)
             continue
         qty = Decimal(str(line.quantity))
         if not qty.is_finite():
             dropped.append(label)
             continue
+        if line.unit != product["unit_code"] or not unit_allowed(line.buyer_unit, product):
+            refused.append({"sku": line.sku, "label": label})
+            continue
         if qty != qty.to_integral_value():
             dropped.append(f"{label} (whole units only)")
             continue
         kept.append({"sku": line.sku, "quantity": qty.to_integral_value(), "unit_code": line.unit})
-    return kept, dropped
+    return kept, dropped, refused
 
 
 def merged_values_xlsx(ws):
