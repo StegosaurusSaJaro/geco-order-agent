@@ -219,7 +219,7 @@ def table_text(values):
     lines = []
     for row in sorted(rows):
         width = max(rows[row])
-        cells = [clean_text(str(rows[row].get(col, ""))) for col in range(1, width + 1)]
+        cells = [one_line(str(rows[row].get(col, ""))) for col in range(1, width + 1)]
         lines.append(f"row {row}: " + " | ".join(cells))
     return "\n".join(lines)
 
