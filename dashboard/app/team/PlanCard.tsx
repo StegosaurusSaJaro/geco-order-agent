@@ -23,9 +23,16 @@ export type ReplyView = {
   refused_items: string[];
 };
 
-type PlanCardProps = { goalId: number; kind: string; staffText: string | null; reply: string | null; replyView: ReplyView | null };
+type PlanCardProps = {
+  goalId: number;
+  kind: string;
+  staffText: string | null;
+  reply: string | null;
+  replyView: ReplyView | null;
+  alreadyStarted?: boolean;
+};
 
-export function PlanCard({ staffText, reply, replyView }: PlanCardProps) {
+export function PlanCard({ kind, reply, replyView, alreadyStarted = false }: PlanCardProps) {
   const router = useRouter();
   const items = replyView?.items ?? [];
   const [checked, setChecked] = useState<boolean[]>(() => items.map(() => true));
@@ -50,6 +57,7 @@ export function PlanCard({ staffText, reply, replyView }: PlanCardProps) {
     );
   }
 
+  const isStarted = started || alreadyStarted;
   const selectedItems = items.filter((_, index) => checked[index]).map((planItem) => planItem.item);
   const anySelected = selectedItems.length > 0;
   const missedWork = replyView?.missed_work ?? [];
@@ -59,7 +67,7 @@ export function PlanCard({ staffText, reply, replyView }: PlanCardProps) {
   function handleStart() {
     startTransition(async () => {
       setError(null);
-      const result = await startGoalAction(staffText || 'Do all', selectedItems);
+      const result = await startGoalAction('Do all', selectedItems);
       if (result.ok) {
         setStarted(true);
         router.refresh();
@@ -72,14 +80,14 @@ export function PlanCard({ staffText, reply, replyView }: PlanCardProps) {
   return (
     <div className="min-w-0">
       {reply ? <p className="whitespace-pre-wrap break-words text-sm leading-relaxed">{reply}</p> : null}
-      {items.length > 0 ? (
+      {kind === 'question' && items.length > 0 ? (
         <div className="mt-2 overflow-hidden rounded-lg border border-border bg-card">
           <div className="divide-y divide-border">
             {items.map((planItem, index) => {
               const isChecked = checked[index] ?? true;
               return (
                 <label key={`${planItem.item}-${planItem.target}-${index}`} className="flex cursor-pointer items-start gap-3 px-3 py-2.5">
-                  <input type="checkbox" checked={isChecked} disabled={pending || started} onChange={() => handleToggle(index)} className="mt-0.5 size-4 shrink-0 rounded border-input accent-primary" />
+                  <input type="checkbox" checked={isChecked} disabled={pending || isStarted} onChange={() => handleToggle(index)} className="mt-0.5 size-4 shrink-0 rounded border-input accent-primary" />
                   <div className="min-w-0 flex-1 space-y-0.5">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className={isChecked ? 'break-words text-sm font-medium text-foreground' : 'break-words text-sm font-medium text-muted-foreground line-through'}>
@@ -95,14 +103,18 @@ export function PlanCard({ staffText, reply, replyView }: PlanCardProps) {
             })}
           </div>
           <div className="space-y-1.5 border-t border-border bg-muted/40 px-3 py-2.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className="text-xs text-muted-foreground">
-                {started ? 'You started this work.' : "Untick anything you don't want. Nothing starts until you tap."}
-              </p>
-              <Button type="button" size="sm" disabled={pending || !anySelected || started} onClick={handleStart}>
-                {pending ? 'Starting…' : 'Do all'}
-              </Button>
-            </div>
+            {isStarted ? (
+              <p className="text-xs text-muted-foreground">You started this work.</p>
+            ) : (
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs text-muted-foreground">
+                  Untick anything you don&apos;t want. Nothing starts until you tap.
+                </p>
+                <Button type="button" size="sm" disabled={pending || !anySelected} onClick={handleStart}>
+                  {pending ? 'Starting…' : 'Do all'}
+                </Button>
+              </div>
+            )}
             {error ? <p role="alert" className="text-xs text-destructive">{error}</p> : null}
           </div>
         </div>

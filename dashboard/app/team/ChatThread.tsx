@@ -29,6 +29,21 @@ type ChatThreadProps = {
 
 const NEAR_BOTTOM_PX = 80;
 
+function isPlanStarted(goals: GoalRow[], index: number): boolean {
+  const goal = goals[index];
+  if (goal.kind !== 'question' || !goal.reply_view?.items?.length) {
+    return false;
+  }
+  const planItemTexts = new Set(goal.reply_view.items.map((item) => item.item));
+  return goals.slice(index + 1).some(
+    (later) =>
+      later.kind === 'goal' &&
+      Array.isArray(later.picked_items) &&
+      later.picked_items.length > 0 &&
+      later.picked_items.every((picked) => planItemTexts.has(picked)),
+  );
+}
+
 function renderStatusBadge(goal: GoalRow, jobCount: number) {
   if (!goal.reply && !goal.reply_view && jobCount === 0) {
     return <Badge variant="outline">Working</Badge>;
@@ -37,7 +52,10 @@ function renderStatusBadge(goal: GoalRow, jobCount: number) {
     return <Badge variant="outline">Advice only</Badge>;
   }
   if (goal.kind === 'goal' || goal.reply_view?.advice_only === false || jobCount > 0) {
-    return <Badge variant="outline">Work started</Badge>;
+    if (jobCount > 0 || (goal.reply_view?.items?.length ?? 0) > 0) {
+      return <Badge variant="outline">Work started</Badge>;
+    }
+    return <Badge variant="outline">No work started</Badge>;
   }
   return null;
 }
@@ -85,7 +103,7 @@ export function ChatThread({ goals, jobsByGoal }: ChatThreadProps) {
 
   return (
     <div ref={scrollRef} onScroll={handleScroll} className="flex-1 overflow-y-auto overflow-x-hidden p-4 space-y-6">
-      {goals.map((goal) => {
+      {goals.map((goal, index) => {
         const jobs = jobsByGoal[goal.id] ?? [];
         const badge = renderStatusBadge(goal, jobs.length);
         return (
@@ -107,7 +125,14 @@ export function ChatThread({ goals, jobsByGoal }: ChatThreadProps) {
                   <span className="text-xs text-muted-foreground tabular-nums">{formatDateTime(goal.created_at)}</span>
                   {badge}
                 </div>
-                <PlanCard goalId={goal.id} kind={goal.kind} staffText={goal.staff_text} reply={goal.reply} replyView={goal.reply_view} />
+                <PlanCard
+                  goalId={goal.id}
+                  kind={goal.kind}
+                  staffText={goal.staff_text}
+                  reply={goal.reply}
+                  replyView={goal.reply_view}
+                  alreadyStarted={isPlanStarted(goals, index)}
+                />
                 <JobList jobs={jobs} />
               </div>
             </div>
