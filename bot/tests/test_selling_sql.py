@@ -259,3 +259,11 @@ def test_save_offer_ignores_pg_temp_shadowing(db):
 
         rows = conn.execute("select discount_pct from offers order by id").fetchall()
         assert [r["discount_pct"] for r in rows] == [Decimal("10.00")]
+
+
+def test_offers_are_in_the_realtime_publication(db):
+    assert scalar(
+        db,
+        "select count(*) from pg_publication_tables"
+        " where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = 'offers'",
+    ) == 1
