@@ -218,3 +218,24 @@ def test_only_did_you_mean_teaches(bot, db, reader, monkeypatch, question):
     assert taught_count(db) == taught_before
     assert word_value(db, "milk", "status") == "chosen"
     assert word_value(db, "milk", "chosen_sku") == WHOLE_MILK
+
+
+@pytest.mark.parametrize("extra", [[known_line()], []], ids=["replaced_draft", "no_draft"])
+def test_tap_on_an_older_question_adds_the_latest_amount_once(bot, db, reader, monkeypatch, extra):
+    say(bot, reader, monkeypatch, *extra, unknown_line("oatsyde", 1))
+    say(bot, reader, monkeypatch, *extra, unknown_line("oatsyde", 5))
+    older = scalar(db, "select min(id) from word_log")
+    newer = scalar(db, "select max(id) from word_log")
+    tap(bot, older, ALMOND)
+    tap(bot, newer, ALMOND)
+    assert scalar(db, LINES_SQL) == {**{line["sku"]: line["quantity"] for line in extra}, ALMOND: 5}
+
+
+def test_draft_started_by_a_tap_keeps_missing_words_listed(bot, db, reader, monkeypatch):
+    say(bot, reader, monkeypatch, unknown_line("oatsyde", 3), sugar_by_weight(2))
+    query = tap(bot, log_id(db, "oatsyde"), ALMOND)
+    assert "Not included yet: asukal puti" in reply_of(query)
+    button = query.message.reply_text.await_args.kwargs["reply_markup"].inline_keyboard[0][0]
+    _, order_id, token = button.callback_data.split(":")
+    confirmed = run(bot.on_button(CAFE, CHAT, "confirm", order_id, token))
+    assert "Not included yet: asukal puti" in confirmed.text

@@ -271,11 +271,16 @@ class Database:
         self, log_id: int, customer: Customer, conversation_id: str, choice: str
     ) -> tuple[str | None, dict | None]:
         with self.pool.connection() as conn, conn.transaction():
-            word = conn.execute(
-                "select quantity, buyer_unit, question_kind, offered_skus, status::text, listed"
-                " from word_log where id = %s and customer_id = %s for update",
-                (log_id, customer.id),
-            ).fetchone()
+            rows = conn.execute(
+                "select w.id, w.message_id, w.word, w.quantity, w.buyer_unit, w.question_kind, w.offered_skus,"
+                " w.status::text, w.listed, coalesce("
+                "     (select m.conversation_id from messages m where m.id = w.message_id),"
+                "     (select o.conversation_id from orders o where o.id = w.order_id))::text as conversation_id"
+                " from word_log w where w.customer_id = %s and (w.listed or w.id = %s)"
+                " order by w.id for update",
+                (customer.id, log_id),
+            ).fetchall()
+            word = next((row for row in rows if row["id"] == log_id), None)
             if word is None or (choice != NONE_CHOICE and choice not in word["offered_skus"]):
                 return None, None
             if not word["listed"]:
@@ -294,18 +299,37 @@ class Database:
                         " where id = %s and status = 'pending'",
                         (choice, log_id),
                     )
-            quantity = word["quantity"]
+            listed_here = [
+                row for row in rows
+                if row["listed"] and (row["conversation_id"] == conversation_id or row["id"] == log_id)
+            ]
+            latest = {normalize_word(row["word"]): row for row in listed_here}
+            key = normalize_word(word["word"])
+            quantity = latest[key]["quantity"]
             if (
-                not unit_allowed(word["buyer_unit"], product)
+                not unit_allowed(latest[key]["buyer_unit"], product)
                 or quantity is None
                 or quantity != quantity.to_integral_value()
             ):
                 return "ask_amount", product
-            started = self._add_to_draft(conn, customer, conversation_id, product, quantity)
-            conn.execute("update word_log set listed = false where id = %s", (log_id,))
+            order_id, started = self._add_to_draft(conn, customer, conversation_id, product, quantity)
+            conn.execute(
+                "update word_log set listed = false where id = any(%s)",
+                ([row["id"] for row in listed_here if normalize_word(row["word"]) == key],),
+            )
+            if started and word["message_id"] is not None:
+                missing = {
+                    normalize_word(row["word"]) for row in listed_here if row["message_id"] == word["message_id"]
+                } - {key}
+                conn.execute(
+                    "update word_log set order_id = %s where id = any(%s)",
+                    (order_id, [latest[other]["id"] for other in missing]),
+                )
         return ("started" if started else "added"), product
 
-    def _add_to_draft(self, conn, customer: Customer, conversation_id: str, product: dict, quantity: Decimal) -> bool:
+    def _add_to_draft(
+        self, conn, customer: Customer, conversation_id: str, product: dict, quantity: Decimal
+    ) -> tuple[str, bool]:
         conn.execute(
             "select pg_advisory_xact_lock(hashtext(%s))", (f"open_draft:{customer.id}:{conversation_id}",)
         )
@@ -349,7 +373,7 @@ class Database:
             " where id = %s",
             (order_id, LINE_VERSION, order_id),
         )
-        return started
+        return order_id, started
 
     def delete_stale_words(self, days: int) -> int:
         with self.pool.connection() as conn:
