@@ -100,8 +100,17 @@ WHICH = """
 - difference_kind is same_words, spelling_or_language, or brand_or_nickname when it is the same product; different_product when a difference in source, plant, animal, flavour, variety or material means the customer would receive something else; unclear when the words do not say what the product is.
 """
 
+ANSWERS = """
+Rules for saved answers and product facts:
+- If Saved answers are shown and one of them truly answers the customer's question, set answer_id to its integer id; otherwise set answer_id to null. Never guess.
+- If the customer asks about a product's gluten_free, contains_nuts or halal status and no saved answer covers it, set fact_name to that fact. If it clearly matches one catalog SKU, set fact_sku to that SKU and fact_suggestions to []. If the product is unclear and matches multiple catalog products, set fact_sku to NO_MATCH and fact_suggestions to up to 3 matching SKUs (never pick one yourself).
+- Otherwise set fact_name to null, fact_sku to NO_MATCH and fact_suggestions to [].
+- If the customer also orders items in the same message, still extract the order lines as usual.
+"""
+
 DIFFERENCE_KINDS = ("same_words", "spelling_or_language", "brand_or_nickname", "different_product", "unclear")
 QUESTION_KINDS = ("none", "did_you_mean", "which_one", "not_sold")
+FACT_NAMES = ("gluten_free", "contains_nuts", "halal")
 BUYER_UNITS = (
     "none",
     "bottle",
@@ -156,6 +165,10 @@ def build_schema(skus: list[str], units: list[str]):
         edit_draft: bool = False
         po_number: Optional[str]
         lines: list[OrderLine]
+        answer_id: Optional[int] = None
+        fact_sku: sku_type = NO_MATCH
+        fact_name: Optional[Literal[FACT_NAMES]] = None
+        fact_suggestions: list[sku_only_type] = Field(default_factory=list, max_length=MAX_SUGGESTIONS)
         reply: str
 
     return ReaderOutput
@@ -171,11 +184,19 @@ def one_line(text: str) -> str:
     return HISTORY_LINE_SEPARATOR.join(filter(None, map(clean_text, text.splitlines())))
 
 
+def knowledge_entries_text(knowledge_entries: list[dict] | None) -> str:
+    if not knowledge_entries:
+        return ""
+    rows = "\n".join(f"{e['id']} | {e['title']} | {e['answer']}" for e in knowledge_entries)
+    return f"Saved answers:\n{rows}"
+
+
 def history_text(
     history: list[dict],
     message: str,
     draft: dict | None = None,
     known_words: dict[str, str] | None = None,
+    knowledge_entries: list[dict] | None = None,
 ) -> str:
     lines = [
         f"{m['author']}: {one_line(m['body']) if m['author'] == BUYER_AUTHOR else m['body']}" for m in history
@@ -191,6 +212,9 @@ def history_text(
     known_block = known_words_text(known_words)
     if known_block:
         parts.append(known_block)
+    knowledge_block = knowledge_entries_text(knowledge_entries)
+    if knowledge_block:
+        parts.append(knowledge_block)
     parts.append(f"New customer message:\n{message}")
     return "\n\n".join(parts)
 
@@ -286,7 +310,7 @@ class Reader:
         self.catalog_by_sku = {p["sku"]: p for p in catalog}
         self.schema = build_schema(list(self.catalog_by_sku), unit_codes)
         self.instruction = (
-            SYSTEM.replace("\nRules for reply:", EXTRA + CAREFUL + WHICH + "\nRules for reply:")
+            SYSTEM.replace("\nRules for reply:", EXTRA + CAREFUL + WHICH + ANSWERS + "\nRules for reply:")
             + catalog_text(catalog)
         )
 
@@ -299,6 +323,7 @@ class Reader:
         file_name: str | None = None,
         draft: dict | None = None,
         known_words: dict[str, str] | None = None,
+        knowledge_entries: list[dict] | None = None,
     ):
         hist = history or []
         known_words = (
@@ -311,7 +336,13 @@ class Reader:
             else None
         )
         if file_bytes is None:
-            parts = [types.Part(text=history_text(hist, message, draft, known_words=known_words))]
+            parts = [
+                types.Part(
+                    text=history_text(
+                        hist, message, draft, known_words=known_words, knowledge_entries=knowledge_entries
+                    )
+                )
+            ]
         else:
             name = (file_name or "").lower()
             mime_in = (file_mime or "").lower()
@@ -328,21 +359,36 @@ class Reader:
                     return None
                 prompt = f"Read this purchase order, converted from a spreadsheet to a table:\n\n{table}"
                 if message:
-                    prompt = f"{history_text(hist, message, draft, known_words=known_words)}\n\n{prompt}"
+                    prompt = (
+                        f"{history_text(hist, message, draft, known_words=known_words, knowledge_entries=knowledge_entries)}"
+                        f"\n\n{prompt}"
+                    )
                 else:
                     known_block = known_words_text(known_words, catalog_by_sku=self.catalog_by_sku)
                     if known_block:
                         prompt = f"{known_block}\n\n{prompt}"
                 parts = [types.Part(text=prompt)]
             elif name.endswith(".pdf") or mime_in == "application/pdf":
-                prompt = history_text(hist, message or "Read this purchase order.", draft, known_words=known_words)
+                prompt = history_text(
+                    hist,
+                    message or "Read this purchase order.",
+                    draft,
+                    known_words=known_words,
+                    knowledge_entries=knowledge_entries,
+                )
                 parts = [types.Part.from_bytes(data=file_bytes, mime_type="application/pdf"), types.Part(text=prompt)]
             elif mime_in.startswith("image/") or name.endswith(tuple(IMAGE_MIMES)):
                 mime = mime_in if mime_in.startswith("image/") else next(
                     (m for suffix, m in IMAGE_MIMES.items() if name.endswith(suffix)),
                     "image/jpeg",
                 )
-                prompt = history_text(hist, message or "Read this purchase order.", draft, known_words=known_words)
+                prompt = history_text(
+                    hist,
+                    message or "Read this purchase order.",
+                    draft,
+                    known_words=known_words,
+                    knowledge_entries=knowledge_entries,
+                )
                 parts = [types.Part.from_bytes(data=file_bytes, mime_type=mime), types.Part(text=prompt)]
             else:
                 return None

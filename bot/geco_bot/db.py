@@ -790,6 +790,54 @@ class Database:
                 (order_id,),
             )
 
+    def search_knowledge(
+        self,
+        question: str,
+        closeness: float = 0.5,
+        typo_weight: float = 0.5,
+        minimum: float = 0.0,
+        top: int = 3,
+    ) -> list[dict]:
+        with self.pool.connection() as conn:
+            return conn.execute(
+                "select id, title, topic, answer, score from search_knowledge(%s, %s::real, %s::real, %s::real, %s::int)",
+                (question, closeness, typo_weight, minimum, top),
+            ).fetchall()
+
+    def approved_knowledge_entry(self, entry_id: int) -> dict | None:
+        with self.pool.connection() as conn:
+            return conn.execute(
+                "select id, title, topic, answer from knowledge_entries"
+                " where id = %s and status = 'approved' and audience = 'buyers'"
+                " and replaced_by is null and check_again_on >= (now() at time zone 'Asia/Manila')::date",
+                (entry_id,),
+            ).fetchone()
+
+    def product_fact(self, sku: str, fact: str) -> str | None:
+        with self.pool.connection() as conn:
+            row = conn.execute(
+                "select value from product_facts where sku = %s and fact = %s and confirmed_at is not null",
+                (sku, fact),
+            ).fetchone()
+        return row["value"] if row else None
+
+    def open_question(
+        self,
+        conversation_id: str,
+        question: str,
+        kind: str,
+        sku: str | None = None,
+        fact: str | None = None,
+        food_safety: bool = False,
+    ) -> int:
+        with self.pool.connection() as conn:
+            row = conn.execute(
+                "insert into open_questions (conversation_id, question, kind, sku, fact, food_safety)"
+                " values (%s, %s, %s, %s, %s, %s) returning id",
+                (conversation_id, question, kind, sku, fact, food_safety),
+            ).fetchone()
+        return row["id"]
+
 
 class StockShort(Exception):
     pass
