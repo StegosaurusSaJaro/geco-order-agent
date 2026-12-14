@@ -309,10 +309,10 @@ class Database:
                     ).fetchone()["id"]
                     for line_no, line in enumerate(lines, start=1):
                         conn.execute(
-                            "insert into order_lines (order_id, version, line_no, sku, quantity, unit_code, unit_price,"
-                            " line_total, source_word) values (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                            "insert into order_lines (order_id, version, line_no, sku, quantity, unit_code, unit_price, line_total)"
+                            " values (%s, %s, %s, %s, %s, %s, %s, %s)",
                             (order_id, LINE_VERSION, line_no, line["sku"], line["quantity"], line["unit_code"],
-                             line["unit_price"], line["line_total"], line.get("source_word")),
+                             line["unit_price"], line["line_total"]),
                         )
                 return order_id
             except errors.UniqueViolation as exc:
@@ -331,7 +331,7 @@ class Database:
             if order is None:
                 return None
             lines = conn.execute(
-                "select sku, quantity, unit_code, source_word from order_lines"
+                "select sku, quantity, unit_code from order_lines"
                 " where order_id = %s and version = %s order by line_no",
                 (order["id"], LINE_VERSION),
             ).fetchall()
@@ -359,10 +359,10 @@ class Database:
             )
             for line_no, line in enumerate(lines, start=1):
                 conn.execute(
-                    "insert into order_lines (order_id, version, line_no, sku, quantity, unit_code, unit_price,"
-                    " line_total, source_word) values (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                    "insert into order_lines (order_id, version, line_no, sku, quantity, unit_code, unit_price, line_total)"
+                    " values (%s, %s, %s, %s, %s, %s, %s, %s)",
                     (order_id, LINE_VERSION, line_no, line["sku"], line["quantity"], line["unit_code"],
-                     line["unit_price"], line["line_total"], line.get("source_word")),
+                     line["unit_price"], line["line_total"]),
                 )
         return True
 

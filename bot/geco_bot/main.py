@@ -2,7 +2,6 @@ import asyncio
 import contextlib
 import io
 import logging
-import re
 import time
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -90,9 +89,7 @@ class OrderBot:
         draft: dict | None,
     ) -> Reply:
         reading = await self.reader.read(text, history, draft=draft, known_words=self.db.known_words(customer.id))
-        reply = self.compose(
-            customer, conversation_id, reading, draft=draft, message_id=inbound_id, message=text
-        )
+        reply = self.compose(customer, conversation_id, reading, draft=draft, message_id=inbound_id)
         self._record_reply(conversation_id, inbound_id, reply)
         return reply
 
@@ -230,7 +227,6 @@ class OrderBot:
         source: str = "text",
         draft: dict | None = None,
         message_id: str | None = None,
-        message: str = "",
     ) -> Reply:
         if reading is None:
             return Reply(READ_FAILED)
@@ -249,8 +245,6 @@ class OrderBot:
         if reading.intent != "order" and not reading.edit_draft:
             return Reply(said)
         kept, dropped, unknown = sort_lines(reading.lines, self.reader.catalog_by_sku)
-        if reading.edit_draft and draft:
-            keep_source_words(kept, draft["lines"], message)
         po_number = learning.clean_text(reading.po_number) or None
         products = self.db.price_and_stock(customer.tier_id, [line["sku"] for line in kept])
         lines, unpriced, total = orders.price_lines(kept, products)
@@ -449,7 +443,6 @@ class OrderBot:
             source=source,
             draft=draft,
             message_id=inbound_id,
-            message=caption or "",
         )
         self._record_reply(conversation_id, inbound_id, reply)
         return reply
@@ -475,48 +468,9 @@ def sort_lines(lines, catalog_by_sku: dict[str, dict]) -> tuple[list[dict], list
             unknown.append(item)
             continue
         good, bad = check_lines([line], catalog_by_sku)
+        kept += good
         dropped += bad
-        for entry in good:
-            words = learning.clean_text(line.product_words)
-            name = catalog_by_sku[entry["sku"]]["name"]
-            if words and learning.normalize_word(words) != learning.normalize_word(name):
-                entry["source_word"] = learning.capped_text(words)
-            kept.append(entry)
     return kept, dropped, unknown
-
-
-def typed_in(words: str | None, message: str) -> bool:
-    word = learning.normalize_word(words)
-    text = learning.normalize_word(learning.clean_text(message))
-    return bool(word) and re.search(rf"(?<!\w){re.escape(word)}(?!\w)", text) is not None
-
-
-def keep_source_words(lines: list[dict], old_lines: list[dict], message: str = ""):
-    unpaired = list(old_lines)
-    pairs = {}
-
-    def pair(index: int, same: str | None = None):
-        for old in unpaired:
-            if old["sku"] == lines[index]["sku"] and (same is None or old.get(same) == lines[index].get(same)):
-                unpaired.remove(old)
-                pairs[index] = old
-                return
-
-    typed = [i for i, line in enumerate(lines) if typed_in(line.get("source_word"), message)]
-    for index in typed:
-        pair(index, same="source_word")
-    carried = [i for i in range(len(lines)) if i not in typed]
-    for index in carried:
-        if lines[index].get("source_word"):
-            pair(index, same="source_word")
-    wordless_first = sorted(carried, key=lambda i: bool(lines[i].get("source_word")))
-    for same in ("quantity", None):
-        for index in wordless_first:
-            if index not in pairs:
-                pair(index, same=same)
-    for index in carried:
-        if index in pairs:
-            lines[index]["source_word"] = pairs[index].get("source_word")
 
 
 def choice_buttons(log_id: int, products: list[dict]) -> InlineKeyboardMarkup:

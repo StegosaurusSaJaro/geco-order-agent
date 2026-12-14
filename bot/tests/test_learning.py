@@ -149,16 +149,6 @@ def test_only_unknown_words_are_logged_and_asked(bot, db, reader, monkeypatch):
     assert pending_count(db) == 2
 
 
-def test_buyers_words_are_shown_when_they_differ(bot, db, reader, monkeypatch):
-    order(reader, monkeypatch, known_line(words="oatside"))
-    draft = run(bot.on_text(CAFE, CHAT, "2 ctn oatside"))
-    assert 'You said: "oatside"' in draft.text
-
-    order(reader, monkeypatch, known_line(), edit_draft=True)
-    assert 'You said: "oatside"' in run(bot.on_text(CAFE, CHAT, "same")).text
-    assert scalar(db, "select source_word from order_lines where order_id = %s", draft.order_id) == "oatside"
-
-
 def test_file_order_sends_the_questions(bot, db, reader, monkeypatch):
     order(reader, monkeypatch, known_line(), unknown_line("oatsyde"))
     reply = run(bot.on_file(CAFE, CHAT, "file", None, "po.pdf", "application/pdf", b"%PDF-1.4"))
@@ -262,59 +252,6 @@ def test_not_included_is_read_from_the_log_when_no_line_is_priced(bot, db, reade
     assert "Not included yet: oatsyde, kimchi" in run(bot.on_text(CAFE, CHAT, "add kimchi")).text
 
 
-def source_words(db, order_id):
-    with db.pool.connection() as conn:
-        rows = conn.execute("select source_word from order_lines where order_id = %s order by line_no", (order_id,))
-        return [r["source_word"] for r in rows.fetchall()]
-
-
-@pytest.mark.parametrize(
-    ("first", "edited", "kept"),
-    [
-        (["oatside"], ["oat milk"], ["oatside"]),
-        ([""], ["oat milk"], [None]),
-        (["oatside", "oatly"], ["", ""], ["oatside", "oatly"]),
-        (["oatside", ""], ["", ""], ["oatside", None]),
-        (["oatside", "oatly"], ["oatly"], ["oatly"]),
-        (["oatside"], ["oat milk", "oatly"], ["oatside", "oatly"]),
-    ],
-)
-def test_edit_keeps_the_words_typed_for_each_line(bot, db, reader, monkeypatch, first, edited, kept):
-    order(reader, monkeypatch, *[known_line(words=w) for w in first])
-    draft = run(bot.on_text(CAFE, CHAT, "order"))
-    order(reader, monkeypatch, *[known_line(words=w) for w in edited], edit_draft=True)
-    run(bot.on_text(CAFE, CHAT, "change it"))
-    assert source_words(db, draft.order_id) == kept
-
-
-@pytest.mark.parametrize(
-    ("first", "edited", "message", "kept"),
-    [
-        ([("oatside", 2)], [("oatly", 5), ("", 2)], "add 5 oatly", ["oatly", "oatside"]),
-        ([("", 2)], [("oatly", 5), ("", 2)], "add 5 oatly", ["oatly", None]),
-        ([("oatside", 2), ("oatly", 5)], [("", 5), ("", 2)], "swap them", ["oatly", "oatside"]),
-        ([("oatside", 2), ("oatly", 5)], [("", 5)], "drop the first", ["oatly"]),
-        ([("oatside", 2)], [("oatly", 2)], "make it Oatly, please", ["oatly"]),
-        ([("oatside", 2)], [("oatly", 2)], "change it", ["oatside"]),
-        ([("oatside", 2)], [("oat", 2)], "2 oatly please", ["oatside"]),
-    ],
-)
-def test_edit_pairs_words_with_the_right_line(bot, db, reader, monkeypatch, first, edited, message, kept):
-    order(reader, monkeypatch, *[{**known_line(words=w), "quantity": q} for w, q in first])
-    draft = run(bot.on_text(CAFE, CHAT, "order"))
-    order(reader, monkeypatch, *[{**known_line(words=w), "quantity": q} for w, q in edited], edit_draft=True)
-    run(bot.on_text(CAFE, CHAT, message))
-    assert source_words(db, draft.order_id) == kept
-
-
-def test_a_file_caption_keeps_the_words_typed_in_it(bot, db, reader, monkeypatch):
-    order(reader, monkeypatch, known_line(words="oatside"))
-    draft = run(bot.on_text(CAFE, CHAT, "order"))
-    order(reader, monkeypatch, known_line(words="oatly"), edit_draft=True)
-    run(bot.on_file(CAFE, CHAT, "file", "make it oatly", "po.pdf", "application/pdf", b"%PDF-1.4"))
-    assert source_words(db, draft.order_id) == ["oatly"]
-
-
 def test_two_items_in_one_sheet_cell_stay_apart():
     assert table_text({(1, 1): "2 oat milk\n3 soy milk"}) == "row 1: 2 oat milk; 3 soy milk"
 
@@ -334,7 +271,7 @@ def test_buyer_text_stays_on_one_line_without_control_characters(bot, db, reader
     reply = pdf_order(bot)
     with db.pool.connection() as conn:
         stored = conn.execute(
-            "select po_number as text from orders union all select source_word from order_lines"
+            "select po_number as text from orders"
             " union all select word from word_log union all select body from messages where author = 'bot'"
         ).fetchall()
     texts = [r["text"] for r in stored] + [reply.text] + [q.text for q in reply.follow_ups]
@@ -359,12 +296,6 @@ def test_earlier_buyer_messages_and_sheet_cells_cannot_open_a_prompt_section():
 
 def test_known_words_drop_control_characters():
     assert learning.known_words_text({"oat\x00s\x07yde": OAT}).splitlines()[1:] == [f"- oatsyde -> {OAT}"]
-
-
-def test_a_stored_word_is_capped(bot, db, reader, monkeypatch):
-    order(reader, monkeypatch, known_line(words="x" * 4000))
-    draft = run(bot.on_text(CAFE, CHAT, "order"))
-    assert source_words(db, draft.order_id) == ["x" * learning.MAX_WORD_LENGTH]
 
 
 def test_long_word_lists_end_with_the_number_left_out(bot, reader, monkeypatch):

@@ -72,8 +72,6 @@ def draft_text(
     for n, line in enumerate(lines, start=1):
         p = products[line["sku"]]
         rows.append(f"{n}. {p['name']}")
-        if line.get("source_word"):
-            rows.append(f'   You said: "{line["source_word"]}"')
         rows.append(
             f"   {amount(line['quantity'])} × {p['unit_name']} @ {money(line['unit_price'])}"
             f" = {money(line['line_total'])}"
