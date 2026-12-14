@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 from telegram import InlineKeyboardMarkup, ReplyKeyboardMarkup, ReplyKeyboardRemove
 
-from conftest import answer, scalar
+from conftest import answer, scalar, with_line_defaults
 from geco_bot import main
 from geco_bot.onboarding import (
     GROUP_SIGNUP_REPLY,
@@ -438,7 +438,7 @@ def test_approved_user_can_order(bot, db, reader, monkeypatch):
         return reader.schema.model_validate({
             "intent": "order",
             "po_number": None,
-            "lines": [{"sku": "COF-ARB-1K", "quantity": 10, "unit": "BAG1KG", "raw_text": "10 bags of Arabica"}],
+            "lines": with_line_defaults(reader, [{"sku": "COF-ARB-1K", "quantity": 10, "unit": "BAG1KG", "raw_text": "10 bags of Arabica"}]),
             "reply": "Got it.",
         })
 

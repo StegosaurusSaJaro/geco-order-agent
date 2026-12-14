@@ -4,7 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from conftest import answer, scalar
+from conftest import answer, scalar, with_line_defaults
 from geco_bot import main
 from geco_bot.screen import FLAGGED_REPLY, load_rules, screen
 
@@ -158,7 +158,7 @@ def test_release_processes_once(bot, db, reader, monkeypatch):
     output = reader.schema.model_validate({
         "intent": "order",
         "po_number": None,
-        "lines": [{"sku": OAT, "quantity": 3, "unit": "CTN12", "raw_text": "3 ctn oat milk"}],
+        "lines": with_line_defaults(reader, [{"sku": OAT, "quantity": 3, "unit": "CTN12", "raw_text": "3 ctn oat milk"}]),
         "reply": "Got it.",
     })
 

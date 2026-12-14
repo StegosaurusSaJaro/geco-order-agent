@@ -5,7 +5,7 @@ from io import BytesIO
 
 import openpyxl
 
-from conftest import answer, scalar
+from conftest import answer, scalar, with_line_defaults
 from geco_bot import main
 
 CAFE, HOTEL = -100001, -100006
@@ -23,6 +23,8 @@ def run(coro):
 
 def capture_agent(reader, monkeypatch, **fields):
     calls = []
+    if "lines" in fields:
+        fields["lines"] = with_line_defaults(reader, fields["lines"])
     output = reader.schema.model_validate({"po_number": None, "lines": [], "reply": "", **fields})
 
     async def fake_run(model, parts):

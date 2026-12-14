@@ -73,7 +73,31 @@ def bot(db, reader):
     return OrderBot(db, reader)
 
 
+def with_line_defaults(reader, lines):
+    first_sku = next(iter(reader.catalog_by_sku), "NO_MATCH")
+    filled = []
+    for line in lines:
+        raw = line.get("raw_text", "")
+        sku = line.get("sku", "NO_MATCH")
+        closest = sku if sku in reader.catalog_by_sku else first_sku
+        filled.append(
+            {
+                "product_words": raw,
+                "customer_wants": raw,
+                "closest_product": closest,
+                "difference": "",
+                "difference_kind": "same_words",
+                "question": "none",
+                "suggestions": [],
+                **line,
+            }
+        )
+    return filled
+
+
 def answer(reader, monkeypatch, **fields):
+    if "lines" in fields:
+        fields["lines"] = with_line_defaults(reader, fields["lines"])
     output = reader.schema.model_validate({"po_number": None, "lines": [], "reply": "", **fields})
 
     async def fake_run(_model, _prompt):
