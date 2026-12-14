@@ -22,16 +22,13 @@ begin
     raise exception 'RLS not enabled on all public tables (count=%)', v_count;
   end if;
 
-  select string_agg(p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')', ', ' order by p.proname, p.oid)
+  select string_agg(p.proname || '(' || pg_catalog.pg_get_function_identity_arguments(p.oid) || ')', ', ' order by p.proname, p.oid)
   into v_bad_functions
-  from pg_proc p
-  join pg_namespace n on n.oid = p.pronamespace
+  from pg_catalog.pg_proc p
+  join pg_catalog.pg_namespace n on n.oid = p.pronamespace
   where n.nspname = 'public'
     and p.prosecdef = true
-    and (
-      p.proconfig is null
-      or not ('search_path=pg_catalog, public, pg_temp' = any(p.proconfig))
-    );
+    and ('search_path=pg_catalog, public, pg_temp' = any(p.proconfig)) is not true;
   if v_bad_functions is not null then
     raise exception 'SECURITY DEFINER functions in public missing search_path=pg_catalog, public, pg_temp: %', v_bad_functions;
   end if;

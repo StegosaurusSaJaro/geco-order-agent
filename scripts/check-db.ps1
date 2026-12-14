@@ -15,14 +15,17 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 $supabase = Join-Path $repoRoot 'supabase'
 
 $jsonTypeofHits = @()
-$jsonTypeofCallPattern = '(?is)\bjsonb?_typeof\s*\('
-$jsonTypeofOpPattern = '(?is)^\s*(?:<>|!=|not\s+in\b)'
+$jsonTypeofCallPattern = '(?i)\bjsonb?_typeof\s*\('
+$plainNamePattern = '^\s*[A-Za-z0-9_.]+\s*$'
+$distinctFromPattern = [regex]::new('(?i)\G\s*is\s+(?:not\s+)?distinct\s+from\b')
 foreach ($sqlFile in @(Get-SqlFiles (Join-Path $supabase 'migrations') '*.sql')) {
   $content = [System.IO.File]::ReadAllText($sqlFile)
   foreach ($match in [regex]::Matches($content, $jsonTypeofCallPattern)) {
     $start = $match.Index + $match.Length
     $depth = 1
     $inSingleQuote = $false
+    $inLineComment = $false
+    $blockCommentDepth = 0
     $i = $start
     while ($i -lt $content.Length -and $depth -gt 0) {
       $ch = $content[$i]
@@ -34,9 +37,27 @@ foreach ($sqlFile in @(Get-SqlFiles (Join-Path $supabase 'migrations') '*.sql'))
             $inSingleQuote = $false
           }
         }
+      } elseif ($inLineComment) {
+        if ($ch -eq "`n") {
+          $inLineComment = $false
+        }
+      } elseif ($blockCommentDepth -gt 0) {
+        if ($ch -eq '/' -and $i + 1 -lt $content.Length -and $content[$i + 1] -eq '*') {
+          $blockCommentDepth++
+          $i++
+        } elseif ($ch -eq '*' -and $i + 1 -lt $content.Length -and $content[$i + 1] -eq '/') {
+          $blockCommentDepth--
+          $i++
+        }
       } else {
         if ($ch -eq "'") {
           $inSingleQuote = $true
+        } elseif ($ch -eq '-' -and $i + 1 -lt $content.Length -and $content[$i + 1] -eq '-') {
+          $inLineComment = $true
+          $i++
+        } elseif ($ch -eq '/' -and $i + 1 -lt $content.Length -and $content[$i + 1] -eq '*') {
+          $blockCommentDepth = 1
+          $i++
         } elseif ($ch -eq '(') {
           $depth++
         } elseif ($ch -eq ')') {
@@ -45,19 +66,22 @@ foreach ($sqlFile in @(Get-SqlFiles (Join-Path $supabase 'migrations') '*.sql'))
       }
       $i++
     }
+    $isSafe = $false
     if ($depth -eq 0) {
       $arg = $content.Substring($start, $i - 1 - $start)
-      $after = $content.Substring($i, [Math]::Min(256, $content.Length - $i))
-      if (($arg.Contains('->') -or $arg.Contains('#>')) -and [regex]::IsMatch($after, $jsonTypeofOpPattern)) {
-        $line = ($content.Substring(0, $match.Index).Split([char]"`n")).Length
-        $relPath = $sqlFile.Substring($repoRoot.Length + 1).Replace('\', '/')
-        $jsonTypeofHits += "${relPath}:$line"
+      if ($arg -match $plainNamePattern -or $distinctFromPattern.IsMatch($content, $i)) {
+        $isSafe = $true
       }
+    }
+    if (-not $isSafe) {
+      $line = ($content.Substring(0, $match.Index).Split([char]"`n")).Length
+      $relPath = $sqlFile.Substring($repoRoot.Length + 1).Replace('\', '/')
+      $jsonTypeofHits += "${relPath}:$line"
     }
   }
 }
 if ($jsonTypeofHits.Count -gt 0) {
-  throw "Unsafe json_typeof/jsonb_typeof comparison with <> or != or not in on a JSON key (use is distinct from): $($jsonTypeofHits -join ', ')"
+  throw "Unsafe json_typeof/jsonb_typeof call (use is distinct from): $($jsonTypeofHits -join ', ')"
 }
 
 $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().ToString())
