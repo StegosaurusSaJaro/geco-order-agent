@@ -397,6 +397,38 @@ KNOWN_WORD_UNIT_CASES = [
     ("3 packs clamshell meal box", "clamshell", "PKG-BOX-50", 3, True, "PACK50"),
     ("3 packs carrier bag", "carrier", "PKG-BAG-50", 3, True, "PACK50"),
     ("3 lunch-box", "lunch box", "PKG-BOX-50", 3, True, "PACK50"),
+    ("10 kg asukal puti", "asukal puti", "DRG-SGR-5K", 10, False, None),
+    ("10kg asukal puti", "asukal puti", "DRG-SGR-5K", 10, False, None),
+    ("10 kilong asukal puti", "asukal puti", "DRG-SGR-5K", 10, False, None),
+    ("10 kg asukal puti", "asukal puti", "DRG-SGR-5K", 2, True, "SACK5KG"),
+    ("need 10 kg asukal puti", "asukal puti", "DRG-SGR-5K", 2, True, "SACK5KG"),
+    ("asukal puti, 10 kg", "asukal puti", "DRG-SGR-5K", 2, True, "SACK5KG"),
+    ("5 kg asukal puti", "asukal puti", "DRG-SGR-5K", 5, False, None),
+    ("need 5 kg asukal puti", "asukal puti", "DRG-SGR-5K", 5, False, None),
+    ("and 5 kilos asukal puti", "asukal puti", "DRG-SGR-5K", 5, False, None),
+    ("- 5 kg asukal puti", "asukal puti", "DRG-SGR-5K", 5, False, None),
+    ("asukal puti 5 kg", "asukal puti", "DRG-SGR-5K", 5, False, None),
+    ("asukal puti, 5 kg", "asukal puti", "DRG-SGR-5K", 5, False, None),
+    ("asukal puti - 5 kg", "asukal puti", "DRG-SGR-5K", 5, False, None),
+    ("asukal puti: 5 kg", "asukal puti", "DRG-SGR-5K", 5, False, None),
+    ("asukal puti 5 kilos para dec 15", "asukal puti", "DRG-SGR-5K", 5, False, None),
+    ("5 kg asukal puti para dec 5", "asukal puti", "DRG-SGR-5K", 5, False, None),
+    ("asukal puti, 5 kg", "asukal puti", "DRG-SGR-5K", 1, True, "SACK5KG"),
+    ("2 sacks asukal puti 5 kg", "asukal puti", "DRG-SGR-5K", 2, True, "SACK5KG"),
+    ("asukal puti 5kg x2", "asukal puti", "DRG-SGR-5K", 2, True, "SACK5KG"),
+    ("kilo asukal puti", "asukal puti", "DRG-SGR-5K", 1, False, None),
+    ("half kilo asukal puti", "asukal puti", "DRG-SGR-5K", 1, False, None),
+    ("1/2 kg asukal puti", "asukal puti", "DRG-SGR-5K", 1, False, None),
+    ("1,5 kg asukal puti", "asukal puti", "DRG-SGR-5K", 5, False, None),
+    ("1 liter oatside", "oatside", OAT, 1, False, None),
+    ("need 1 liter oatside", "oatside", OAT, 1, False, None),
+    ("oatside - 1L", "oatside", OAT, 1, False, None),
+    ("2 ctn oatside 1 L", "oatside", OAT, 2, True, "CTN12"),
+    ("2 dozen itlog", "itlog", "DRY-EGG-30", 2, False, None),
+    ("itlog 2doz", "itlog", "DRY-EGG-30", 2, False, None),
+    ("2 dosenang itlog", "itlog", "DRY-EGG-30", 2, False, None),
+    ("3 kg joe beans", "joe beans", ARABICA, 3, True, "BAG1KG"),
+    ("1 bottle vanilya 750ml", "vanilya", "SAU-VAN-750", 1, True, "BTL"),
 ]
 
 
@@ -461,6 +493,45 @@ def test_exact_known_word_packaging_unit_rule(
         assert kept == []
         assert dropped == [raw_text]
     assert unmatched_suggestions(reading.lines, reader.catalog_by_sku) == []
+
+
+def test_learned_word_with_weight_asks_instead_of_saving_order_line(bot, db, reader, monkeypatch):
+    _insert_alias(db, "asukal puti", "DRG-SGR-5K", CUSTOMER_1, "buyer")
+    known = db.known_words(CUSTOMER_1)
+    answer(
+        reader,
+        monkeypatch,
+        intent="order",
+        reply="Got it.",
+        lines=[
+            {
+                "raw_text": "asukal puti, 5 kg",
+                "product_words": "asukal puti",
+                "customer_wants": "asukal puti",
+                "closest_product": "DRG-SGR-5K",
+                "difference": "same",
+                "difference_kind": "same_words",
+                "question": "did_you_mean",
+                "sku": NO_MATCH,
+                "quantity": 5,
+                "unit": NO_MATCH,
+                "suggestions": ["DRG-SGR-5K"],
+            }
+        ],
+    )
+
+    orig_read = reader.read
+
+    async def read_with_known(message="", history=None, **kwargs):
+        return await orig_read(message, history, **{**kwargs, "known_words": known})
+
+    monkeypatch.setattr(reader, "read", read_with_known)
+    before_count = scalar(db, "select count(*) from order_lines")
+    reply = run(bot.on_text(CAFE, CHAT, "asukal puti, 5 kg"))
+
+    assert reply.order_id is None
+    assert scalar(db, "select count(*) from order_lines") == before_count
+    assert "I couldn't match: asukal puti, 5 kg" in reply.text
 
 
 def _minimal_xlsx_bytes() -> bytes:

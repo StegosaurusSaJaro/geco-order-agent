@@ -27,6 +27,7 @@ PACKAGING_WORDS = {
     "btl": "bottle",
     "btls": "bottle",
     "bote": "bottle",
+    "boteng": "bottle",
     "carton": "carton",
     "cartons": "carton",
     "ctn": "carton",
@@ -36,6 +37,7 @@ PACKAGING_WORDS = {
     "sack": "sack",
     "sacks": "sack",
     "sako": "sack",
+    "sakong": "sack",
     "tray": "tray",
     "trays": "tray",
     "pack": "pack",
@@ -46,13 +48,71 @@ PACKAGING_WORDS = {
     "box": "box",
     "boxes": "box",
     "kahon": "box",
+    "kahong": "box",
     "pc": "piece",
     "pcs": "piece",
     "piece": "piece",
     "pieces": "piece",
 }
+MEASURE_UNITS = {
+    "kg": "kg",
+    "kgs": "kg",
+    "kilo": "kg",
+    "kilos": "kg",
+    "kilong": "kg",
+    "kilogram": "kg",
+    "kilograms": "kg",
+    "kilogramo": "kg",
+    "kilogramos": "kg",
+    "g": "g",
+    "gm": "g",
+    "gms": "g",
+    "gr": "g",
+    "gram": "g",
+    "grams": "g",
+    "gramo": "g",
+    "gramos": "g",
+    "gramong": "g",
+    "lb": "lb",
+    "lbs": "lb",
+    "pound": "lb",
+    "pounds": "lb",
+    "libra": "lb",
+    "libras": "lb",
+    "l": "l",
+    "lt": "l",
+    "ltr": "l",
+    "ltrs": "l",
+    "liter": "l",
+    "liters": "l",
+    "litre": "l",
+    "litres": "l",
+    "litro": "l",
+    "litros": "l",
+    "litrong": "l",
+    "ml": "ml",
+    "mls": "ml",
+    "milliliter": "ml",
+    "milliliters": "ml",
+    "millilitre": "ml",
+    "millilitres": "ml",
+    "mililitro": "ml",
+    "mililitros": "ml",
+    "doz": "dozen",
+    "dozen": "dozen",
+    "dozens": "dozen",
+    "dosena": "dozen",
+    "dosenas": "dozen",
+    "dosenang": "dozen",
+}
 WORD_PATTERN = re.compile(r"[a-z0-9]+")
 LEADING_QUANTITY_WORD = re.compile(r"\d+([a-z]+)")
+_MEASURE_UNIT_ALTS = "|".join(sorted(MEASURE_UNITS, key=len, reverse=True))
+MEASURE_UNIT_PATTERN = re.compile(rf"(?<![a-z])({_MEASURE_UNIT_ALTS})(?![a-z0-9])")
+PLAIN_NUMBER_BEFORE_UNIT = re.compile(r"(?:^|(?<=[\s(\[])|(?<=\dx))(\d+(?:\.\d+)?)\s*$")
+PACK_COUNT_WORD_PATTERN = re.compile(r"(?<![a-z0-9])(\d+(?:\.\d+)?)\s*([a-z]+)(?![a-z0-9])")
+X_BEFORE_COUNT_PATTERN = re.compile(r"(?<![a-z0-9])x\s*(\d+(?:\.\d+)?)(?![a-z0-9])")
+COUNT_BEFORE_X_PATTERN = re.compile(r"(?<![a-z0-9])(\d+(?:\.\d+)?)\s*x(?![a-z0-9])")
 
 
 def clean_text(text: str | None) -> str:
@@ -141,6 +201,115 @@ def _buyer_named_different_unit(
     )
 
 
+def _learned_word_regex(known_word: str) -> str | None:
+    parts = _split_words(known_word)
+    if not parts:
+        return None
+    return r"[\s-]+".join(re.escape(part) for part in parts)
+
+
+def _mask_spans(text: str, spans: list[tuple[int, int]]) -> str:
+    if not spans:
+        return text
+    chars = list(text)
+    for start, end in spans:
+        for i in range(start, end):
+            chars[i] = " "
+    return "".join(chars)
+
+
+def _extract_measures(text: str) -> tuple[list[tuple[Decimal, str, int, int]], bool]:
+    lowered = (text or "").lower()
+    measures = []
+    has_unreadable = False
+    for match in MEASURE_UNIT_PATTERN.finditer(lowered):
+        unit = MEASURE_UNITS[match.group(1)]
+        num_match = PLAIN_NUMBER_BEFORE_UNIT.search(lowered[: match.start()])
+        if not num_match:
+            has_unreadable = True
+            continue
+        measures.append((Decimal(num_match.group(1)), unit, num_match.start(1), match.end()))
+    return measures, has_unreadable
+
+
+def _product_measure_sizes(product: dict) -> tuple[list[tuple[Decimal, str]], set[tuple[Decimal, str]]]:
+    unit_measures, _ = _extract_measures(product.get("unit_name", ""))
+    unit_sizes = [(amt, unit) for amt, unit, _, _ in unit_measures]
+    all_sizes = set(unit_sizes)
+    for field in (product.get("name", ""), *(product.get("aliases") or ())):
+        found, _ = _extract_measures(field)
+        all_sizes.update((amt, unit) for amt, unit, _, _ in found)
+    return unit_sizes, all_sizes
+
+
+def _has_separate_pack_count(
+    raw_text: str,
+    stripped_text: str,
+    measures: list[tuple[Decimal, str, int, int]],
+    qty: Decimal,
+    learned_regex: str | None,
+    own_kind: str | None,
+) -> bool:
+    spans = [(start, end) for _, _, start, end in measures]
+    non_measure_stripped = _mask_spans(stripped_text, spans).lower()
+    if own_kind is not None:
+        for match in PACK_COUNT_WORD_PATTERN.finditer(non_measure_stripped):
+            if PACKAGING_WORDS.get(match.group(2)) == own_kind and Decimal(match.group(1)) == qty:
+                return True
+    for pattern in (X_BEFORE_COUNT_PATTERN, COUNT_BEFORE_X_PATTERN):
+        for match in pattern.finditer(non_measure_stripped):
+            if Decimal(match.group(1)) == qty:
+                return True
+    if learned_regex is not None:
+        non_measure_raw = _mask_spans(raw_text, spans)
+        learned_count_pattern = re.compile(
+            rf"(?<![a-z0-9])(\d+(?:\.\d+)?)\s*{learned_regex}(?![a-z0-9])",
+            re.IGNORECASE,
+        )
+        for match in learned_count_pattern.finditer(non_measure_raw):
+            if Decimal(match.group(1)) == qty:
+                return True
+    return False
+
+
+def _buyer_named_invalid_measure(
+    raw_text: str,
+    known_word: str,
+    quantity: float | None,
+    product: dict,
+) -> bool:
+    learned_regex = _learned_word_regex(known_word)
+    stripped = raw_text or ""
+    if learned_regex is not None:
+        pattern = re.compile(rf"(?<![a-z0-9]){learned_regex}(?![a-z0-9])", re.IGNORECASE)
+        stripped = pattern.sub(lambda m: " " * len(m.group(0)), stripped)
+    measures, has_unreadable = _extract_measures(stripped)
+    if not measures and not has_unreadable:
+        return False
+    if has_unreadable or quantity is None:
+        return True
+    qty = Decimal(str(quantity))
+    if not qty.is_finite() or qty <= 0:
+        return True
+    unit_sizes, all_sizes = _product_measure_sizes(product)
+    if len(measures) == 1 and len(unit_sizes) == 1:
+        m_amt, m_unit, _, _ = measures[0]
+        u_amt, u_unit = unit_sizes[0]
+        if m_unit == u_unit and m_amt == qty * u_amt:
+            return False
+    if all((amt, unit) in all_sizes for amt, unit, _, _ in measures):
+        if _has_separate_pack_count(
+            raw_text or "",
+            stripped,
+            measures,
+            qty,
+            learned_regex,
+            _product_packaging_kind(product),
+        ):
+            return False
+    return True
+
+
 def resolve_line(
     line,
     known_words: dict[str, str] | None = None,
@@ -164,10 +333,16 @@ def resolve_line(
             updates["suggestions"] = []
             if catalog_by_sku is not None:
                 product = catalog_by_sku[matched_sku]
+                raw_text = getattr(line, "raw_text", "")
                 if _buyer_named_different_unit(
-                    getattr(line, "raw_text", ""),
+                    raw_text,
                     matched_word,
                     getattr(line, "product_words", ""),
+                    product,
+                ) or _buyer_named_invalid_measure(
+                    raw_text,
+                    matched_word,
+                    getattr(line, "quantity", None),
                     product,
                 ):
                     updates["unit"] = NO_MATCH
