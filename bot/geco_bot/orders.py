@@ -2,6 +2,8 @@ import hashlib
 import re
 from decimal import Decimal
 
+from geco_bot.learning import listed_words
+
 PLACEHOLDER = re.compile(r"\$?\{(price|stock):([A-Z0-9-]+)\}")
 CENT = Decimal("0.01")
 DRAFT_HEADING = "Draft order"
@@ -59,7 +61,12 @@ def price_lines(kept: list[dict], products: dict[str, dict]):
 
 
 def draft_text(
-    lines: list[dict], products: dict[str, dict], total: Decimal, dropped: list[str], heading: str = DRAFT_HEADING
+    lines: list[dict],
+    products: dict[str, dict],
+    total: Decimal,
+    dropped: list[str],
+    heading: str = DRAFT_HEADING,
+    not_included: list[str] | None = None,
 ) -> str:
     rows = [heading, ""]
     for n, line in enumerate(lines, start=1):
@@ -74,12 +81,18 @@ def draft_text(
     rows.extend([DRAFT_DIVIDER, f"Total: {money(total)}"])
     if dropped:
         rows.append("I couldn't match: " + ", ".join(dropped))
+    if not_included:
+        rows.append(not_included_text(not_included))
     rows.extend(["", "Tap Confirm to place it or Cancel to drop it."])
     return "\n".join(rows)
 
 
 def dropped_text(dropped: list[str]) -> str:
     return "I couldn't match: " + ", ".join(dropped) + ". Please check the product names and try again."
+
+
+def not_included_text(words: list[str]) -> str:
+    return "Not included yet: " + listed_words(words) if words else ""
 
 
 def draft_token(lines: list[dict]) -> str:
