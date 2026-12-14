@@ -122,14 +122,12 @@ FILLER_WORDS = frozenset({
     "salamat",
 })
 WORD_PATTERN = re.compile(r"[a-z0-9]+")
-LEADING_QUANTITY_WORD = re.compile(r"\d+([a-z]+)")
 _MEASURE_UNIT_ALTS = "|".join(sorted(MEASURE_UNITS, key=len, reverse=True))
 MEASURE_UNIT_PATTERN = re.compile(rf"(?<![a-z])({_MEASURE_UNIT_ALTS})(?![a-z0-9])")
 PLAIN_NUMBER_BEFORE_UNIT = re.compile(r"(?:^|(?<=[\s(\[])|(?<=\dx))(\d+(?:\.\d+)?)\s*$")
-PACK_COUNT_WORD_PATTERN = re.compile(r"(?<![a-z0-9])(\d+(?:\.\d+)?)\s*([a-z]+)(?![a-z0-9])")
-X_BEFORE_COUNT_PATTERN = re.compile(r"(?<![a-z0-9])x\s*(\d+(?:\.\d+)?)(?![a-z0-9])")
-COUNT_BEFORE_X_PATTERN = re.compile(r"(?<![a-z0-9])(\d+(?:\.\d+)?)\s*x(?![a-z0-9])")
-NUMBER_FOLLOWED_BY_WORD_PATTERN = re.compile(r"(?<![a-z0-9.,/\-])(\d+(?:\.\d+)?)\s*([a-z]+)(?![a-z0-9])")
+TAIL_END_WORDS = frozenset({"para", "for"})
+FRACTION_OR_COMMA_PATTERN = re.compile(r"\d+(?:\s*/\s*\d+|,\d+)")
+TOKEN_PATTERN = re.compile(r"\d+(?:\.\d+)?|[a-z]+")
 
 
 def clean_text(text: str | None) -> str:
@@ -187,42 +185,20 @@ def _product_packaging_kind(product: dict) -> str | None:
     return None
 
 
-def _buyer_named_different_unit(
-    raw_text: str,
-    known_word: str,
-    product_words: str,
-    product: dict,
-) -> bool:
+def _own_pack_words(product: dict) -> set[str]:
     own_kind = _product_packaging_kind(product)
     if own_kind is None:
-        return False
-    excluded = set(_split_words(known_word))
-    excluded.update(_split_words(product_words))
-    excluded.update(_split_words(product.get("name", "")))
-    for alias in product.get("aliases") or ():
-        excluded.update(_split_words(alias))
-    remaining = []
-    for index, word in enumerate(_split_words(raw_text)):
-        match = LEADING_QUANTITY_WORD.fullmatch(word)
-        if match:
-            if index == 0:
-                candidate = match.group(1)
-                if candidate not in excluded:
-                    remaining.append(candidate)
-            continue
-        if word not in excluded:
-            remaining.append(word)
-    return any(
-        word in PACKAGING_WORDS and PACKAGING_WORDS[word] != own_kind
-        for word in remaining
-    )
+        return set()
+    return {word for word, kind in PACKAGING_WORDS.items() if kind == own_kind}
 
 
-def _learned_word_regex(known_word: str) -> str | None:
+def _learned_word_spans(text: str, known_word: str) -> list[tuple[int, int]]:
     parts = _split_words(known_word)
     if not parts:
-        return None
-    return r"[\s-]+".join(re.escape(part) for part in parts)
+        return []
+    learned_regex = r"[\s-]+".join(re.escape(part) for part in parts)
+    pattern = re.compile(rf"(?<![a-z0-9]){learned_regex}(?![a-z0-9])")
+    return [match.span() for match in pattern.finditer(text)]
 
 
 def _mask_spans(text: str, spans: list[tuple[int, int]]) -> str:
@@ -259,83 +235,67 @@ def _product_measure_sizes(product: dict) -> tuple[list[tuple[Decimal, str]], se
     return unit_sizes, all_sizes
 
 
-def _has_separate_pack_count(
-    raw_text: str,
-    stripped_text: str,
-    measures: list[tuple[Decimal, str, int, int]],
-    qty: Decimal,
-    learned_regex: str | None,
-    own_kind: str | None,
-) -> bool:
-    spans = [(start, end) for _, _, start, end in measures]
-    non_measure_stripped = _mask_spans(stripped_text, spans).lower()
-    if own_kind is not None:
-        for match in PACK_COUNT_WORD_PATTERN.finditer(non_measure_stripped):
-            if PACKAGING_WORDS.get(match.group(2)) == own_kind and Decimal(match.group(1)) == qty:
+def _tokenize_line(
+    lowered: str,
+    known_word: str,
+    own_pack: set[str],
+) -> tuple[list[tuple[str, object]], list[tuple[Decimal, str]], bool]:
+    learned_spans = _learned_word_spans(lowered, known_word)
+    without_learned = _mask_spans(lowered, learned_spans)
+    raw_measures, has_unreadable = _extract_measures(without_learned)
+    if has_unreadable:
+        return [], [], True
+    remainder = _mask_spans(without_learned, [(start, end) for _, _, start, end in raw_measures])
+    items: list[tuple[int, str, object]] = [(start, "learned", None) for start, _ in learned_spans]
+    for amt, unit, start, _ in raw_measures:
+        items.append((start, "measure", (amt, unit)))
+    for match in TOKEN_PATTERN.finditer(remainder):
+        tok = match.group(0)
+        if tok[0].isdigit():
+            items.append((match.start(), "number", Decimal(tok)))
+        elif tok == "x":
+            items.append((match.start(), "x", None))
+        elif tok in own_pack:
+            items.append((match.start(), "pack", tok))
+        elif tok in FILLER_WORDS:
+            items.append((match.start(), "filler", tok))
+        else:
+            items.append((match.start(), "unknown", tok))
+    items.sort(key=lambda item: item[0])
+    tokens = [(kind, value) for _, kind, value in items]
+    measures = [(amt, unit) for amt, unit, _, _ in raw_measures]
+    return tokens, measures, False
+
+
+def _neighbor_non_filler(tokens: list[tuple[str, object]], idx: int, step: int) -> str | None:
+    j = idx + step
+    while 0 <= j < len(tokens):
+        if tokens[j][0] != "filler":
+            return tokens[j][0]
+        j += step
+    return None
+
+
+def _count_is_proven_at(tokens: list[tuple[str, object]], idx: int, has_measures: bool) -> bool:
+    nxt = _neighbor_non_filler(tokens, idx, 1)
+    if nxt in ("learned", "pack"):
+        return True
+    prv = _neighbor_non_filler(tokens, idx, -1)
+    if nxt == "x" or prv == "x":
+        return True
+    if not has_measures and prv == "learned":
+        for kind, value in tokens[idx + 1 :]:
+            if kind == "filler" and value in TAIL_END_WORDS:
                 return True
-    for pattern in (X_BEFORE_COUNT_PATTERN, COUNT_BEFORE_X_PATTERN):
-        for match in pattern.finditer(non_measure_stripped):
-            if Decimal(match.group(1)) == qty:
-                return True
-    if learned_regex is not None:
-        non_measure_raw = _mask_spans(raw_text, spans)
-        learned_count_pattern = re.compile(
-            rf"(?<![a-z0-9])(\d+(?:\.\d+)?)\s*{learned_regex}(?![a-z0-9])",
-            re.IGNORECASE,
-        )
-        for match in learned_count_pattern.finditer(non_measure_raw):
-            if Decimal(match.group(1)) == qty:
-                return True
+            if kind == "unknown":
+                return False
+        return True
     return False
 
 
-def _strip_learned_word(raw_text: str, known_word: str) -> tuple[str, str | None]:
-    learned_regex = _learned_word_regex(known_word)
-    stripped = raw_text or ""
-    if learned_regex is not None:
-        pattern = re.compile(rf"(?<![a-z0-9]){learned_regex}(?![a-z0-9])", re.IGNORECASE)
-        stripped = pattern.sub(lambda m: " " * len(m.group(0)), stripped)
-    return stripped, learned_regex
-
-
-def _buyer_named_invalid_measure(
+def _is_pack_count_proven(
     raw_text: str,
     known_word: str,
-    quantity: float | None,
-    product: dict,
-) -> bool:
-    stripped, learned_regex = _strip_learned_word(raw_text, known_word)
-    measures, has_unreadable = _extract_measures(stripped)
-    if not measures and not has_unreadable:
-        return False
-    if has_unreadable or quantity is None:
-        return True
-    qty = Decimal(str(quantity))
-    if not qty.is_finite() or qty <= 0:
-        return True
-    unit_sizes, all_sizes = _product_measure_sizes(product)
-    if len(measures) == 1 and len(unit_sizes) == 1:
-        m_amt, m_unit, _, _ = measures[0]
-        u_amt, u_unit = unit_sizes[0]
-        if m_unit == u_unit and m_amt == qty * u_amt:
-            return False
-    if all((amt, unit) in all_sizes for amt, unit, _, _ in measures):
-        if _has_separate_pack_count(
-            raw_text or "",
-            stripped,
-            measures,
-            qty,
-            learned_regex,
-            _product_packaging_kind(product),
-        ):
-            return False
-    return True
-
-
-def _buyer_named_unrecognised_unit_word(
-    raw_text: str,
-    known_word: str,
-    product_words: str,
     quantity: float | None,
     product: dict,
 ) -> bool:
@@ -344,29 +304,23 @@ def _buyer_named_unrecognised_unit_word(
     qty = Decimal(str(quantity))
     if not qty.is_finite() or qty <= 0:
         return False
-    stripped, learned_regex = _strip_learned_word(raw_text, known_word)
-    measures, _ = _extract_measures(stripped)
-    own_kind = _product_packaging_kind(product)
-    if _has_separate_pack_count(
-        raw_text or "",
-        stripped,
-        measures,
-        qty,
-        learned_regex,
-        own_kind,
-    ):
+    lowered = (raw_text or "").lower()
+    if FRACTION_OR_COMMA_PATTERN.search(lowered):
         return False
-    recognised = set(FILLER_WORDS)
-    recognised.add("x")
-    recognised.update(_split_words(product_words))
-    recognised.update(_split_words(product.get("name", "")))
-    for alias in product.get("aliases") or ():
-        recognised.update(_split_words(alias))
-    if own_kind is not None:
-        recognised.update(word for word, kind in PACKAGING_WORDS.items() if kind == own_kind)
-    non_measure_stripped = _mask_spans(stripped, [(start, end) for _, _, start, end in measures]).lower()
-    for match in NUMBER_FOLLOWED_BY_WORD_PATTERN.finditer(non_measure_stripped):
-        if Decimal(match.group(1)) == qty and match.group(2) not in recognised:
+    tokens, measures, has_unreadable = _tokenize_line(lowered, known_word, _own_pack_words(product))
+    if has_unreadable:
+        return False
+    unit_sizes, all_sizes = _product_measure_sizes(product)
+    if len(measures) == 1:
+        m_amt, m_unit = measures[0]
+        if any(m_unit == u_unit and m_amt == qty * u_amt for u_amt, u_unit in unit_sizes):
+            return True
+    if all((amt, unit) in all_sizes for amt, unit in measures):
+        for idx, (kind, value) in enumerate(tokens):
+            if kind == "number" and value == qty and _count_is_proven_at(tokens, idx, bool(measures)):
+                return True
+    if not measures and qty == 1 and not any(char.isdigit() for char in lowered):
+        if not any(kind == "unknown" for kind, _ in tokens):
             return True
     return False
 
@@ -395,18 +349,11 @@ def resolve_line(
             if catalog_by_sku is not None:
                 product = catalog_by_sku[matched_sku]
                 raw_text = getattr(line, "raw_text", "")
-                product_words = getattr(line, "product_words", "")
                 quantity = getattr(line, "quantity", None)
-                if (
-                    _buyer_named_different_unit(raw_text, matched_word, product_words, product)
-                    or _buyer_named_invalid_measure(raw_text, matched_word, quantity, product)
-                    or _buyer_named_unrecognised_unit_word(
-                        raw_text, matched_word, product_words, quantity, product
-                    )
-                ):
-                    updates["unit"] = NO_MATCH
-                else:
+                if _is_pack_count_proven(raw_text, matched_word, quantity, product):
                     updates["unit"] = product["unit_code"]
+                else:
+                    updates["unit"] = NO_MATCH
 
     return line.model_copy(update=updates) if updates else line
 
