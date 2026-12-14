@@ -202,12 +202,17 @@ export default async function WordsPage() {
 
   const unresolvedRows = unresolvedRes.rows;
   const recentRows = (recentRes.data ?? []) as unknown as WordLogRow[];
-  const unresolvedWords = [
-    ...new Set(unresolvedRows.map((row) => normalizedWord(row.word))),
+  const decided = groupRows(recentRows, (row) => `${row.status}${wordKey(row)}`).slice(
+    0,
+    RECENT_DECISIONS_LIMIT
+  );
+  const rejectedRows = decided.flatMap(([row]) => (row.status === 'approved' ? [] : [row]));
+  const checkedWords = [
+    ...new Set([...unresolvedRows, ...rejectedRows].map((row) => normalizedWord(row.word))),
   ];
   const learnedResults = await Promise.all(
     Array.from(
-      { length: Math.ceil(unresolvedWords.length / WORD_CHUNK_SIZE) },
+      { length: Math.ceil(checkedWords.length / WORD_CHUNK_SIZE) },
       (_, chunk) =>
         readAll<LearnedRow>(() =>
           supabase
@@ -215,7 +220,7 @@ export default async function WordsPage() {
             .select('word, sku, customer_id, customers(name)', { count: 'exact' })
             .in(
               'word',
-              unresolvedWords.slice(
+              checkedWords.slice(
                 chunk * WORD_CHUNK_SIZE,
                 (chunk + 1) * WORD_CHUNK_SIZE
               )
@@ -247,10 +252,11 @@ export default async function WordsPage() {
     ((productsRes.data ?? []) as unknown as ProductRow[]).map((row) => [row.sku, row])
   );
   const unresolved = groupRows(unresolvedRows, wordKey).sort((a, b) => b.length - a.length);
-  const decided = groupRows(recentRows, (row) => `${row.status}${wordKey(row)}`).slice(
-    0,
-    RECENT_DECISIONS_LIMIT
-  );
+  const learnedNoteFor = (word: string) =>
+    learnedNote(
+      learnedRows.filter((alias) => normalizedWord(alias.word) === normalizedWord(word)),
+      products
+    );
 
   return (
     <>
@@ -304,12 +310,7 @@ export default async function WordsPage() {
                   .map(({ sku, name }) => ({ sku, name }));
                 const canApprove = kind === 'did_you_mean' && options.length > 0;
                 const names = options.map((product) => product.name).join(', ');
-                const learned = learnedNote(
-                  learnedRows.filter(
-                    (alias) => normalizedWord(alias.word) === normalizedWord(word)
-                  ),
-                  products
-                );
+                const learned = learnedNoteFor(word);
 
                 return (
                   <li
@@ -378,13 +379,16 @@ export default async function WordsPage() {
               No reviewed words yet.
             </div>
           ) : (
-            <Table>
+            <Table className="table-fixed">
               <TableHeader className="bg-sidebar">
                 <TableRow className="hover:bg-transparent">
                   {['Word', 'Product', 'Outcome'].map((heading) => (
                     <TableHead
                       key={heading}
-                      className="px-4 text-xs font-medium text-muted-foreground"
+                      className={cn(
+                        'px-2 text-xs font-medium text-muted-foreground sm:px-4',
+                        heading === 'Outcome' && 'w-28 sm:w-32'
+                      )}
                     >
                       {heading}
                     </TableHead>
@@ -398,16 +402,22 @@ export default async function WordsPage() {
                   const outcome = isApproved
                     ? 'Approved'
                     : PAST_DISMISS_LABELS[row.question_kind];
+                  const learned = isApproved ? null : learnedNoteFor(row.word);
 
                   return (
                     <TableRow key={row.id} className="hover:bg-sidebar/70">
-                      <TableCell className="px-4 py-3 font-medium whitespace-normal break-words">
+                      <TableCell className="px-2 py-3 font-medium whitespace-normal wrap-anywhere sm:px-4">
                         {row.word}
+                        {learned ? (
+                          <p className="mt-0.5 text-xs font-normal">
+                            {learned} {DISMISS_LABELS[row.question_kind]} did not remove it.
+                          </p>
+                        ) : null}
                       </TableCell>
-                      <TableCell className="px-4 py-3 whitespace-normal">
+                      <TableCell className="px-2 py-3 whitespace-normal wrap-anywhere sm:px-4">
                         {(sku && products.get(sku)?.name) || '—'}
                       </TableCell>
-                      <TableCell className="px-4 py-3">
+                      <TableCell className="px-2 py-3 whitespace-normal wrap-anywhere sm:px-4">
                         <Badge variant="outline" className="gap-1.5 font-medium">
                           <span
                             aria-hidden="true"
