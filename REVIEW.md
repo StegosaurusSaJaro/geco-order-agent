@@ -35,6 +35,14 @@ Changes to row policies, grants, `security definer` functions or sign-in are Hig
 - At most 3 nits per review.
 - Open the summary with the finding count, or say "nothing to fix".
 
+## PR size and fix rounds
+
+- Each PR has one scope, at most 400 changed lines and 10 files. Test lines don't count towards the 400. Lockfiles, generated files and the paths under Skip count towards neither limit. Split a larger change before review.
+- A PR gets at most 3 fix rounds, whatever changes in it, including a redesign. If the review after round 3 still finds an `Important` problem, close that PR and redesign the approach. This repo allows no fourth round, even for a small fix. This replaces the exception in the maintainer's setup.
+- The count follows the problem. A new PR or a split that carries the problem keeps its count, unless it is the approved redesign described below. A split that does not carry the problem starts at zero.
+- Two failed attempts at the same problem, in any PR and including a rebuild before review, stop the work until Ryan chooses what to do, as in the maintainer's setup. An attempt fails when a review, a hunter or the orchestrator's own check finds the same kind of wrong result.
+- Before building the redesign, state the root problem and the new approach, and get Ryan's approval. Build it in a new PR, which gets its own 3 fix rounds.
+
 ## When no model qualifies to verify
 
 The usual order of models is in the maintainer's own setup. Use this section only when that order leaves nobody, because each model there built or fixed the change, reported one of its hunt findings, or is disabled, at its quota hard stop, or stalled.
