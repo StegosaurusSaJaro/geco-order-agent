@@ -37,10 +37,11 @@ Changes to row policies, grants, `security definer` functions or sign-in are Hig
 
 ## PR size and fix rounds
 
-- Each PR has one scope, at most 400 changed lines and at most 10 files. Lines in tests and lockfiles don't count towards the 400. Split a larger change before review starts.
-- A PR gets at most 3 fix rounds. If the review after round 3 still finds an `Important` problem, stop fixing and redesign the approach. There is no round 4.
-- Before building the redesign, state the root problem and the new approach, and get Ryan's approval.
-- Moving the same problem to a new PR, or splitting the PR, does not restart the count. Only an approved redesign does.
+- Each PR has one scope, at most 400 changed lines and 10 files. Test lines don't count towards the 400. Lockfiles, generated files and the paths under Skip count towards neither limit. Split a larger change before review.
+- A PR gets at most 3 fix rounds, whatever changes in it, including a redesign. If the review after round 3 still finds an `Important` problem, close that PR and redesign the approach. This repo allows no fourth round, even for a small fix. This replaces the exception in the maintainer's setup.
+- The count follows the problem. A new PR or a split that carries the problem keeps its count, unless it is the approved redesign described below. A split that does not carry the problem starts at zero.
+- Two failed attempts at the same problem, in any PR and including a rebuild before review, stop the work until Ryan chooses what to do, as in the maintainer's setup. An attempt fails when a review, a hunter or the orchestrator's own check finds the same kind of wrong result.
+- Before building the redesign, state the root problem and the new approach, and get Ryan's approval. Build it in a new PR, which gets its own 3 fix rounds.
 
 ## When no model qualifies to verify
 
