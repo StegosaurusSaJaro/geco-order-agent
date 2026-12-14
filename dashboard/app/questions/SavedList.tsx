@@ -49,13 +49,13 @@ function ActionButton({
     startTransition(async () => {
       try {
         const next = await run();
-        if (next.outcome === 'ok') {
-          window.dispatchEvent(new CustomEvent(QUESTION_RESULT_EVENT, { detail: successDetail }));
+        if (next.outcome === 'ok' || next.outcome === 'handled' || next.outcome === 'stale') {
+          const detail = next.outcome === 'ok' ? successDetail : next.message;
+          window.dispatchEvent(new CustomEvent(QUESTION_RESULT_EVENT, { detail }));
           router.refresh();
           return;
         }
         setError(next.message);
-        if (next.outcome === 'handled' || next.outcome === 'stale') router.refresh();
       } catch (err) {
         setError(
           err instanceof Error && err.message ? err.message : 'Request failed. Please try again.'

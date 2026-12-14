@@ -55,6 +55,12 @@ type KnowledgeEntryRow = {
 
 type RecentEntryRow = Omit<KnowledgeEntryRow, 'topic'>;
 
+type AnsweredFactRow = {
+  sku: string;
+  fact: ProductFact;
+  answered_at: string;
+};
+
 type PageResult = {
   data: unknown;
   error: { message: string } | null;
@@ -90,76 +96,108 @@ export default async function QuestionsPage() {
   const { supabase, user } = await requireUser();
   const nowMs = Date.now();
 
-  const [openRes, factsRes, unconfirmedEntriesRes, recentEntriesRes] =
-    await Promise.all([
-      readAll<OpenQuestionRow>(() =>
-        supabase
-          .from('open_questions')
-          .select(
-            'id, question, kind, sku, fact, food_safety, created_at, conversations(customers(name)), products(name)',
-            { count: 'exact' }
-          )
-          .is('answered_at', null)
-          .order('created_at', { ascending: true })
-          .order('id', { ascending: true })
-      ),
+  const [
+    openRes,
+    factsRes,
+    unconfirmedEntriesRes,
+    recentEntriesRes,
+    answeredFactsRes,
+  ] = await Promise.all([
+    readAll<OpenQuestionRow>(() =>
       supabase
-        .from('product_facts')
-        .select('sku, fact, value, confirmed_at, products(name)')
-        .neq('value', 'unknown'),
-      supabase
-        .from('knowledge_entries')
-        .select('id, title, topic, answer, status, created_at')
-        .eq('status', 'unconfirmed')
-        .is('replaced_by', null)
+        .from('open_questions')
+        .select(
+          'id, question, kind, sku, fact, food_safety, created_at, conversations(customers(name)), products(name)',
+          { count: 'exact' }
+        )
+        .is('answered_at', null)
         .order('created_at', { ascending: true })
-        .order('id', { ascending: true }),
-      supabase
-        .from('knowledge_entries')
-        .select('id, title, answer, status, created_at')
-        .neq('status', 'undone')
-        .is('replaced_by', null)
-        .order('created_at', { ascending: false })
-        .order('id', { ascending: false })
-        .limit(RECENT_SAVES_LIMIT),
-    ]);
+        .order('id', { ascending: true })
+    ),
+    supabase
+      .from('product_facts')
+      .select('sku, fact, value, confirmed_at, products(name)')
+      .neq('value', 'unknown'),
+    supabase
+      .from('knowledge_entries')
+      .select('id, title, topic, answer, status, created_at')
+      .eq('status', 'unconfirmed')
+      .is('replaced_by', null)
+      .order('created_at', { ascending: true })
+      .order('id', { ascending: true }),
+    supabase
+      .from('knowledge_entries')
+      .select('id, title, answer, status, created_at')
+      .neq('status', 'undone')
+      .is('replaced_by', null)
+      .order('created_at', { ascending: false })
+      .order('id', { ascending: false })
+      .limit(RECENT_SAVES_LIMIT),
+    supabase
+      .from('open_questions')
+      .select('sku, fact, answered_at')
+      .not('answered_at', 'is', null)
+      .not('sku', 'is', null)
+      .not('fact', 'is', null)
+      .order('answered_at', { ascending: false }),
+  ]);
 
   const queryError =
     openRes.error ??
     factsRes.error ??
     unconfirmedEntriesRes.error ??
-    recentEntriesRes.error;
+    recentEntriesRes.error ??
+    answeredFactsRes.error;
 
   const openRows = openRes.rows;
   const facts = (factsRes.data ?? []) as unknown as ProductFactRow[];
   const unconfirmedFacts = facts.filter((row) => row.confirmed_at === null);
   const unconfirmedEntries = (unconfirmedEntriesRes.data ?? []) as unknown as KnowledgeEntryRow[];
   const recentEntries = (recentEntriesRes.data ?? []) as unknown as RecentEntryRow[];
-  const recentFacts = facts.slice(0, RECENT_SAVES_LIMIT);
+  const answeredFacts = (answeredFactsRes.data ?? []) as unknown as AnsweredFactRow[];
+  const factSavedAt = new Map<string, string>();
+  for (const row of answeredFacts) {
+    const key = `${row.sku}\0${row.fact}`;
+    if (!factSavedAt.has(key)) {
+      factSavedAt.set(key, row.answered_at);
+    }
+  }
   const confirmCount = unconfirmedFacts.length + unconfirmedEntries.length;
 
   const savedItems: SavedItem[] = [
-    ...recentEntries.map((row): SavedItem => ({
-      key: `entry-${row.id}`,
-      kind: 'entry',
-      entryId: row.id,
-      title: row.title,
-      summary: row.answer,
-      status: row.status,
-      canUndo: true,
+    ...recentEntries.map((row): { savedAt: number; item: SavedItem } => ({
+      savedAt: Date.parse(row.created_at),
+      item: {
+        key: `entry-${row.id}`,
+        kind: 'entry',
+        entryId: row.id,
+        title: row.title,
+        summary: row.answer,
+        status: row.status,
+        canUndo: true,
+      },
     })),
-    ...recentFacts.map((row): SavedItem => ({
-      key: `fact-${row.sku}-${row.fact}`,
-      kind: 'fact',
-      sku: row.sku,
-      fact: row.fact,
-      title: factTitle(row),
-      summary: row.value === 'yes' ? 'Yes' : 'No',
-      value: row.value,
-      confirmed: row.confirmed_at !== null,
-      canUndo: true,
-    })),
-  ].slice(0, RECENT_SAVES_LIMIT);
+    ...facts.map((row): { savedAt: number; item: SavedItem } => {
+      const answeredAt = factSavedAt.get(`${row.sku}\0${row.fact}`);
+      return {
+        savedAt: answeredAt ? Date.parse(answeredAt) : -1,
+        item: {
+          key: `fact-${row.sku}-${row.fact}`,
+          kind: 'fact',
+          sku: row.sku,
+          fact: row.fact,
+          title: factTitle(row),
+          summary: row.value === 'yes' ? 'Yes' : 'No',
+          value: row.value,
+          confirmed: row.confirmed_at !== null,
+          canUndo: true,
+        },
+      };
+    }),
+  ]
+    .sort((a, b) => b.savedAt - a.savedAt)
+    .slice(0, RECENT_SAVES_LIMIT)
+    .map(({ item }) => item);
 
   return (
     <>
