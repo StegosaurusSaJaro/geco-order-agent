@@ -12,6 +12,22 @@ function Get-SqlFiles($folder, $pattern) {
 }
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
+$supabase = Join-Path $repoRoot 'supabase'
+
+$jsonTypeofHits = @()
+$jsonTypeofPattern = '(?is)\bjsonb?_typeof\s*\((?:[^()]+|\([^()]*\))*->(?:[^()]+|\([^()]*\))*\)\s*(?:<>|!=)'
+foreach ($sqlFile in @(Get-SqlFiles (Join-Path $supabase 'migrations') '*.sql')) {
+  $content = [System.IO.File]::ReadAllText($sqlFile)
+  foreach ($match in [regex]::Matches($content, $jsonTypeofPattern)) {
+    $line = ($content.Substring(0, $match.Index).Split([char]"`n")).Length
+    $relPath = $sqlFile.Substring($repoRoot.Length + 1).Replace('\', '/')
+    $jsonTypeofHits += "${relPath}:$line"
+  }
+}
+if ($jsonTypeofHits.Count -gt 0) {
+  throw "Unsafe json_typeof/jsonb_typeof comparison with <> or != on a JSON key (use is distinct from): $($jsonTypeofHits -join ', ')"
+}
+
 $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid().ToString())
 $dataDir = Join-Path $tempDir 'data'
 $logFile = Join-Path $tempDir 'postgres.log'
@@ -37,7 +53,6 @@ try {
   }
   $started = $true
 
-  $supabase = Join-Path $repoRoot 'supabase'
   $tests = Join-Path $supabase 'tests'
   $sqlFiles = @(Join-Path $tests 'stubs.sql') +
     @(Get-SqlFiles (Join-Path $supabase 'migrations') '*.sql') +
