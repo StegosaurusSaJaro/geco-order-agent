@@ -33,6 +33,8 @@ OAT = "DRY-OAT-1L"
 WHOLE_MILK = "DRY-WHL-1L"
 FLOUR = "DRG-FLR-5K"
 ARABICA = "COF-ARB-1K"
+SUGAR = "DRG-SGR-5K"
+EGGS = "DRY-EGG-30"
 
 
 def run(coro):
@@ -397,6 +399,12 @@ KNOWN_WORD_UNIT_CASES = [
     ("3 packs clamshell meal box", "clamshell", "PKG-BOX-50", 3, True, "PACK50"),
     ("3 packs carrier bag", "carrier", "PKG-BAG-50", 3, True, "PACK50"),
     ("3 lunch-box", "lunch box", "PKG-BOX-50", 3, True, "PACK50"),
+    ("10 kg asukal puti", "asukal puti", SUGAR, 10, False, None),
+    ("10kg asukal puti", "asukal puti", SUGAR, 10, False, None),
+    ("10 kilos asukal puti", "asukal puti", SUGAR, 10, False, None),
+    ("2 dozen itlog", "itlog", EGGS, 2, False, None),
+    ("3 liters oatside", "oatside", OAT, 3, False, None),
+    ("3 kg joe beans", "joe beans", ARABICA, 3, False, None),
 ]
 
 
@@ -461,6 +469,36 @@ def test_exact_known_word_packaging_unit_rule(
         assert kept == []
         assert dropped == [raw_text]
     assert unmatched_suggestions(reading.lines, reader.catalog_by_sku) == []
+
+
+def test_kilos_of_a_learned_word_are_asked_not_charged_as_sacks(bot, db, monkeypatch, reader):
+    customer = db.customer_by_telegram_id(CAFE)
+    _insert_alias(db, "asukal puti", SUGAR, customer.id, "buyer")
+    answer(
+        reader,
+        monkeypatch,
+        intent="order",
+        reply="Got it.",
+        lines=[
+            {
+                "raw_text": "10 kg asukal puti",
+                "product_words": "asukal puti",
+                "customer_wants": "white sugar",
+                "closest_product": SUGAR,
+                "difference": "same",
+                "difference_kind": "same_words",
+                "question": "did_you_mean",
+                "sku": NO_MATCH,
+                "quantity": 10,
+                "unit": NO_MATCH,
+                "suggestions": [SUGAR],
+            }
+        ],
+    )
+    reply = run(bot.on_text(CAFE, CHAT, "10 kg asukal puti"))
+    assert reply.order_id is None
+    assert "I couldn't match: 10 kg asukal puti" in reply.text
+    assert scalar(db, "select count(*) from order_lines where sku = %s and quantity = 10", SUGAR) == 0
 
 
 def _minimal_xlsx_bytes() -> bytes:

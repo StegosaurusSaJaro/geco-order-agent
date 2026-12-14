@@ -51,6 +51,14 @@ PACKAGING_WORDS = {
     "piece": "piece",
     "pieces": "piece",
 }
+MEASURE_WORDS = frozenset({
+    "kg", "kgs", "kilo", "kilos", "kilogram", "kilograms",
+    "g", "gram", "grams", "gramo",
+    "lb", "lbs", "pound", "pounds",
+    "l", "liter", "liters", "litre", "litres", "ltr", "litro",
+    "ml",
+    "dozen", "dozens", "doz", "dosena",
+})
 WORD_PATTERN = re.compile(r"[a-z0-9]+")
 LEADING_QUANTITY_WORD = re.compile(r"\d+([a-z]+)")
 
@@ -117,8 +125,6 @@ def _buyer_named_different_unit(
     product: dict,
 ) -> bool:
     own_kind = _product_packaging_kind(product)
-    if own_kind is None:
-        return False
     excluded = set(_split_words(known_word))
     excluded.update(_split_words(product_words))
     excluded.update(_split_words(product.get("name", "")))
@@ -135,6 +141,10 @@ def _buyer_named_different_unit(
             continue
         if word not in excluded:
             remaining.append(word)
+    if any(word in MEASURE_WORDS for word in remaining):
+        return True
+    if own_kind is None:
+        return False
     return any(
         word in PACKAGING_WORDS and PACKAGING_WORDS[word] != own_kind
         for word in remaining
