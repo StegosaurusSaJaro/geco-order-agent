@@ -31,7 +31,7 @@ export function WordOutcome() {
   }, []);
 
   return message ? (
-    <div role="status" className="border-b border-border px-4 py-3 text-sm">
+    <div role="status" className="border-b border-border px-4 py-3 text-sm break-words">
       {message}
     </div>
   ) : null;

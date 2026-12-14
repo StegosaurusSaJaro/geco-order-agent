@@ -24,6 +24,8 @@ const DECIDED_STATUSES = ['approved', 'dismissed'];
 const RECENT_DECISIONS_LIMIT = 10;
 const RECENT_ROWS_FETCHED = 100;
 const MAX_PRODUCT_CHOICES = 3;
+const PAGE_SIZE = 1000;
+const WORD_CHUNK_SIZE = 100;
 
 type QuestionKind = 'did_you_mean' | 'not_sold' | 'general_word';
 
@@ -70,6 +72,44 @@ type ProductRow = ProductOption & {
   active: boolean;
 };
 
+type LearnedRow = {
+  word: string;
+  sku: string;
+  customer_id: string | null;
+  customers: CustomerJoin | CustomerJoin[] | null;
+};
+
+type PageResult = {
+  data: unknown;
+  error: { message: string } | null;
+  count?: number | null;
+};
+
+type PagedQuery = PromiseLike<PageResult> & {
+  range(from: number, to: number): PromiseLike<PageResult>;
+};
+
+async function readAll<Row>(query: () => PagedQuery) {
+  const rows: Row[] = [];
+  let result = await query();
+  for (;;) {
+    const page = (result.data ?? []) as Row[];
+    rows.push(...page);
+    const more =
+      typeof result.count === 'number'
+        ? rows.length < result.count
+        : page.length === PAGE_SIZE;
+    if (result.error || page.length === 0 || !more) {
+      return { rows, error: result.error };
+    }
+    result = await query().range(rows.length, rows.length + PAGE_SIZE - 1);
+  }
+}
+
+function normalizedWord(word: string): string {
+  return word.trim().toLowerCase();
+}
+
 function groupRows(
   rows: WordLogRow[],
   keyOf: (row: WordLogRow) => string
@@ -88,7 +128,7 @@ function groupRows(
 }
 
 function wordKey(row: WordLogRow): string {
-  return JSON.stringify([row.word.trim().toLowerCase(), row.question_kind]);
+  return JSON.stringify([normalizedWord(row.word), row.question_kind]);
 }
 
 function rankedSkus(group: WordLogRow[]): string[] {
@@ -117,18 +157,40 @@ function askedBy(group: WordLogRow[]): string {
   return `${times}, ${who}`;
 }
 
+function learnedNote(
+  aliases: LearnedRow[],
+  products: Map<string, ProductRow>
+): string | null {
+  if (aliases.length === 0) return null;
+  const shared = aliases.filter((alias) => alias.customer_id === null);
+  const relevant = shared.length > 0 ? shared : aliases;
+  const names = [
+    ...new Set(relevant.map((alias) => products.get(alias.sku)?.name ?? alias.sku)),
+  ].join(', ');
+  const accounts = new Set(relevant.map((alias) => alias.customer_id)).size;
+  const who =
+    shared.length > 0
+      ? 'every Account'
+      : accounts === 1
+        ? (one(relevant[0].customers)?.name ?? '1 Account')
+        : `${accounts} Accounts`;
+  return `Already learned for ${who} as ${names}.`;
+}
+
 export default async function WordsPage() {
   const { supabase, user } = await requireUser();
   const columns =
     'id, customer_id, word, question_kind, offered_skus, chosen_sku, status, customers(name)';
 
   const [unresolvedRes, recentRes] = await Promise.all([
-    supabase
-      .from('word_log')
-      .select(columns)
-      .in('status', UNRESOLVED_STATUSES)
-      .order('created_at', { ascending: true })
-      .order('id', { ascending: true }),
+    readAll<WordLogRow>(() =>
+      supabase
+        .from('word_log')
+        .select(columns, { count: 'exact' })
+        .in('status', UNRESOLVED_STATUSES)
+        .order('created_at', { ascending: true })
+        .order('id', { ascending: true })
+    ),
     supabase
       .from('word_log')
       .select(columns)
@@ -138,21 +200,49 @@ export default async function WordsPage() {
       .limit(RECENT_ROWS_FETCHED),
   ]);
 
-  const unresolvedRows = (unresolvedRes.data ?? []) as unknown as WordLogRow[];
+  const unresolvedRows = unresolvedRes.rows;
   const recentRows = (recentRes.data ?? []) as unknown as WordLogRow[];
+  const unresolvedWords = [
+    ...new Set(unresolvedRows.map((row) => normalizedWord(row.word))),
+  ];
+  const learnedResults = await Promise.all(
+    Array.from(
+      { length: Math.ceil(unresolvedWords.length / WORD_CHUNK_SIZE) },
+      (_, chunk) =>
+        readAll<LearnedRow>(() =>
+          supabase
+            .from('learned_aliases')
+            .select('word, sku, customer_id, customers(name)', { count: 'exact' })
+            .in(
+              'word',
+              unresolvedWords.slice(
+                chunk * WORD_CHUNK_SIZE,
+                (chunk + 1) * WORD_CHUNK_SIZE
+              )
+            )
+            .order('id', { ascending: true })
+        )
+    )
+  );
+  const learnedRows = learnedResults.flatMap((result) => result.rows);
   const skus = [
-    ...new Set(
-      [...unresolvedRows, ...recentRows].flatMap((row) =>
+    ...new Set([
+      ...[...unresolvedRows, ...recentRows].flatMap((row) =>
         row.chosen_sku ? [row.chosen_sku, ...row.offered_skus] : row.offered_skus
-      )
-    ),
+      ),
+      ...learnedRows.map((alias) => alias.sku),
+    ]),
   ];
   const productsRes = await supabase
     .from('products')
     .select('sku, name, active')
     .in('sku', skus);
 
-  const queryError = unresolvedRes.error ?? recentRes.error ?? productsRes.error;
+  const queryError =
+    unresolvedRes.error ??
+    recentRes.error ??
+    learnedResults.find((result) => result.error)?.error ??
+    productsRes.error;
   const products = new Map(
     ((productsRes.data ?? []) as unknown as ProductRow[]).map((row) => [row.sku, row])
   );
@@ -214,6 +304,12 @@ export default async function WordsPage() {
                   .map(({ sku, name }) => ({ sku, name }));
                 const canApprove = kind === 'did_you_mean' && options.length > 0;
                 const names = options.map((product) => product.name).join(', ');
+                const learned = learnedNote(
+                  learnedRows.filter(
+                    (alias) => normalizedWord(alias.word) === normalizedWord(word)
+                  ),
+                  products
+                );
 
                 return (
                   <li
@@ -222,8 +318,11 @@ export default async function WordsPage() {
                   >
                     <div className="min-w-0 break-words">
                       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                        <span className="text-sm font-semibold">{word}</span>
+                        <span className="min-w-0 max-w-full text-sm font-semibold break-words">
+                          {word}
+                        </span>
                         <Badge variant="outline">{KIND_LABELS[kind]}</Badge>
+                        {learned ? <Badge variant="secondary">Already learned</Badge> : null}
                         <span className="text-xs text-muted-foreground tabular-nums">
                           {askedBy(group)}
                         </span>
@@ -240,6 +339,11 @@ export default async function WordsPage() {
                           'No active product to offer.'
                         )}
                       </p>
+                      {learned ? (
+                        <p className="mt-0.5 text-xs">
+                          {learned} {DISMISS_LABELS[kind]} does not remove it.
+                        </p>
+                      ) : null}
                     </div>
 
                     <WordActions
