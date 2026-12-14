@@ -68,13 +68,13 @@ where not exists (
 insert into public.offers (sku, discount_pct, starts_at, ends_at, min_completed_orders, active)
 select 'COF-ARB-1K', 15.00, now() - interval '1 day', now() + interval '14 days', 0, true
 where not exists (
-  select 1 from public.offers where sku = 'COF-ARB-1K' and discount_pct = 15.00 and active = true
+  select 1 from public.offers where sku = 'COF-ARB-1K'
 );
 
 insert into public.offers (sku, discount_pct, starts_at, ends_at, min_completed_orders, active)
 select 'DRY-OAT-1L', 12.00, now() - interval '1 day', now() + interval '14 days', 2, true
 where not exists (
-  select 1 from public.offers where sku = 'DRY-OAT-1L' and discount_pct = 12.00 and active = true
+  select 1 from public.offers where sku = 'DRY-OAT-1L'
 );
 
 insert into public.product_facts (sku, fact, value)
@@ -111,26 +111,24 @@ values
   ('SAU-OLI-1L', 'gluten_free', 'yes'), ('SAU-OLI-1L', 'contains_nuts', 'no'), ('SAU-OLI-1L', 'halal', 'yes'),
   ('SAU-TOM-2K', 'gluten_free', 'yes'), ('SAU-TOM-2K', 'contains_nuts', 'no'), ('SAU-TOM-2K', 'halal', 'yes'),
   ('SAU-BAL-500', 'gluten_free', 'yes'), ('SAU-BAL-500', 'contains_nuts', 'no'), ('SAU-BAL-500', 'halal', 'unknown')
-on conflict (sku, fact)
-do update set value = excluded.value;
+on conflict (sku, fact) do nothing;
 
 insert into public.knowledge_entries (title, topic, answer, wordings, audience, source, status, check_again_on)
 select v.title, v.topic, v.answer, v.wordings, v.audience, v.source, v.status, v.check_again_on
 from (
   values
     ('Order cutoff time for next-day delivery', 'delivery', 'Orders confirmed before 4:00 PM Manila time (Monday to Saturday) qualify for next-day delivery. Orders confirmed after 4:00 PM are scheduled for the following delivery day.', 'cutoff cut-off time next day delivery schedule tomorrow dispatch deadline', 'buyers', 'ops_manual', 'approved', date '2027-12-31'),
-    ('Minimum order value for free delivery', 'delivery', 'Standard delivery is free for orders of $150.00 or more within Metro Manila. Orders below $150.00 incur a flat $12.00 delivery fee.', 'minimum order free shipping delivery fee charge mov threshold', 'buyers', 'ops_manual', 'approved', date '2027-12-31'),
+    ('Minimum order value for free delivery', 'delivery', 'No minimum order value is enforced when building a draft in chat, and the bot does not add delivery fees to your order total. Contact your account team to confirm delivery terms for your location.', 'minimum order free shipping delivery charge mov threshold', 'buyers', 'ops_manual', 'approved', date '2027-12-31'),
     ('Delivery schedule and operating days', 'delivery', 'We deliver Monday through Saturday between 7:00 AM and 5:00 PM. No regular deliveries are scheduled on Sundays or public holidays.', 'delivery hours days open weekend sunday holiday schedule window', 'buyers', 'ops_manual', 'approved', date '2027-12-31'),
-    ('Same-day and rush delivery availability', 'delivery', 'Same-day rush delivery is available for in-stock items confirmed before 10:00 AM, subject to rider availability and a $20.00 express courier surcharge.', 'same day rush urgent express delivery emergency restock', 'buyers', 'ops_manual', 'approved', date '2027-12-31'),
+    ('Same-day and rush delivery availability', 'delivery', 'Same-day rush delivery may be arranged for in-stock items confirmed in the morning, subject to rider availability. Contact your account team to confirm rush dispatch and courier arrangements.', 'same day rush urgent express delivery emergency restock', 'buyers', 'ops_manual', 'approved', date '2027-12-31'),
     ('Warehouse pickup option', 'delivery', 'Buyers may pick up confirmed orders at our Paranaque distribution hub Monday to Saturday from 8:00 AM to 4:00 PM with at least 2 hours advance notice.', 'pickup pick up self collect warehouse hub address', 'buyers', 'warehouse_sop', 'approved', date '2027-12-31'),
-    ('Accepted payment methods', 'billing', 'We accept bank transfers (BPI, BDO, UnionBank), corporate checks for approved credit accounts, GCash for balances under $500.00, and cash on delivery for Cafe tier accounts.', 'payment methods pay bank transfer cod cash on delivery gcash check', 'buyers', 'accounting_sop', 'approved', date '2027-12-31'),
+    ('Accepted payment methods', 'billing', 'We accept bank transfers (BPI, BDO, UnionBank), corporate checks for approved credit accounts, GCash, and cash on delivery depending on your account terms. Contact your account manager to confirm payment arrangements for your account.', 'payment methods pay bank transfer cod cash on delivery gcash check', 'buyers', 'accounting_sop', 'approved', date '2027-12-31'),
     ('Credit terms and net payment eligibility', 'billing', 'Restaurant Group and Hotel Chain accounts may apply for Net 15 or Net 30 terms after 3 fulfilled cash-on-delivery orders and submission of business registration documents.', 'credit terms net 15 net 30 invoice terms deferred payment', 'buyers', 'accounting_sop', 'approved', date '2027-12-31'),
     ('Official receipts and VAT invoices', 'billing', 'A printed sales invoice accompanies every delivery, and a BIR-registered official receipt or VAT invoice is emailed within 24 hours of payment confirmation.', 'official receipt or vat invoice bir tax document', 'buyers', 'accounting_sop', 'approved', date '2027-12-31'),
-    ('Tiered pricing and volume discounts', 'pricing', 'Pricing follows your account tier: Cafe accounts pay list price, Restaurant Group accounts receive 5% off list price, and Hotel Chain accounts receive 10% off list price.', 'discount tier pricing cafe restaurant hotel wholesale rate', 'buyers', 'sales_faq', 'approved', date '2027-12-31'),
-    ('Order confirmation and modification window', 'orders', 'Draft orders remain open until confirmed or expired. Once confirmed, quantities or SKUs can only be modified within 30 minutes before warehouse picking begins.', 'edit change modify order after confirm update quantity', 'buyers', 'ops_manual', 'approved', date '2027-12-31'),
-    ('Order cancellation policy', 'orders', 'Orders can be cancelled without penalty before dispatch. Cancellations requested after the delivery truck has departed incur a $15.00 restocking and return-trip fee.', 'cancel cancellation fee void order refund', 'buyers', 'ops_manual', 'approved', date '2027-12-31'),
-    ('Expired draft order handling', 'orders', 'Unconfirmed draft orders automatically expire after 24 hours so reserved stock can be released. Simply send a new message or re-upload your list to generate a fresh draft.', 'expired draft order timeout reopen renew', 'buyers', 'ops_manual', 'approved', date '2027-12-31'),
-    ('Large order review threshold', 'orders', 'Orders exceeding account threshold limits or showing price discrepancies are placed in needs_review status for quick manual verification by our account team.', 'needs review held order threshold approval verification', 'buyers', 'ops_manual', 'approved', date '2027-12-31'),
+    ('Tiered pricing and volume discounts', 'pricing', 'Pricing follows your assigned account tier (Cafe, Restaurant Group, or Hotel Chain), and the bot automatically applies your tier prices when building drafts or showing your price list. Ask your sales coordinator if you need a tier review.', 'tier pricing cafe restaurant hotel wholesale rate', 'buyers', 'sales_faq', 'approved', date '2027-12-31'),
+    ('Order confirmation and modification window', 'orders', 'You can change items or quantities in chat while your order is still an open draft. Once you tap Confirm, the order is locked and can no longer be edited or cancelled through the bot; contact our team if you need to request a change.', 'edit change modify order after confirm update quantity', 'buyers', 'ops_manual', 'approved', date '2027-12-31'),
+    ('Order cancellation policy', 'orders', 'Open draft orders can be cancelled anytime in chat using the Cancel button. Once an order is confirmed, it can no longer be cancelled through the bot; contact our team before dispatch if you need to request a cancellation.', 'cancel cancellation void order refund', 'buyers', 'ops_manual', 'approved', date '2027-12-31'),
+    ('Large order review threshold', 'orders', 'Orders that exceed our review threshold, contain unusually high quantities compared to your order history, or exceed available stock are held for manual review by our team before confirmation.', 'needs review held order threshold approval verification', 'buyers', 'ops_manual', 'approved', date '2027-12-31'),
     ('Damaged or spoiled items on delivery', 'returns', 'Inspect chilled and dry goods upon arrival. Report any damaged, leaked, or spoiled items with a photo within 24 hours of delivery for a full credit memo or replacement.', 'damaged spoiled broken leaked expired item claim replacement credit', 'buyers', 'policy_doc', 'approved', date '2027-12-31'),
     ('Short-shipped or missing items', 'returns', 'If any SKU is missing from your delivery compared to the packing slip, notify us within 24 hours so we can dispatch the balance or issue an immediate invoice adjustment.', 'missing item short shipped incomplete delivery lacking', 'buyers', 'policy_doc', 'approved', date '2027-12-31'),
     ('Return and exchange policy for non-perishables', 'returns', 'Unopened, undamaged dry goods and packaging supplies may be returned or exchanged within 7 days of delivery with the original invoice.', 'return exchange dry goods packaging unopened', 'buyers', 'policy_doc', 'approved', date '2027-12-31'),
@@ -139,7 +137,7 @@ from (
     ('Allergen and cross-contamination policy', 'food_safety', 'We track allergen attributes per SKU and mark unverified supplier claims as unknown. Buyers with strict allergen requirements should request the latest supplier specification sheet before ordering.', 'allergen allergy nuts gluten cross contamination', 'buyers', 'policy_doc', 'approved', date '2027-12-31'),
     ('Halal certification and documentation', 'food_safety', 'Digital copies of supplier Halal certificates for certified SKUs are available upon request through your account representative.', 'halal certificate certification muslim friendly documentation', 'buyers', 'policy_doc', 'approved', date '2027-12-31'),
     ('Product specification sheets and COA', 'food_safety', 'Certificates of Analysis and product specification sheets for coffee, dairy, and dry goods can be requested by SKU for hotel and restaurant QA audits.', 'spec sheet specification coa certificate of analysis qa audit', 'buyers', 'policy_doc', 'approved', date '2027-12-31'),
-    ('Out-of-stock items and backorders', 'inventory', 'If a requested SKU is temporarily out of stock, we notify you before order confirmation with the next restock date or an equivalent substitute.', 'out of stock oos backorder unavailable restock substitute', 'buyers', 'ops_manual', 'approved', date '2027-12-31'),
+    ('Out-of-stock items and backorders', 'inventory', 'If a requested quantity exceeds available stock, the draft warns you that staff will check that line, and confirming the order places it under manual review for our team to follow up.', 'out of stock oos backorder unavailable restock substitute', 'buyers', 'ops_manual', 'approved', date '2027-12-31'),
     ('Sample requests for new accounts', 'sales', 'Qualified cafes, restaurants, and hotels may request a tasting sample kit of espresso beans, syrups, or plant-based milks through their assigned sales coordinator.', 'sample tasting trial kit demo new account', 'buyers', 'sales_faq', 'approved', date '2027-12-31'),
     ('Submitting orders via PDF, Excel, or photo', 'orders', 'You can place orders by typing items in chat, uploading a PDF purchase order, sending an Excel (.xlsx or .xls) sheet, or sending a clear photo of a handwritten prep list.', 'pdf excel xlsx xls photo handwritten purchase order po upload', 'buyers', 'sales_faq', 'approved', date '2027-12-31'),
     ('Staff escalation for unconfirmed product facts', 'food_safety', 'Never confirm a yes or no product fact for gluten_free, contains_nuts, or halal without checking the latest supplier spec sheet in the shared QA folder.', 'staff escalate product fact qa spec sheet confirm', 'staff', 'policy_doc', 'approved', date '2027-12-31')
@@ -158,7 +156,7 @@ insert into public.learned_aliases (word, sku, customer_id, source)
 values
   ('oatie milk', 'DRY-OAT-1L', '10000000-0000-4000-8000-000000000101'::uuid, 'buyer')
 on conflict (lower(btrim(word)), customer_id) where customer_id is not null
-do update set sku = excluded.sku, source = excluded.source;
+do nothing;
 
 create or replace function public.switch_demo_account(p_telegram_user_id bigint)
 returns table (customer_id uuid, customer_name text, tier_id smallint)

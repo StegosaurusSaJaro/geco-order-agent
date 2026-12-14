@@ -1,4 +1,6 @@
+import re
 from datetime import datetime, timezone
+from decimal import Decimal
 
 from conftest import REPO, scalar
 
@@ -118,3 +120,105 @@ def test_sample_data_demo_requirements(db):
                 allowed_offers += 1
                 tx.force_rollback = True
         assert allowed_offers >= 1
+
+
+def test_rerun_preserves_staff_confirmed_product_fact(db):
+    _load_sample(db)
+    conversation_id = db.conversation_id(DEMO_ACCOUNT_1_ID, 8001)
+    question_id = scalar(
+        db,
+        "insert into open_questions (conversation_id, question, kind, sku, fact, food_safety)"
+        " values (%s, %s, 'product_fact', %s, 'gluten_free', true) returning id",
+        conversation_id,
+        "Is oat milk gluten free?",
+        OAT_MILK_SKU,
+    )
+
+    with db.pool.connection() as conn:
+        with conn.transaction():
+            conn.execute("set local role authenticated")
+            conn.execute("select set_config('request.jwt.claim.sub', %s, true)", (STAFF_ID,))
+            assert conn.execute("select answer_question(%s, %s) as res", (question_id, "no")).fetchone()["res"] == "answered"
+            assert (
+                conn.execute(
+                    "select confirm_answer(p_sku => %s, p_fact => 'gluten_free', p_value => %s) as res",
+                    (OAT_MILK_SKU, "no"),
+                ).fetchone()["res"]
+                == "confirmed"
+            )
+
+    _load_sample(db)
+
+    with db.pool.connection() as conn:
+        row = conn.execute(
+            "select value, confirmed_at from product_facts where sku = %s and fact = 'gluten_free'",
+            (OAT_MILK_SKU,),
+        ).fetchone()
+    assert row["value"] == "no"
+    assert row["confirmed_at"] is not None
+
+
+def test_rerun_does_not_revive_retired_offer(db):
+    _load_sample(db)
+
+    with db.pool.connection() as conn:
+        with conn.transaction():
+            conn.execute("update offers set active = false where sku = 'COF-ARB-1K' and active")
+            conn.execute("set local role authenticated")
+            conn.execute("select set_config('request.jwt.claim.sub', %s, true)", (STAFF_ID,))
+            offer_id = conn.execute(
+                "select save_offer(%s, %s, %s, %s, %s) as id",
+                ("COF-ARB-1K", Decimal("5.00"), TEST_OFFER_START, TEST_OFFER_END, 0),
+            ).fetchone()["id"]
+            assert offer_id is not None
+
+    _load_sample(db)
+
+    with db.pool.connection() as conn:
+        active_offers = conn.execute(
+            "select discount_pct from offers where sku = 'COF-ARB-1K' and active",
+        ).fetchall()
+    assert len(active_offers) == 1
+    assert active_offers[0]["discount_pct"] == Decimal("5.00")
+
+
+def test_rerun_preserves_buyer_taught_word(db):
+    _load_sample(db)
+    log_id = scalar(
+        db,
+        "insert into word_log (customer_id, word, question_kind, offered_skus)"
+        " values (%s, %s, 'did_you_mean', %s) returning id",
+        DEMO_ACCOUNT_1_ID,
+        DEMO_LEARNED_WORD,
+        [OAT_MILK_SKU, "DRY-SOY-1L"],
+    )
+
+    with db.pool.connection() as conn:
+        with conn.transaction():
+            assert (
+                conn.execute("select teach_word(%s, %s) as res", (log_id, "DRY-SOY-1L")).fetchone()["res"]
+                == "taught"
+            )
+
+    _load_sample(db)
+
+    assert db.known_words(DEMO_ACCOUNT_1_ID)[DEMO_LEARNED_WORD] == "DRY-SOY-1L"
+    assert scalar(db, "select chosen_sku from word_log where id = %s", log_id) == "DRY-SOY-1L"
+
+
+def test_knowledge_entries_avoid_volatile_numbers_and_terms(db):
+    _load_sample(db)
+    pattern = re.compile(
+        r"\$\s*\d|\d\s*\$|\b(?:usd|php|pesos?|dollars?)\s*\d|\d\s*(?:usd|php|pesos?|dollars?)\b|%|\b(?:expire|minutes|discount)\b",
+        re.IGNORECASE,
+    )
+
+    with db.pool.connection() as conn:
+        rows = conn.execute("select title, answer from knowledge_entries").fetchall()
+
+    offenders = [
+        (row["title"], pattern.findall(row["answer"]))
+        for row in rows
+        if pattern.search(row["answer"])
+    ]
+    assert offenders == []
