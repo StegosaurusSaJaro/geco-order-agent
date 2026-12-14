@@ -176,12 +176,13 @@ def load_buyers(db: Database, as_of: date) -> list[BuyerRecord]:
             last_order_at = None
             days_since_order = None
 
-        if completed_orders >= MIN_ORDERS_FOR_GAP:
+        order_dates = sorted({row["order_date"] for row in c_orders})
+        if len(order_dates) >= MIN_ORDERS_FOR_GAP:
             total_gap_days = sum(
-                (c_orders[i + 1]["order_date"] - c_orders[i]["order_date"]).days
-                for i in range(completed_orders - 1)
+                (order_dates[i + 1] - order_dates[i]).days
+                for i in range(len(order_dates) - 1)
             )
-            usual_gap_days = Decimal(total_gap_days) / Decimal(completed_orders - 1)
+            usual_gap_days = Decimal(total_gap_days) / Decimal(len(order_dates) - 1)
         else:
             usual_gap_days = None
 
@@ -237,7 +238,7 @@ def load_sent_follow_up_customers(db: Database, since_date: date) -> set[str]:
 
 def load_team_inputs(db: Database, as_of: date) -> TeamInputs:
     products = load_products(db, as_of)
-    drafted_skus = {p.sku for p in products if p.has_waiting_draft or p.on_the_way_qty > 0}
+    drafted_skus = {p.sku for p in products if p.has_waiting_draft}
     return TeamInputs(
         products=products,
         events=load_events(db),

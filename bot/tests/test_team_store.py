@@ -461,11 +461,8 @@ def test_unlinked_buyer_without_telegram_excluded(db):
     assert "Walk-in Account" not in {f.name for f in follow_ups}
 
 
-def test_sent_approved_order_counted_as_drafted_for_missed_work(db):
+def test_full_sent_order_removes_need_without_counting_as_drafted(db):
     _seed_prototype(db)
-    products, events, offers, tier_prices, buyers, products_by_sku = _load_state(db)
-    needed_orders = calc.order_suggestions(products, events, AS_OF)
-    needed_follow_ups = calc.follow_up_suggestions(buyers, offers, products_by_sku, tier_prices, events, AS_OF)
 
     with db.pool.connection() as conn, conn.transaction():
         job_id = _create_job(conn)
@@ -473,8 +470,13 @@ def test_sent_approved_order_counted_as_drafted_for_missed_work(db):
         _approve_and_send_supplier_order(conn, order_id, [{"sku": "DRY-WHL-1L", "packs": 2}])
 
     inputs = store.load_team_inputs(db, AS_OF)
-    assert "DRY-WHL-1L" in inputs.drafted_skus
-    missed = calc.missed_work(needed_orders, needed_follow_ups, inputs.drafted_skus, set())
+    assert "DRY-WHL-1L" not in inputs.drafted_skus
+    needed_orders = calc.order_suggestions(inputs.products, inputs.events, AS_OF)
+    needed_follow_ups = calc.follow_up_suggestions(
+        inputs.buyers, inputs.offers, {p.sku: p for p in inputs.products}, inputs.tier_prices, inputs.events, AS_OF
+    )
+    assert "DRY-WHL-1L" not in {o.sku for o in needed_orders}
+    missed = calc.missed_work(needed_orders, needed_follow_ups, inputs.drafted_skus, inputs.sent_customer_ids)
     assert ("supplier_order", "DRY-WHL-1L") not in {(m.kind, m.target) for m in missed}
 
 
@@ -495,3 +497,84 @@ def test_min_orders_for_gap_not_redefined_in_store():
     store_source = Path(store.__file__).read_text(encoding="utf-8")
     assert "MIN_ORDERS_FOR_GAP =" not in store_source
     assert store.MIN_ORDERS_FOR_GAP is calc.MIN_ORDERS_FOR_GAP
+
+
+def test_partial_on_the_way_still_missed_without_waiting_draft(db):
+    _seed_prototype(db)
+
+    with db.pool.connection() as conn, conn.transaction():
+        job_id = _create_job(conn)
+        order_id = _draft_supplier_order(conn, job_id, [{"sku": "DRY-WHL-1L", "packs": 1}])
+        _approve_and_send_supplier_order(conn, order_id, [{"sku": "DRY-WHL-1L", "packs": 1}])
+
+    inputs = store.load_team_inputs(db, AS_OF)
+    needed_orders = calc.order_suggestions(inputs.products, inputs.events, AS_OF)
+    assert any(o.sku == "DRY-WHL-1L" and o.quantity == 10 for o in needed_orders)
+    assert "DRY-WHL-1L" not in inputs.drafted_skus
+
+    missed = calc.missed_work(needed_orders, [], inputs.drafted_skus, set())
+    assert ("supplier_order", "DRY-WHL-1L") in {(m.kind, m.target) for m in missed}
+
+
+def test_same_day_orders_do_not_shorten_usual_gap(db):
+    _seed_prototype(db)
+    split_id = str(uuid.uuid5(uuid.NAMESPACE_DNS, "same-day-split"))
+    split_conv_id = str(uuid.uuid5(uuid.NAMESPACE_DNS, "same-day-split-conv"))
+    pair_id = str(uuid.uuid5(uuid.NAMESPACE_DNS, "same-day-pair"))
+    pair_conv_id = str(uuid.uuid5(uuid.NAMESPACE_DNS, "same-day-pair-conv"))
+
+    with db.pool.connection() as conn, conn.transaction():
+        for cid, conv_id, name, chat_offset in (
+            (split_id, split_conv_id, "Split Weekly", 60),
+            (pair_id, pair_conv_id, "Same Day Pair", 61),
+        ):
+            conn.execute(
+                "insert into customers (id, name, kind, tier_id, telegram_user_id) "
+                "values (%s, %s, 'cafe', %s, %s)",
+                (cid, name, TIER_CAFE, TELEGRAM_CHAT_BASE - chat_offset),
+            )
+            conn.execute(
+                "insert into conversations (id, customer_id, telegram_chat_id) values (%s, %s, %s)",
+                (conv_id, cid, TELEGRAM_CHAT_BASE - chat_offset),
+            )
+
+        line = [("DRY-CRM-1L", 1, "CTN12", Decimal("42.00"))]
+        for days in (27, 20, 13, 6):
+            _insert_order(conn, split_id, split_conv_id, AS_OF - timedelta(days=days), line)
+
+        extra_ts = datetime.combine(AS_OF - timedelta(days=6), time(NOON_HOUR, 5), tzinfo=TZ_MANILA)
+        extra_order_id = conn.execute(
+            "insert into orders (customer_id, conversation_id, status, source, total, confirmed_at, created_at, updated_at) "
+            "values (%s, %s, 'confirmed', 'text', %s, %s, %s, %s) returning id",
+            (split_id, split_conv_id, Decimal("42.00"), extra_ts, extra_ts, extra_ts),
+        ).fetchone()["id"]
+        conn.execute(
+            "insert into order_lines (order_id, version, line_no, sku, quantity, unit_code, unit_price, line_total) "
+            "values (%s, 1, 1, 'DRY-CRM-1L', 1, 'CTN12', 42.00, 42.00)",
+            (extra_order_id,),
+        )
+
+        _insert_order(conn, pair_id, pair_conv_id, AS_OF - timedelta(days=1), line)
+        pair_ts = datetime.combine(AS_OF - timedelta(days=1), time(NOON_HOUR, 5), tzinfo=TZ_MANILA)
+        pair_order_id = conn.execute(
+            "insert into orders (customer_id, conversation_id, status, source, total, confirmed_at, created_at, updated_at) "
+            "values (%s, %s, 'confirmed', 'text', %s, %s, %s, %s) returning id",
+            (pair_id, pair_conv_id, Decimal("42.00"), pair_ts, pair_ts, pair_ts),
+        ).fetchone()["id"]
+        conn.execute(
+            "insert into order_lines (order_id, version, line_no, sku, quantity, unit_code, unit_price, line_total) "
+            "values (%s, 1, 1, 'DRY-CRM-1L', 1, 'CTN12', 42.00, 42.00)",
+            (pair_order_id,),
+        )
+
+    by_id = {b.customer_id: b for b in store.load_buyers(db, AS_OF)}
+    split_buyer = by_id[split_id]
+    pair_buyer = by_id[pair_id]
+    assert split_buyer.usual_gap_days == Decimal("7")
+    assert not calc.is_quiet_buyer(split_buyer)
+    assert pair_buyer.usual_gap_days is None
+    assert not calc.is_quiet_buyer(pair_buyer)
+
+    follow_up_ids = {f.customer_id for f in calc.follow_up_suggestions(list(by_id.values()), [], {}, {}, [], AS_OF)}
+    assert split_id not in follow_up_ids
+    assert pair_id not in follow_up_ids
