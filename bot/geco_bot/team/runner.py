@@ -9,6 +9,7 @@ MAX_ITEM_LEN = 200
 MAX_TASK_LEN = 60
 MAX_ACTION_LEN = 200
 MAX_REASON_LEN = 300
+MAX_PLAN_ITEMS = 20
 OFFER_ID_PATTERN = re.compile(r"offer #(\d+)")
 
 
@@ -54,22 +55,33 @@ def _format_follow_up_reason(suggestion: calc.FollowUpSuggestion) -> str:
     return text[:MAX_REASON_LEN]
 
 
-def build_plan_view(inputs: store.TeamInputs, as_of: date) -> ReplyView:
+def _build_plan(inputs: store.TeamInputs, as_of: date) -> tuple[ReplyView, int]:
     orders = calc.order_suggestions(inputs.products, inputs.events, as_of)
     products_by_sku = {p.sku: p for p in inputs.products}
-    follow_ups = calc.follow_up_suggestions(inputs.buyers, inputs.offers, products_by_sku, inputs.tier_prices, inputs.events, as_of)
+    follow_ups = [
+        s
+        for s in calc.follow_up_suggestions(inputs.buyers, inputs.offers, products_by_sku, inputs.tier_prices, inputs.events, as_of)
+        if s.customer_id not in inputs.queued_customer_ids
+    ]
     missed = calc.missed_work(orders, follow_ups, inputs.drafted_skus, inputs.sent_customer_ids)
-    items: list[PlanItemView] = []
+    all_items: list[PlanItemView] = []
     restock_item_by_sku: dict[str, str] = {}
     for suggestion in orders:
         item_text = _format_restock_item(suggestion)
         restock_item_by_sku[suggestion.sku] = item_text
-        items.append(PlanItemView(item=item_text, agent="restock", task=f"restock:{suggestion.sku}"[:MAX_TASK_LEN], target=suggestion.sku, reason=_format_restock_reason(suggestion), waits_for=None))
+        all_items.append(PlanItemView(item=item_text, agent="restock", task=f"restock:{suggestion.sku}"[:MAX_TASK_LEN], target=suggestion.sku, reason=_format_restock_reason(suggestion), waits_for=None))
     for suggestion in follow_ups:
         waits_for = restock_item_by_sku.get(suggestion.sku) if suggestion.sku is not None else None
-        items.append(PlanItemView(item=_format_follow_up_item(suggestion), agent="follow_up", task=f"follow_up:{suggestion.customer_id}"[:MAX_TASK_LEN], target=suggestion.customer_id, reason=_format_follow_up_reason(suggestion), waits_for=waits_for))
+        all_items.append(PlanItemView(item=_format_follow_up_item(suggestion), agent="follow_up", task=f"follow_up:{suggestion.customer_id}"[:MAX_TASK_LEN], target=suggestion.customer_id, reason=_format_follow_up_reason(suggestion), waits_for=waits_for))
+    omitted = max(0, len(all_items) - MAX_PLAN_ITEMS)
+    items = all_items[:MAX_PLAN_ITEMS]
     missed_work = [{"kind": m.kind, "target": m.target, "reason": m.reason} for m in missed]
-    return ReplyView(advice_only=True, items=items, missed_work=missed_work, refused_items=[])
+    return ReplyView(advice_only=True, items=items, missed_work=missed_work, refused_items=[]), omitted
+
+
+def build_plan_view(inputs: store.TeamInputs, as_of: date) -> ReplyView:
+    plan_view, _ = _build_plan(inputs, as_of)
+    return plan_view
 
 
 def handle_goal(db: Database, goal_id: int, as_of: date | None = None) -> dict:
@@ -81,8 +93,13 @@ def handle_goal(db: Database, goal_id: int, as_of: date | None = None) -> dict:
     kind = goal["kind"]
     if kind == "question":
         inputs = store.load_team_inputs(db, effective_date)
-        plan_view = build_plan_view(inputs, effective_date)
-        reply = f"Advice only (no work started): {'; '.join(item['item'] for item in plan_view['items'])}" if plan_view["items"] else "Advice only (no work started): nothing needed right now."
+        plan_view, omitted = _build_plan(inputs, effective_date)
+        if plan_view["items"]:
+            reply = f"Advice only (no work started): {'; '.join(item['item'] for item in plan_view['items'])}"
+            if omitted:
+                reply += f" ({omitted} more left out; limit {MAX_PLAN_ITEMS})."
+        else:
+            reply = "Advice only (no work started): nothing needed right now."
         store.save_goal_reply(db, goal_id, reply, plan_view, finished=True)
         return {"goal_id": goal_id, "reply": reply, "reply_view": plan_view, "job_ids": []}
     if kind == "goal":
@@ -110,7 +127,7 @@ def handle_goal(db: Database, goal_id: int, as_of: date | None = None) -> dict:
             job_ids_by_item[item["item"]] = job_id
             job_ids.append(job_id)
             created_items.append(item)
-        reply_view = ReplyView(advice_only=False, items=created_items, missed_work=plan.get("missed_work", []), refused_items=refused_items)
+        reply_view = ReplyView(advice_only=False, items=created_items, missed_work=[], refused_items=refused_items)
         reply = f"Work started ({len(job_ids)} job(s) queued)." if job_ids else "No matching plan items; no work started."
         if refused_items:
             reply += f" Refused: {', '.join(refused_items)}."
@@ -162,6 +179,8 @@ def _run_follow_up_job(db: Database, job: dict, as_of: date) -> dict:
     buyer = next((b for b in inputs.buyers if b.customer_id == customer_id), None)
     if buyer is None:
         raise RuntimeError(f"Buyer {customer_id} not found")
+    if customer_id in inputs.queued_customer_ids:
+        raise RuntimeError(f"Buyer {customer_id} already has a queued follow-up")
     if not calc.is_quiet_buyer(buyer) or calc.buyer_problem(buyer) is not None:
         raise RuntimeError(f"Buyer {customer_id} is not eligible for follow-up")
     planned_offer_id = _extract_planned_offer_id(job["reason"])
@@ -190,6 +209,22 @@ def _run_follow_up_job(db: Database, job: dict, as_of: date) -> dict:
     return result
 
 
+def _fail_waiting_jobs(db: Database, failed_job: dict) -> None:
+    goal_jobs = store.load_goal_jobs(db, failed_job["goal_id"])
+    waiting_by_parent: dict[int, list[dict]] = {}
+    for candidate in goal_jobs:
+        if candidate["waits_for"] is not None and candidate["status"] not in ("completed", "failed"):
+            waiting_by_parent.setdefault(candidate["waits_for"], []).append(candidate)
+    frontier = [failed_job]
+    while frontier:
+        parent = frontier.pop(0)
+        for waiting_job in waiting_by_parent.pop(parent["id"], []):
+            reason = {"error": f"Waited for failed job #{parent['id']} ({parent['task']})"}
+            store.finish_job(db, waiting_job["id"], "failed", reason)
+            _record_action(db, waiting_job, "failed")
+            frontier.append(waiting_job)
+
+
 def run_next_job(db: Database, as_of: date | None = None) -> dict | None:
     effective_date = _default_as_of(as_of)
     job = store.claim_next_job(db)
@@ -206,6 +241,7 @@ def run_next_job(db: Database, as_of: date | None = None) -> dict | None:
         result = {"error": str(exc)}
         store.finish_job(db, job["id"], "failed", result)
         _record_action(db, job, "failed")
+        _fail_waiting_jobs(db, job)
     sync_goal_turns(db, job["goal_id"])
     return {"job_id": job["id"], "goal_id": job["goal_id"], "agent": job["agent"], "task": job["task"], "result": result}
 
@@ -214,6 +250,8 @@ def run_pending_jobs(db: Database, as_of: date | None = None) -> list[dict]:
     results = []
     while (result := run_next_job(db, as_of)) is not None:
         results.append(result)
+    for goal_id in store.load_open_goal_ids(db):
+        sync_goal_turns(db, goal_id)
     return results
 
 

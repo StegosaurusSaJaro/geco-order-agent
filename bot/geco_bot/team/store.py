@@ -1,5 +1,5 @@
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
 import json
@@ -21,6 +21,7 @@ class TeamInputs:
     buyers: list[BuyerRecord]
     drafted_skus: set[str]
     sent_customer_ids: set[str]
+    queued_customer_ids: set[str] = field(default_factory=set)
 
 
 def load_products(db: Database, as_of: date) -> list[ProductStock]:
@@ -237,6 +238,16 @@ def load_sent_follow_up_customers(db: Database, since_date: date) -> set[str]:
     return {row["customer_id"] for row in rows}
 
 
+def load_queued_follow_up_customers(db: Database) -> set[str]:
+    with db.pool.connection() as conn:
+        rows = conn.execute(
+            "select distinct customer_id::text as customer_id"
+            " from follow_ups"
+            " where sent_at is null"
+        ).fetchall()
+    return {row["customer_id"] for row in rows}
+
+
 def load_team_inputs(db: Database, as_of: date) -> TeamInputs:
     products = load_products(db, as_of)
     drafted_skus = {p.sku for p in products if p.has_waiting_draft}
@@ -248,6 +259,7 @@ def load_team_inputs(db: Database, as_of: date) -> TeamInputs:
         buyers=load_buyers(db, as_of),
         drafted_skus=drafted_skus,
         sent_customer_ids=load_sent_follow_up_customers(db, as_of),
+        queued_customer_ids=load_queued_follow_up_customers(db),
     )
 
 
@@ -348,3 +360,9 @@ def add_goal_turn(db: Database, goal_id: int, kind: str, reply: str, reply_view:
 def mark_goal_finished(db: Database, goal_id: int) -> None:
     with db.pool.connection() as conn, conn.transaction():
         conn.execute("update goals set finished_at = coalesce(finished_at, now()) where id = %s", (goal_id,))
+
+
+def load_open_goal_ids(db: Database) -> list[int]:
+    with db.pool.connection() as conn:
+        rows = conn.execute("select id from goals where kind = 'goal' and finished_at is null order by id").fetchall()
+    return [row["id"] for row in rows]

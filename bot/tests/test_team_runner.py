@@ -289,3 +289,197 @@ def test_every_action_recorded(db):
         assert action["reason"].strip()
         assert action["result"]
     assert {a["agent"] for a in actions} == {j["agent"] for j in jobs}
+
+
+def test_sync_goal_turns_clears_resolved_missed_work(db):
+    _seed_prototype(db)
+    question_id, question_result = _ask_and_handle(db)
+    assert any(
+        m["kind"] == "supplier_order" and m["target"] == "DRY-WHL-1L"
+        for m in question_result["reply_view"]["missed_work"]
+    )
+    restock_item = next(
+        item["item"]
+        for item in question_result["reply_view"]["items"]
+        if item["agent"] == "restock" and item["target"] == "DRY-WHL-1L"
+    )
+    goal_id, _ = _start_and_handle_goal(db, [restock_item])
+    runner.run_pending_jobs(db, AS_OF)
+
+    with db.pool.connection() as conn:
+        order = conn.execute(
+            "select so.id, sol.sku, sol.drafted_packs"
+            " from supplier_orders so"
+            " join supplier_order_lines sol on sol.supplier_order_id = so.id"
+            " join jobs j on j.id = so.job_id"
+            " where j.goal_id = %s",
+            (goal_id,),
+        ).fetchone()
+
+    with db.pool.connection() as conn, conn.transaction():
+        _approve_and_send_supplier_order(
+            conn,
+            order["id"],
+            [{"sku": order["sku"], "packs": order["drafted_packs"]}],
+        )
+
+    runner.sync_goal_turns(db, goal_id)
+
+    goal_row = _goal_row(db, goal_id)
+    question_row = _goal_row(db, question_id)
+    assert not any(
+        m["kind"] == "supplier_order" and m["target"] == "DRY-WHL-1L"
+        for m in goal_row["reply_view"]["missed_work"]
+    )
+    assert any(
+        m["kind"] == "supplier_order" and m["target"] == "DRY-WHL-1L"
+        for m in question_row["reply_view"]["missed_work"]
+    )
+
+
+def test_failed_restock_fails_waiting_follow_up_and_finishes_goal(db, monkeypatch):
+    _seed_prototype(db)
+    _, question_result = _ask_and_handle(db)
+    plan_items = question_result["reply_view"]["items"]
+    restock_item = next(
+        item
+        for item in plan_items
+        if item["agent"] == "restock" and item["target"] == "DRY-CRM-1L"
+    )
+    follow_up_item = next(
+        item
+        for item in plan_items
+        if item["agent"] == "follow_up" and item["waits_for"] == restock_item["item"]
+    )
+    goal_id, _ = _start_and_handle_goal(db, [restock_item["item"], follow_up_item["item"]])
+
+    real_draft = runner.store.draft_supplier_order
+
+    def pause_and_draft(database, job_id, lines, supplier):
+        pause(database, True)
+        return real_draft(database, job_id, lines, supplier)
+
+    monkeypatch.setattr(runner.store, "draft_supplier_order", pause_and_draft)
+    runner.run_next_job(db, AS_OF)
+
+    pause(db, False)
+    runner.run_pending_jobs(db, AS_OF)
+
+    with db.pool.connection() as conn:
+        jobs = conn.execute(
+            "select id, agent, task, status, result from jobs where goal_id = %s order by id",
+            (goal_id,),
+        ).fetchall()
+        turns = conn.execute(
+            "select kind from goals where goal_id = %s order by id",
+            (goal_id,),
+        ).fetchall()
+
+    restock_job = next(j for j in jobs if j["agent"] == "restock")
+    follow_up_job = next(j for j in jobs if j["agent"] == "follow_up")
+    assert restock_job["status"] == "failed"
+    assert follow_up_job["status"] == "failed"
+    error_text = (follow_up_job["result"] or {}).get("error", "")
+    assert error_text
+    assert str(restock_job["id"]) in error_text or restock_job["task"] in error_text
+    assert any(t["kind"] == "finished" for t in turns)
+    assert _goal_row(db, goal_id)["finished_at"] is not None
+
+
+def test_unsent_follow_up_excluded_from_plan_and_blocks_duplicate_job(db):
+    buyer_ids, _ = _seed_prototype(db)
+    _, first_question = _ask_and_handle(db)
+    b1_item = next(
+        item["item"]
+        for item in first_question["reply_view"]["items"]
+        if item["agent"] == "follow_up" and item["target"] == buyer_ids["B1"]
+    )
+    first_goal_id, _ = _start_and_handle_goal(db, [b1_item])
+    runner.run_pending_jobs(db, AS_OF)
+
+    second_goal_id, _ = _start_and_handle_goal(db, [b1_item])
+    runner.run_pending_jobs(db, AS_OF)
+
+    with db.pool.connection() as conn:
+        first_job = conn.execute("select status from jobs where goal_id = %s", (first_goal_id,)).fetchone()
+        second_job = conn.execute("select status from jobs where goal_id = %s", (second_goal_id,)).fetchone()
+        unsent_b1 = conn.execute(
+            "select count(*) as cnt from follow_ups where customer_id = %s and sent_at is null",
+            (buyer_ids["B1"],),
+        ).fetchone()["cnt"]
+
+    assert first_job["status"] == "completed"
+    assert second_job["status"] == "failed"
+    assert unsent_b1 == 1
+
+    _, second_question = _ask_and_handle(db)
+    second_plan = second_question["reply_view"]
+    assert not any(item["target"] == buyer_ids["B1"] for item in second_plan["items"])
+    assert not any(m["target"] == buyer_ids["B1"] for m in second_plan["missed_work"])
+
+
+def test_plan_limits_items_to_max_plan_items_with_restock_first(db):
+    _seed_prototype(db)
+    with db.pool.connection() as conn, conn.transaction():
+        for idx in range(1, 21):
+            sku = f"EXTRA-LOW-{idx:02d}"
+            conn.execute(
+                "insert into products (sku, name, category, unit_code, list_price, stock_qty, cost, min_stock, pack_size, supplier, supplier_days) "
+                "values (%s, %s, 'dairy', 'CTN12', 10.00, 0, 5.00, 10, 5, 'Extra Co', 2)",
+                (sku, f"Extra Product {idx:02d}"),
+            )
+
+    _, question_result = _ask_and_handle(db)
+    plan = question_result["reply_view"]
+    assert len(plan["items"]) == runner.MAX_PLAN_ITEMS == 20
+    assert all(item["agent"] == "restock" for item in plan["items"])
+    omitted = len(EXPECTED_ORDERS) + 20 + len(EXPECTED_FOLLOW_UPS) - runner.MAX_PLAN_ITEMS
+    assert f"{omitted} more left out" in question_result["reply"]
+
+    picked = [item["item"] for item in plan["items"]]
+    goal_id, goal_result = _start_and_handle_goal(db, picked)
+    assert len(goal_result["job_ids"]) == 20
+    assert goal_result["reply_view"]["refused_items"] == []
+    assert scalar(db, "select count(*) from jobs where goal_id = %s", goal_id) == 20
+
+
+def test_run_pending_jobs_finishes_goal_after_supplier_order_sent(db):
+    _seed_prototype(db)
+    _, question_result = _ask_and_handle(db)
+    restock_item = next(
+        item["item"]
+        for item in question_result["reply_view"]["items"]
+        if item["agent"] == "restock" and item["target"] == "DRY-WHL-1L"
+    )
+    goal_id, _ = _start_and_handle_goal(db, [restock_item])
+    runner.run_pending_jobs(db, AS_OF)
+
+    with db.pool.connection() as conn:
+        order = conn.execute(
+            "select so.id, sol.sku, sol.drafted_packs"
+            " from supplier_orders so"
+            " join supplier_order_lines sol on sol.supplier_order_id = so.id"
+            " join jobs j on j.id = so.job_id"
+            " where j.goal_id = %s",
+            (goal_id,),
+        ).fetchone()
+
+    with db.pool.connection() as conn, conn.transaction():
+        _approve_and_send_supplier_order(
+            conn,
+            order["id"],
+            [{"sku": order["sku"], "packs": order["drafted_packs"]}],
+        )
+
+    runner.run_pending_jobs(db, AS_OF)
+
+    with db.pool.connection() as conn:
+        turns = [
+            r["kind"]
+            for r in conn.execute(
+                "select kind from goals where goal_id = %s order by id",
+                (goal_id,),
+            ).fetchall()
+        ]
+    assert "finished" in turns
+    assert _goal_row(db, goal_id)["finished_at"] is not None
