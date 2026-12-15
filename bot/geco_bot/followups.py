@@ -1,0 +1,48 @@
+from decimal import Decimal
+from zoneinfo import ZoneInfo
+
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+from geco_bot import offers
+from geco_bot.config import Settings
+
+STOP_CALLBACK = "followup:stop"
+STOP_BUTTON_TEXT = "Stop messages"
+STOP_REPLY_TEXT = "You won't get these messages any more."
+
+
+def stop_markup() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton(STOP_BUTTON_TEXT, callback_data=STOP_CALLBACK)]])
+
+
+def reminder_text() -> str:
+    return "Hi! It has been a while since your last order. Whenever you're ready, you can send an order here any time."
+
+
+def _format_discount_pct(discount_pct: Decimal) -> str:
+    pct = Decimal(str(discount_pct))
+    if pct == int(pct):
+        return f"{int(pct)}%"
+    return f"{pct.normalize():f}%"
+
+
+def offer_text(offer_ctx: dict, tz_name: str = Settings.business_timezone) -> str | None:
+    offer = offer_ctx["offer"]
+    product = offer_ctx["product"]
+    completed_orders = offer_ctx["completed_orders"]
+    now = offer_ctx["now"]
+    best = offers.best_offer(
+        product["tier_price"],
+        product["cost"],
+        completed_orders,
+        [offers.Offer(**offer)],
+        now=now,
+    )
+    if best.offer is None:
+        return None
+    discount_str = _format_discount_pct(best.offer.discount_pct)
+    ends_date = offer["ends_at"].astimezone(ZoneInfo(tz_name)).strftime("%Y-%m-%d")
+    return (
+        f"Special offer on {product['name']} ({product['unit_name']}): "
+        f"{discount_str} off — ${best.unit_price:.2f} per {product['unit_name']} until {ends_date}."
+    )

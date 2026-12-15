@@ -1,5 +1,6 @@
 from contextlib import nullcontext
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
 
 from psycopg import errors
@@ -7,6 +8,7 @@ from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
 from geco_bot import offers, orders
+from geco_bot.config import Settings
 from geco_bot.learning import NONE_CHOICE, TEACHABLE_KIND, normalize_word
 from geco_bot.reader import unit_allowed
 from geco_bot.receipt import order_ref
@@ -69,6 +71,7 @@ class Database:
             open=True,
         )
         self._answer_send_failures: set[int] = set()
+        self._follow_up_send_failures: set[int] = set()
 
     def close(self):
         self.pool.close()
@@ -1004,6 +1007,142 @@ class Database:
 
     def clear_answer_send_failure(self, question_id: int) -> None:
         self._answer_send_failures.discard(question_id)
+
+    def claim_due_follow_up(self, now_settings=None, now: datetime | None = None) -> dict | None:
+        days = list(now_settings.business_days if now_settings is not None else Settings.business_days)
+        start_hour = now_settings.business_start_hour if now_settings is not None else Settings.business_start_hour
+        end_hour = now_settings.business_end_hour if now_settings is not None else Settings.business_end_hour
+        tz = now_settings.business_timezone if now_settings is not None else Settings.business_timezone
+        with self.pool.connection() as conn:
+            row = conn.execute(
+                "with clock as (select coalesce(%s::timestamptz, now()) as ts)"
+                " update follow_ups f set claimed_at = now()"
+                " from customers c"
+                " cross join clock"
+                " left join lateral ("
+                "     select id, telegram_chat_id from conversations"
+                "     where customer_id = c.id"
+                "     order by (telegram_chat_id > 0) desc, created_at desc, id desc"
+                "     limit 1"
+                " ) conv on true"
+                " where f.id = ("
+                "     select f2.id from follow_ups f2"
+                "     join customers c2 on c2.id = f2.customer_id"
+                "     where f2.claimed_at is null and f2.sent_at is null"
+                "       and c2.follow_ups_stopped_at is null"
+                "       and not coalesce((select ts.agents_paused from team_settings ts limit 1), false)"
+                "       and (extract(isodow from (clock.ts at time zone %s))::int - 1) = any(%s)"
+                "       and extract(hour from (clock.ts at time zone %s))::int >= %s"
+                "       and extract(hour from (clock.ts at time zone %s))::int < %s"
+                "       and ("
+                "           ("
+                "               f2.kind = 'offer'"
+                "               and not exists ("
+                "                   select 1 from follow_ups f3"
+                "                   where f3.customer_id = f2.customer_id"
+                "                     and f3.kind = 'offer'"
+                "                     and f3.sent_at is not null"
+                "                     and f3.sent_at > clock.ts - interval '7 days'"
+                "               )"
+                "           )"
+                "           or ("
+                "               f2.kind = 'reminder'"
+                "               and ("
+                "                   select count(*) from follow_ups f3"
+                "                   where f3.customer_id = f2.customer_id"
+                "                     and f3.kind = 'reminder'"
+                "                     and f3.sent_at is not null"
+                "                     and f3.sent_at > coalesce("
+                "                         ("
+                "                             select max(coalesce(o.confirmed_at, o.created_at))"
+                "                             from orders o"
+                "                             where o.customer_id = f2.customer_id"
+                "                               and o.status in ('confirmed', 'fulfilled')"
+                "                         ),"
+                "                         '-infinity'::timestamptz"
+                "                     )"
+                "               ) < 2"
+                "               and not exists ("
+                "                   select 1 from follow_ups f3"
+                "                   where f3.customer_id = f2.customer_id"
+                "                     and f3.kind = 'reminder'"
+                "                     and f3.sent_at is not null"
+                "                     and f3.sent_at > clock.ts - interval '2 days'"
+                "               )"
+                "           )"
+                "       )"
+                "     order by f2.created_at, f2.id"
+                "     limit 1"
+                "     for update of f2 skip locked"
+                " ) and c.id = f.customer_id"
+                " returning f.id, f.customer_id::text, f.offer_id, f.kind, c.tier_id,"
+                " c.name as customer_name, conv.id::text as conversation_id, conv.telegram_chat_id",
+                (now, tz, days, tz, start_hour, tz, end_hour),
+            ).fetchone()
+        return row
+
+    def mark_follow_up_sent(self, follow_up_id: int) -> None:
+        with self.pool.connection() as conn:
+            conn.execute(
+                "update follow_ups set sent_at = now() where id = %s",
+                (follow_up_id,),
+            )
+
+    def clear_follow_up_claimed(self, follow_up_id: int) -> None:
+        with self.pool.connection() as conn:
+            conn.execute(
+                "update follow_ups set claimed_at = null where id = %s",
+                (follow_up_id,),
+            )
+
+    def record_follow_up_send_failure(self, follow_up_id: int) -> bool:
+        if follow_up_id in self._follow_up_send_failures:
+            return False
+        self._follow_up_send_failures.add(follow_up_id)
+        return True
+
+    def clear_follow_up_send_failure(self, follow_up_id: int) -> None:
+        self._follow_up_send_failures.discard(follow_up_id)
+
+    def offer_for_follow_up(
+        self, offer_id: int, tier_id: int, customer_id: str, now: datetime | None = None
+    ) -> dict | None:
+        with self.pool.connection() as conn:
+            offer = conn.execute(
+                "select id, sku, discount_pct, starts_at, ends_at, min_completed_orders, active"
+                " from offers where id = %s",
+                (offer_id,),
+            ).fetchone()
+            if offer is None:
+                return None
+            resolved_now = now if now is not None else conn.execute("select now() as now").fetchone()["now"]
+            completed_orders = conn.execute(
+                "select count(*) as n from orders"
+                " where customer_id = %s and status in ('confirmed', 'fulfilled')",
+                (customer_id,),
+            ).fetchone()["n"]
+            product = self.price_and_stock(tier_id, [offer["sku"]], conn, customer_id=customer_id).get(
+                offer["sku"]
+            )
+            if product is None:
+                return None
+        return {
+            "offer": offer,
+            "product": product,
+            "completed_orders": completed_orders,
+            "now": resolved_now,
+        }
+
+    def stop_follow_ups(self, telegram_user_id: int, chat_id: int) -> bool:
+        with self.pool.connection() as conn:
+            row = conn.execute(
+                "update customers c set follow_ups_stopped_at = coalesce(c.follow_ups_stopped_at, now())"
+                " where c.telegram_user_id = %s"
+                " and exists (select 1 from conversations conv where conv.customer_id = c.id and conv.telegram_chat_id = %s)"
+                " returning c.id::text",
+                (telegram_user_id, chat_id),
+            ).fetchone()
+        return row is not None
 
 
 class StockShort(Exception):
