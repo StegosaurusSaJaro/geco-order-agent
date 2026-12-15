@@ -80,18 +80,24 @@ class Database:
             ).fetchone()
         return Customer(**row) if row else None
 
-    def conversation_id(self, customer_id: str, chat_id: int) -> str:
+    def existing_conversation_id(self, customer_id: str, chat_id: int) -> str | None:
         with self.pool.connection() as conn:
             row = conn.execute(
                 "select id::text from conversations where customer_id = %s and telegram_chat_id = %s"
                 " order by created_at limit 1",
                 (customer_id, chat_id),
             ).fetchone()
-            if row is None:
-                row = conn.execute(
-                    "insert into conversations (customer_id, telegram_chat_id) values (%s, %s) returning id::text",
-                    (customer_id, chat_id),
-                ).fetchone()
+        return row["id"] if row else None
+
+    def conversation_id(self, customer_id: str, chat_id: int) -> str:
+        existing = self.existing_conversation_id(customer_id, chat_id)
+        if existing is not None:
+            return existing
+        with self.pool.connection() as conn:
+            row = conn.execute(
+                "insert into conversations (customer_id, telegram_chat_id) values (%s, %s) returning id::text",
+                (customer_id, chat_id),
+            ).fetchone()
         return row["id"]
 
     def save_message(self, conversation_id, direction, author, kind, body,

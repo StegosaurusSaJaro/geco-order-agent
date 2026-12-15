@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 
 FOOD_SAFETY_FACTS = frozenset({"gluten_free", "contains_nuts", "halal"})
+FACT_CALLBACK = "fact"
 UNKNOWN_FACT_REPLY = "Let me check with the team about that and get back to you."
 UNCLEAR_PRODUCT_REPLY = "Which product are you asking about?"
 
@@ -41,7 +42,7 @@ def resolve_answer(
         entry = db.approved_knowledge_entry(answer_id)
         if entry is not None:
             return AnswerOutcome(text=entry["answer"])
-    elif getattr(reading, "fact_name", None) in FOOD_SAFETY_FACTS:
+    if getattr(reading, "fact_name", None) in FOOD_SAFETY_FACTS:
         fact_sku = getattr(reading, "fact_sku", None)
         if fact_sku in catalog_by_sku:
             value = db.product_fact(fact_sku, reading.fact_name)
@@ -64,4 +65,13 @@ def resolve_answer(
                 unclear_products=products,
                 fact_name=reading.fact_name,
             )
+        db.open_question(
+            conversation_id,
+            question_text,
+            "product_fact",
+            sku=None,
+            fact=reading.fact_name,
+            food_safety=True,
+        )
+        return AnswerOutcome(text=UNKNOWN_FACT_REPLY)
     return AnswerOutcome()
