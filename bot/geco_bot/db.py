@@ -1133,14 +1133,16 @@ class Database:
             "now": resolved_now,
         }
 
-    def stop_follow_ups(self, telegram_user_id: int, chat_id: int) -> bool:
+    def stop_follow_ups(self, follow_up_id: int, chat_id: int) -> bool:
         with self.pool.connection() as conn:
             row = conn.execute(
                 "update customers c set follow_ups_stopped_at = coalesce(c.follow_ups_stopped_at, now())"
-                " where c.telegram_user_id = %s"
+                " from follow_ups f"
+                " where f.id = %s"
+                " and c.id = f.customer_id"
                 " and exists (select 1 from conversations conv where conv.customer_id = c.id and conv.telegram_chat_id = %s)"
                 " returning c.id::text",
-                (telegram_user_id, chat_id),
+                (follow_up_id, chat_id),
             ).fetchone()
         return row is not None
 

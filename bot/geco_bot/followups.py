@@ -11,8 +11,14 @@ STOP_BUTTON_TEXT = "Stop messages"
 STOP_REPLY_TEXT = "You won't get these messages any more."
 
 
-def stop_markup() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[InlineKeyboardButton(STOP_BUTTON_TEXT, callback_data=STOP_CALLBACK)]])
+def stop_callback(follow_up_id: int) -> str:
+    return f"{STOP_CALLBACK}:{follow_up_id}"
+
+
+def stop_markup(follow_up_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton(STOP_BUTTON_TEXT, callback_data=stop_callback(follow_up_id))]]
+    )
 
 
 def reminder_text() -> str:

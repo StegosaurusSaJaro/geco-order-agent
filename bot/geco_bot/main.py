@@ -432,8 +432,8 @@ class OrderBot:
             self.db.restart_signup(signup["id"])
         return Reply(outcome.reply_text, reply_markup=_markup_for(outcome))
 
-    async def on_followup_stop(self, telegram_user_id: int, chat_id: int) -> Reply | None:
-        if self.db.stop_follow_ups(telegram_user_id, chat_id):
+    async def on_followup_stop(self, follow_up_id: int, chat_id: int) -> Reply | None:
+        if self.db.stop_follow_ups(follow_up_id, chat_id):
             return Reply(followups.STOP_REPLY_TEXT)
         return None
 
@@ -874,13 +874,15 @@ async def process_follow_ups(app: Application, db: Database, now_settings=None, 
             else:
                 log.warning("Unknown follow-up kind %r for %s; skipping", item.get("kind"), item.get("id"))
                 continue
+            if not item.get("telegram_chat_id") or item["telegram_chat_id"] <= 0:
+                log.info("Follow-up %s has no deliverable chat (%r); skipping", item["id"], item.get("telegram_chat_id"))
+                continue
             try:
-                if item.get("telegram_chat_id") and item["telegram_chat_id"] > 0:
-                    await app.bot.send_message(
-                        chat_id=item["telegram_chat_id"],
-                        text=text,
-                        reply_markup=followups.stop_markup(),
-                    )
+                await app.bot.send_message(
+                    chat_id=item["telegram_chat_id"],
+                    text=text,
+                    reply_markup=followups.stop_markup(item["id"]),
+                )
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -994,7 +996,10 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0) -> Applicati
             return
         with contextlib.suppress(TelegramError):
             await query.answer()
-        reply = await bot.on_followup_stop(user.id, query.message.chat_id)
+        parts = query.data.split(":")
+        if len(parts) != 3 or not parts[2].isdigit():
+            return
+        reply = await bot.on_followup_stop(int(parts[2]), query.message.chat_id)
         if reply is None:
             return
         with contextlib.suppress(TelegramError):
@@ -1101,7 +1106,7 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0) -> Applicati
     app.add_handler(CallbackQueryHandler(button_handler, pattern=f"^{learning.WORD_CALLBACK}:"))
     app.add_handler(CallbackQueryHandler(button_handler, pattern=f"^{answers.FACT_CALLBACK}:"))
     app.add_handler(MessageHandler((filters.Document.ALL | filters.PHOTO) & not_edited, file_handler))
-    app.add_handler(CallbackQueryHandler(followup_handler, pattern=f"^{followups.STOP_CALLBACK}$"))
+    app.add_handler(CallbackQueryHandler(followup_handler, pattern=rf"^{followups.STOP_CALLBACK}:\d+$"))
     return app
 
 

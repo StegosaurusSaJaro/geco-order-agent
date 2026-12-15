@@ -243,7 +243,7 @@ def load_queued_follow_up_customers(db: Database) -> set[str]:
         rows = conn.execute(
             "select distinct customer_id::text as customer_id"
             " from follow_ups"
-            " where sent_at is null"
+            " where sent_at is null and claimed_at is null"
         ).fetchall()
     return {row["customer_id"] for row in rows}
 

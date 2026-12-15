@@ -1,6 +1,7 @@
 import asyncio
 from datetime import datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
@@ -10,7 +11,7 @@ from telegram.ext import CallbackQueryHandler
 from conftest import scalar
 from geco_bot import followups, main
 from geco_bot.main import Reply
-from geco_bot.team import store
+from geco_bot.team import calc, store
 
 CAFE = -100001
 CAFE2 = -100002
@@ -94,10 +95,10 @@ def test_stop_blocks_messages(db):
     db.conversation_id(c1.id, CHAT)
     db.conversation_id(c2.id, CHAT2)
 
-    assert db.stop_follow_ups(CAFE, CHAT) is True
-
     f1 = store.insert_follow_up(db, c1.id, None, "reminder")
     f2 = store.insert_follow_up(db, c2.id, None, "reminder")
+
+    assert db.stop_follow_ups(f1, CHAT) is True
 
     claimed = db.claim_due_follow_up(BIZ_SETTINGS, now=BIZ_NOW)
     assert claimed is not None
@@ -204,7 +205,10 @@ def test_offer_text_uses_catalog_and_price(db):
     assert "$25.65" in call["text"]
     assert "2026-12-25" in call["text"]
     buttons = [btn for row in call["reply_markup"].inline_keyboard for btn in row]
-    assert any(btn.text == "Stop messages" and btn.callback_data == followups.STOP_CALLBACK for btn in buttons)
+    assert any(
+        btn.text == "Stop messages" and btn.callback_data == followups.stop_callback(fid)
+        for btn in buttons
+    )
     assert scalar(db, "select sent_at is not null from follow_ups where id = %s", fid) is True
     assert (
         scalar(
@@ -262,27 +266,29 @@ def test_stop_button_only_stops_own_chat(db, bot):
     c2 = db.customer_by_telegram_id(CAFE2)
     db.conversation_id(c1.id, CHAT)
     db.conversation_id(c2.id, CHAT2)
+    f1 = store.insert_follow_up(db, c1.id, None, "reminder")
 
-    assert run(bot.on_followup_stop(CAFE, CHAT2)) is None
+    assert run(bot.on_followup_stop(f1, CHAT2)) is None
     assert scalar(db, "select follow_ups_stopped_at is null from customers where id = %s::uuid", c1.id) is True
     assert scalar(db, "select follow_ups_stopped_at is null from customers where id = %s::uuid", c2.id) is True
 
-    reply = run(bot.on_followup_stop(CAFE, CHAT))
+    reply = run(bot.on_followup_stop(f1, CHAT))
     assert reply == Reply(followups.STOP_REPLY_TEXT)
     assert scalar(db, "select follow_ups_stopped_at is not null from customers where id = %s::uuid", c1.id) is True
     assert scalar(db, "select follow_ups_stopped_at is null from customers where id = %s::uuid", c2.id) is True
 
-    reply_again = run(bot.on_followup_stop(CAFE, CHAT))
+    reply_again = run(bot.on_followup_stop(f1, CHAT))
     assert reply_again == Reply(followups.STOP_REPLY_TEXT)
 
     handlers = main.build_app("000000:TEST_TOKEN", bot).handlers[0]
     assert isinstance(handlers[2], CallbackQueryHandler)
     assert handlers[2].pattern.match("confirm:ord-1:abcd")
     assert isinstance(handlers[-1], CallbackQueryHandler)
-    assert handlers[-1].pattern.match(followups.STOP_CALLBACK)
+    assert handlers[-1].pattern.match(followups.stop_callback(f1))
+    assert handlers[-1].pattern.match(followups.STOP_CALLBACK) is None
 
     query = SimpleNamespace(
-        data=followups.STOP_CALLBACK,
+        data=followups.stop_callback(f1),
         answer=AsyncMock(),
         edit_message_reply_markup=AsyncMock(),
         message=SimpleNamespace(chat_id=CHAT, reply_text=AsyncMock(), reply_document=AsyncMock()),
@@ -290,3 +296,147 @@ def test_stop_button_only_stops_own_chat(db, bot):
     update = SimpleNamespace(effective_user=SimpleNamespace(id=CAFE), callback_query=query)
     run(handlers[-1].callback(update, None))
     query.message.reply_text.assert_awaited_once_with(followups.STOP_REPLY_TEXT)
+
+
+def test_stale_offer_skipped_does_not_block_team_plan(db):
+    customer = db.customer_by_telegram_id(CAFE)
+    db.conversation_id(customer.id, CHAT)
+    _set_cost(db, OAT, Decimal("18.00"))
+    offer_id = _insert_offer(db, OAT, Decimal("10.00"), ends_at=BIZ_NOW - timedelta(hours=1))
+    fid = store.insert_follow_up(db, customer.id, offer_id, "offer")
+
+    sent = run(main.process_follow_ups(fake_app(), db, BIZ_SETTINGS, now=BIZ_NOW))
+
+    assert sent == 0
+    assert scalar(db, "select claimed_at is not null and sent_at is null from follow_ups where id = %s", fid) is True
+    assert customer.id not in store.load_queued_follow_up_customers(db)
+    assert customer.id not in store.load_team_inputs(db, BIZ_NOW.date()).queued_customer_ids
+
+
+def test_undeliverable_chat_not_marked_sent_or_counted(db):
+    with db.pool.connection() as conn:
+        neg_cid = str(
+            conn.execute(
+                "insert into customers (name, kind, tier_id, telegram_user_id)"
+                " values ('Negative Chat Buyer', 'cafe', 1, 900001) returning id::text"
+            ).fetchone()["id"]
+        )
+        no_conv_id = str(
+            conn.execute(
+                "insert into customers (name, kind, tier_id, telegram_user_id)"
+                " values ('No Chat Buyer', 'cafe', 1, 900002) returning id::text"
+            ).fetchone()["id"]
+        )
+    neg_conv = db.conversation_id(neg_cid, -200001)
+    for days_ago in (30, 25, 20):
+        _insert_confirmed_order(db, neg_cid, neg_conv, BIZ_NOW - timedelta(days=days_ago))
+    f1 = store.insert_follow_up(db, neg_cid, None, "reminder")
+    f2 = store.insert_follow_up(db, no_conv_id, None, "reminder")
+    app = fake_app()
+
+    sent = run(main.process_follow_ups(app, db, BIZ_SETTINGS, now=BIZ_NOW))
+
+    assert sent == 0
+    assert app.bot.calls == []
+    assert scalar(db, "select sent_at is null from follow_ups where id = %s", f1) is True
+    assert scalar(db, "select sent_at is null from follow_ups where id = %s", f2) is True
+    assert scalar(db, "select count(*) from messages where conversation_id = %s::uuid", neg_conv) == 0
+    assert (
+        scalar(
+            db,
+            "select count(*) from messages m join conversations c on c.id = m.conversation_id where c.customer_id = %s::uuid",
+            no_conv_id,
+        )
+        == 0
+    )
+
+    inputs = store.load_team_inputs(db, BIZ_NOW.date())
+    assert neg_cid not in inputs.queued_customer_ids
+    assert no_conv_id not in inputs.queued_customer_ids
+    suggestions = calc.follow_up_suggestions(
+        inputs.buyers,
+        inputs.offers,
+        {p.sku: p for p in inputs.products},
+        inputs.tier_prices,
+        inputs.events,
+        BIZ_NOW.date(),
+    )
+    assert neg_cid in {s.customer_id for s in suggestions}
+    assert next(b for b in inputs.buyers if b.customer_id == no_conv_id).reminders_sent == 0
+
+
+def test_two_chats_picks_positive_chat(db):
+    customer = db.customer_by_telegram_id(CAFE)
+    db.conversation_id(customer.id, CHAT)
+    db.conversation_id(customer.id, -200001)
+    store.insert_follow_up(db, customer.id, None, "reminder")
+    app = fake_app()
+
+    sent = run(main.process_follow_ups(app, db, BIZ_SETTINGS, now=BIZ_NOW))
+
+    assert sent == 1
+    assert len(app.bot.calls) == 1
+    assert app.bot.calls[0]["chat_id"] == CHAT
+
+
+def test_stop_after_demo_switch_stops_message_owner_only(db, bot):
+    sample_sql = (Path(__file__).resolve().parents[2] / "supabase" / "capstone_sample.sql").read_text(encoding="utf-8")
+    with db.pool.connection() as conn:
+        conn.execute(sample_sql)
+    user = 900000001
+    acc1 = "10000000-0000-4000-8000-000000000101"
+    acc2 = "10000000-0000-4000-8000-000000000102"
+    with db.pool.connection() as conn:
+        with conn.transaction():
+            conn.execute("select * from public.switch_demo_account(%s)", (user,))
+    db.conversation_id(acc1, user)
+    with db.pool.connection() as conn:
+        with conn.transaction():
+            conn.execute("select * from public.switch_demo_account(%s)", (user,))
+    assert db.customer_by_telegram_id(user).id == acc2
+    db.conversation_id(acc2, user)
+
+    store.insert_follow_up(db, acc1, None, "reminder")
+    app = fake_app()
+    assert run(main.process_follow_ups(app, db, BIZ_SETTINGS, now=BIZ_NOW)) == 1
+    callback_data = app.bot.calls[0]["reply_markup"].inline_keyboard[0][0].callback_data
+
+    stop_handler = main.build_app("000000:TEST_TOKEN", bot).handlers[0][-1]
+    assert stop_handler.pattern.match(callback_data)
+    query = SimpleNamespace(
+        data=callback_data,
+        answer=AsyncMock(),
+        edit_message_reply_markup=AsyncMock(),
+        message=SimpleNamespace(chat_id=user, reply_text=AsyncMock(), reply_document=AsyncMock()),
+    )
+    update = SimpleNamespace(effective_user=SimpleNamespace(id=user), callback_query=query)
+    run(stop_handler.callback(update, None))
+
+    query.message.reply_text.assert_awaited_once_with(followups.STOP_REPLY_TEXT)
+    assert scalar(db, "select follow_ups_stopped_at is not null from customers where id = %s::uuid", acc1) is True
+    assert scalar(db, "select follow_ups_stopped_at is null from customers where id = %s::uuid", acc2) is True
+
+
+def test_stop_with_other_chat_followup_id_stops_nothing(db, bot):
+    c1 = db.customer_by_telegram_id(CAFE)
+    c2 = db.customer_by_telegram_id(CAFE2)
+    db.conversation_id(c1.id, CHAT)
+    db.conversation_id(c2.id, CHAT2)
+    store.insert_follow_up(db, c1.id, None, "reminder")
+    app = fake_app()
+    assert run(main.process_follow_ups(app, db, BIZ_SETTINGS, now=BIZ_NOW)) == 1
+    callback_data = app.bot.calls[0]["reply_markup"].inline_keyboard[0][0].callback_data
+
+    stop_handler = main.build_app("000000:TEST_TOKEN", bot).handlers[0][-1]
+    query = SimpleNamespace(
+        data=callback_data,
+        answer=AsyncMock(),
+        edit_message_reply_markup=AsyncMock(),
+        message=SimpleNamespace(chat_id=CHAT2, reply_text=AsyncMock(), reply_document=AsyncMock()),
+    )
+    update = SimpleNamespace(effective_user=SimpleNamespace(id=CAFE2), callback_query=query)
+    run(stop_handler.callback(update, None))
+
+    query.message.reply_text.assert_not_awaited()
+    assert scalar(db, "select follow_ups_stopped_at is null from customers where id = %s::uuid", c1.id) is True
+    assert scalar(db, "select follow_ups_stopped_at is null from customers where id = %s::uuid", c2.id) is True
