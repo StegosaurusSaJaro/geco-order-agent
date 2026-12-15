@@ -17,7 +17,7 @@ from telegram import (
 from telegram.error import TelegramError
 from telegram.ext import Application, CallbackQueryHandler, ContextTypes, MessageHandler, filters
 
-from geco_bot import learning, onboarding, orders
+from geco_bot import answers, learning, onboarding, orders
 from geco_bot.config import Settings, load_settings
 from geco_bot.db import Customer, Database
 from geco_bot.reader import Reader, check_lines
@@ -90,8 +90,27 @@ class OrderBot:
         history: list[dict],
         draft: dict | None,
     ) -> Reply:
-        reading = await self.reader.read(text, history, draft=draft, known_words=self.db.known_words(customer.id))
-        reply = self.compose(customer, conversation_id, reading, draft=draft, message_id=inbound_id)
+        try:
+            knowledge_entries = self.db.search_knowledge(text)
+        except Exception:
+            log.exception("Knowledge search failed")
+            knowledge_entries = []
+        reading = await self.reader.read(
+            text,
+            history,
+            draft=draft,
+            known_words=self.db.known_words(customer.id),
+            knowledge_entries=knowledge_entries,
+        )
+        reply = self.compose(
+            customer,
+            conversation_id,
+            reading,
+            draft=draft,
+            message_id=inbound_id,
+            question_text=text,
+            knowledge_entries=knowledge_entries,
+        )
         self._record_reply(conversation_id, inbound_id, reply)
         return reply
 
@@ -229,25 +248,55 @@ class OrderBot:
         source: str = "text",
         draft: dict | None = None,
         message_id: str | None = None,
+        question_text: str = "",
+        knowledge_entries: list[dict] | None = None,
     ) -> Reply:
         if reading is None:
             return Reply(READ_FAILED)
         facts = orders.reply_facts(self.db.price_and_stock(customer.tier_id, orders.placeholder_skus(reading.reply)))
         said = orders.fill_placeholders(reading.reply, facts).replace(learning.NUL, "").strip()
+        outcome = answers.resolve_answer(
+            self.db,
+            self.reader.catalog_by_sku,
+            conversation_id,
+            question_text,
+            reading,
+            knowledge_entries,
+        )
+        extra_follow_ups: list[Reply] = []
+        resolved_answer = False
+        has_draft = bool(draft and draft.get("lines"))
+        if outcome.unclear_products:
+            said = ""
+            unclear_markup = fact_buttons(outcome.fact_name, outcome.unclear_products)
+            if (
+                reading.intent != "order"
+                and not reading.edit_draft
+                and reading.intent != "price-list"
+                and not (reading.intent in (*DRAFT_REMINDER_INTENTS, "follow-up") and has_draft)
+            ):
+                return Reply(outcome.text, reply_markup=unclear_markup)
+            extra_follow_ups.append(Reply(outcome.text, reply_markup=unclear_markup))
+        elif outcome.text is not None:
+            said = outcome.text
+            resolved_answer = True
         if reading.intent == "price-list":
-            return Reply(join(said, orders.price_list_text(self.db.price_list(customer.tier_id))))
-        if reading.intent == "follow-up" and not reading.edit_draft and draft and draft.get("lines"):
+            return Reply(
+                join(said, orders.price_list_text(self.db.price_list(customer.tier_id))),
+                follow_ups=extra_follow_ups,
+            )
+        if reading.intent == "follow-up" and not reading.edit_draft and has_draft:
             body, order_id, token = self._render_draft(customer, draft)
-            return Reply(join(said, body), order_id, draft_token=token)
+            return Reply(join(said, body), order_id, draft_token=token, follow_ups=extra_follow_ups)
         if reading.intent in DRAFT_REMINDER_INTENTS and not reading.edit_draft and draft and draft.get("lines"):
             body, order_id, token = self._render_draft(customer, draft, heading=OPEN_DRAFT_REMINDER)
             if order_id is None:
                 body = join(f"{OPEN_DRAFT_REMINDER}:", body)
-            return Reply(join(said, body), order_id, draft_token=token)
+            return Reply(join(said, body), order_id, draft_token=token, follow_ups=extra_follow_ups)
         if reading.intent != "order" and not reading.edit_draft:
             return Reply(said)
         kept, dropped, refused, unknown = sort_lines(reading.lines, self.reader.catalog_by_sku)
-        if refused:
+        if refused and not resolved_answer:
             said = ""
         refused_edit = bool(refused and reading.edit_draft and draft and draft.get("lines"))
         if refused_edit:
@@ -269,7 +318,7 @@ class OrderBot:
                     orders.not_included_text(words),
                     orders.dropped_text(dropped) if dropped else "",
                 ),
-                follow_ups=self._questions(rows),
+                follow_ups=[*self._questions(rows), *extra_follow_ups],
             )
         saved = None
         if reading.edit_draft and draft:
@@ -279,7 +328,13 @@ class OrderBot:
         if saved == "stale":
             latest = self.db.open_draft(customer.id, conversation_id)
             body, order_id, token = self._render_draft(customer, latest, heading=STALE_DRAFT_REPLY)
-            return Reply(join(body, STALE_EDIT_NOT_SAVED), order_id, draft_token=token)
+            answer_text = said if resolved_answer else ""
+            return Reply(
+                join(answer_text, body, STALE_EDIT_NOT_SAVED),
+                order_id,
+                draft_token=token,
+                follow_ups=extra_follow_ups,
+            )
         if saved == "updated":
             order_id = draft["id"]
         else:
@@ -307,7 +362,7 @@ class OrderBot:
             ),
             order_id,
             draft_token=orders.draft_token(lines),
-            follow_ups=self._questions(rows),
+            follow_ups=[*self._questions(rows), *extra_follow_ups],
         )
 
     async def on_contact(
@@ -355,6 +410,8 @@ class OrderBot:
         customer = self.db.customer_by_telegram_id(user_id)
         if action == learning.WORD_CALLBACK:
             return self._on_word_choice(customer, chat_id, order_id, token)
+        if action == answers.FACT_CALLBACK:
+            return self._on_fact_choice(customer, chat_id, order_id, token)
         if customer is None:
             return Reply(UNKNOWN_SENDER)
         conversation_id = self.db.conversation_id(customer.id, chat_id)
@@ -444,6 +501,41 @@ class OrderBot:
             self.db.link_messages(order_id, [pressed_id, reply_id])
         return Reply(text, order_id, draft_token=token)
 
+    def _on_fact_choice(self, customer, chat_id: int, fact_name: str, choice: str | None) -> Reply | None:
+        if customer is None or fact_name not in answers.FOOD_SAFETY_FACTS or choice is None:
+            return None
+        if choice != learning.NONE_CHOICE and choice not in self.reader.catalog_by_sku:
+            return None
+        conversation_id = self.db.existing_conversation_id(customer.id, chat_id)
+        if conversation_id is None:
+            return None
+        self.db.save_message(conversation_id, "in", "customer", "button", answers.FACT_CALLBACK)
+        if choice == learning.NONE_CHOICE:
+            text = answers.UNKNOWN_FACT_REPLY
+            self.db.open_question(
+                conversation_id,
+                "",
+                "product_fact",
+                sku=None,
+                fact=fact_name,
+                food_safety=True,
+            )
+        else:
+            product = self.reader.catalog_by_sku[choice]
+            value = self.db.product_fact(choice, fact_name)
+            text = answers.fact_reply(product["name"], fact_name, value)
+            if value not in ("yes", "no"):
+                self.db.open_question(
+                    conversation_id,
+                    "",
+                    "product_fact",
+                    sku=choice,
+                    fact=fact_name,
+                    food_safety=True,
+                )
+        self.db.save_message(conversation_id, "out", "bot", "text", text)
+        return Reply(text)
+
     async def on_file(
         self,
         user_id: int,
@@ -530,16 +622,21 @@ def sort_lines(lines, catalog_by_sku: dict[str, dict]) -> tuple[list[dict], list
     return kept, dropped, refused, unknown
 
 
-def choice_buttons(log_id: int, products: list[dict]) -> InlineKeyboardMarkup:
+def _product_choice_markup(products: list[dict], callback_fn) -> InlineKeyboardMarkup:
     rows = [
-        [InlineKeyboardButton(
-            f"{p['name']} ({p['unit_name']})", callback_data=learning.choice_data(log_id, p["sku"])
-        )]
+        [InlineKeyboardButton(f"{p['name']} ({p['unit_name']})", callback_data=callback_fn(p["sku"]))]
         for p in products
     ]
-    none_data = learning.choice_data(log_id, learning.NONE_CHOICE)
-    rows.append([InlineKeyboardButton(learning.NONE_LABEL, callback_data=none_data)])
+    rows.append([InlineKeyboardButton(learning.NONE_LABEL, callback_data=callback_fn(learning.NONE_CHOICE))])
     return InlineKeyboardMarkup(rows)
+
+
+def choice_buttons(log_id: int, products: list[dict]) -> InlineKeyboardMarkup:
+    return _product_choice_markup(products, lambda choice: learning.choice_data(log_id, choice))
+
+
+def fact_buttons(fact_name: str, products: list[dict]) -> InlineKeyboardMarkup:
+    return _product_choice_markup(products, lambda choice: f"{answers.FACT_CALLBACK}:{fact_name}:{choice}")
 
 
 def join(*parts: str) -> str:
@@ -837,6 +934,7 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0) -> Applicati
     app.add_handler(CallbackQueryHandler(button_handler, pattern=r"^(confirm|cancel|receipt):"))
     app.add_handler(CallbackQueryHandler(signup_handler, pattern=r"^signup:(submit|restart)$"))
     app.add_handler(CallbackQueryHandler(button_handler, pattern=f"^{learning.WORD_CALLBACK}:"))
+    app.add_handler(CallbackQueryHandler(button_handler, pattern=f"^{answers.FACT_CALLBACK}:"))
     app.add_handler(MessageHandler((filters.Document.ALL | filters.PHOTO) & not_edited, file_handler))
     return app
 
