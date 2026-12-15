@@ -334,11 +334,12 @@ def point_to_button(button: str | None) -> tuple[str, dict]:
     return reply, {**empty_advice_view(), "key": "point_to_button"}
 
 
-def ask_what_meant(question: str | None) -> tuple[str, dict]:
-    cleaned = question.strip() if question else ""
-    if cleaned:
-        return f"Advice only (no work started): {cleaned[:200]}", {**empty_advice_view(), "key": "ask_what_meant"}
-    return "Advice only (no work started): What did you mean? Please clarify your question.", {**empty_advice_view(), "key": "ask_what_meant"}
+def ask_what_meant(question: str | None = None) -> tuple[str, dict]:
+    questions = "; ".join(SUGGESTED_QUESTIONS.values())
+    return (
+        f"Advice only (no work started): What did you mean? Try asking: {questions}",
+        {**empty_advice_view(), "key": "ask_what_meant"},
+    )
 
 
 def cannot_help() -> tuple[str, dict]:

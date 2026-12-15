@@ -289,37 +289,36 @@ def test_failed_check_goes_back_once(db, monkeypatch):
     def fake_ops_recover(agent_name, model, instruction, prompt, schema):
         ops_prompts.append(prompt)
         if len(ops_prompts) == 1:
-            return agents.OperationsOutput(
+            return context.ChatDecision(
+                answer="prepare",
                 items=[agents.OperationsPlanItem(task="restock:INVENTED-SKU", reason="made up")],
-                summary="bad",
             )
-        return agents.OperationsOutput(
+        return context.ChatDecision(
+            answer="prepare",
             items=[agents.OperationsPlanItem(task="restock:DRY-CRM-1L", reason="low stock")],
-            summary="valid",
         )
 
     monkeypatch.setattr(agents, "invoke_llm", fake_ops_recover)
-    inputs = store.load_team_inputs(db, AS_OF)
-    fixed_plan, fixed_omitted = runner._build_plan(inputs, AS_OF)
-    recovered_plan, _ = runner._select_operations_plan(db, AS_OF, fixed_plan, fixed_omitted, goal={"staff_text": "What should we prepare for?"})
+    _, recovered_result = _ask_and_handle(db)
     assert len(ops_prompts) == 2
     assert ops_prompts[1] != ops_prompts[0]
-    assert {i["task"] for i in recovered_plan["items"]} == {"restock:DRY-CRM-1L"}
+    assert "Previous check failed:" in ops_prompts[1]
+    assert {i["task"] for i in recovered_result["reply_view"]["items"]} == {"restock:DRY-CRM-1L"}
 
     ops_calls_fail = 0
 
     def fake_ops_always_bad(agent_name, model, instruction, prompt, schema):
         nonlocal ops_calls_fail
         ops_calls_fail += 1
-        return agents.OperationsOutput(
+        return context.ChatDecision(
+            answer="prepare",
             items=[agents.OperationsPlanItem(task="restock:INVENTED-SKU", reason="still made up")],
-            summary="bad",
         )
 
     monkeypatch.setattr(agents, "invoke_llm", fake_ops_always_bad)
-    fallback_plan, _ = runner._select_operations_plan(db, AS_OF, fixed_plan, fixed_omitted, goal={"staff_text": "What should we prepare for?"})
+    _, fallback_result = _ask_and_handle(db)
     assert ops_calls_fail == 2
-    assert len(fallback_plan["items"]) == len(EXPECTED_ORDERS) + len(EXPECTED_FOLLOW_UPS)
+    assert len(fallback_result["reply_view"]["items"]) == len(EXPECTED_ORDERS) + len(EXPECTED_FOLLOW_UPS)
 
     def fake_invoke_down(agent_name, model, instruction, prompt, schema):
         raise RuntimeError("model down")
@@ -601,16 +600,16 @@ def test_operations_plan_cap_prompt_limit_note_and_empty_rejection(db, monkeypat
     assert offered_counts == [runner.MAX_PLAN_ITEMS]
     assert "more left out; limit 20" in chosen["reply"]
 
-    empty_calls = 0
+    empty_prompts: list[str] = []
 
     def fake_empty(agent_name, model, instruction, prompt, schema):
-        nonlocal empty_calls
-        empty_calls += 1
+        empty_prompts.append(prompt)
         return context.ChatDecision(answer="prepare", items=[])
 
     monkeypatch.setattr(agents, "invoke_llm", fake_empty)
     _, fallback = _ask_and_handle(db)
-    assert empty_calls == 1
+    assert len(empty_prompts) == 2
+    assert "Previous check failed: Must select at least one item when items are needed" in empty_prompts[1]
     assert len(fallback["reply_view"]["items"]) == runner.MAX_PLAN_ITEMS
     assert "more left out; limit 20" in fallback["reply"]
 
