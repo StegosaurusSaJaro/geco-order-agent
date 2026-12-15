@@ -3,7 +3,9 @@ import contextlib
 import io
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime
 from decimal import Decimal
 
 from telegram import (
@@ -70,6 +72,11 @@ class OrderBot:
         flood_window_seconds: int = 60,
         screen_rules: dict | None = None,
         repeat_max_messages: int | None = None,
+        business_days: tuple[int, ...] = Settings.business_days,
+        business_start_hour: int = Settings.business_start_hour,
+        business_end_hour: int = Settings.business_end_hour,
+        business_timezone: str = Settings.business_timezone,
+        now_fn: Callable[[], datetime] | None = None,
     ):
         self.db = db
         self.reader = reader
@@ -80,6 +87,11 @@ class OrderBot:
         self.flood_window_seconds = flood_window_seconds
         self.screen_rules = screen_rules if screen_rules is not None else load_rules()
         self.repeat_max_messages = Settings.REPEAT_MAX_MESSAGES if repeat_max_messages is None else repeat_max_messages
+        self.business_days = business_days
+        self.business_start_hour = business_start_hour
+        self.business_end_hour = business_end_hour
+        self.business_timezone = business_timezone
+        self.now_fn = now_fn
 
     async def _reply_to_text(
         self,
@@ -262,7 +274,13 @@ class OrderBot:
             question_text,
             reading,
             knowledge_entries,
+            now=self.now_fn() if self.now_fn else None,
+            business_days=self.business_days,
+            business_start_hour=self.business_start_hour,
+            business_end_hour=self.business_end_hour,
+            business_timezone=self.business_timezone,
         )
+        question_with_lines = reading.intent == "question" and bool(reading.lines)
         extra_follow_ups: list[Reply] = []
         resolved_answer = False
         has_draft = bool(draft and draft.get("lines"))
@@ -273,6 +291,7 @@ class OrderBot:
                 reading.intent != "order"
                 and not reading.edit_draft
                 and reading.intent != "price-list"
+                and not question_with_lines
                 and not (reading.intent in (*DRAFT_REMINDER_INTENTS, "follow-up") and has_draft)
             ):
                 return Reply(outcome.text, reply_markup=unclear_markup)
@@ -288,12 +307,17 @@ class OrderBot:
         if reading.intent == "follow-up" and not reading.edit_draft and has_draft:
             body, order_id, token = self._render_draft(customer, draft)
             return Reply(join(said, body), order_id, draft_token=token, follow_ups=extra_follow_ups)
-        if reading.intent in DRAFT_REMINDER_INTENTS and not reading.edit_draft and draft and draft.get("lines"):
+        if (
+            reading.intent in DRAFT_REMINDER_INTENTS
+            and not reading.edit_draft
+            and not question_with_lines
+            and has_draft
+        ):
             body, order_id, token = self._render_draft(customer, draft, heading=OPEN_DRAFT_REMINDER)
             if order_id is None:
                 body = join(f"{OPEN_DRAFT_REMINDER}:", body)
             return Reply(join(said, body), order_id, draft_token=token, follow_ups=extra_follow_ups)
-        if reading.intent != "order" and not reading.edit_draft:
+        if reading.intent != "order" and not reading.edit_draft and not question_with_lines:
             return Reply(said)
         kept, dropped, refused, unknown = sort_lines(reading.lines, self.reader.catalog_by_sku)
         if refused and not resolved_answer:
@@ -591,6 +615,7 @@ class OrderBot:
             source=source,
             draft=draft,
             message_id=inbound_id,
+            question_text=caption or "",
         )
         self._record_reply(conversation_id, inbound_id, reply)
         return reply
@@ -765,6 +790,48 @@ async def process_reject_notices(app: Application, db: Database) -> int:
     return sent
 
 
+async def process_answers(app: Application, db: Database) -> int:
+    sent = 0
+    failed: list[str] = []
+    catalog_by_sku: dict[str, dict] | None = None
+    try:
+        while (item := db.claim_due_answer()) is not None:
+            try:
+                product_name = None
+                if item.get("sku") and item.get("fact"):
+                    if catalog_by_sku is None:
+                        catalog_by_sku = {p["sku"]: p for p in db.catalog()}
+                    product = catalog_by_sku.get(item["sku"])
+                    if product is not None:
+                        product_name = product["name"]
+                text = answers.format_staff_answer(
+                    item["answer"],
+                    product_name=product_name,
+                    fact=item.get("fact"),
+                )
+                if item["telegram_chat_id"] > 0:
+                    await app.bot.send_message(chat_id=item["telegram_chat_id"], text=text)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                if db.record_answer_send_failure(item["id"]):
+                    log.exception("Failed to send answer for question %s; will retry once", item["id"])
+                    failed.append(item["id"])
+                else:
+                    log.exception("Failed to send answer for question %s a second time; not retrying", item["id"])
+                continue
+            db.clear_answer_send_failure(item["id"])
+            sent += 1
+            try:
+                db.save_message(item["conversation_id"], "out", "bot", "text", text)
+            except Exception:
+                log.exception("Failed to save answer message for question %s", item["id"])
+    finally:
+        for failed_id in failed:
+            db.clear_answer_sent(failed_id)
+    return sent
+
+
 def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0) -> Application:
     async def text_handler(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         msg = update.effective_message
@@ -912,6 +979,12 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0) -> Applicati
             except Exception:
                 log.exception("Reject notice poll failed")
             try:
+                await process_answers(application, bot.db)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("Answer poll failed")
+            try:
                 bot.db.delete_stale_words(learning.WORD_LOG_RETENTION_DAYS)
             except Exception:
                 log.exception("Word log clean-up failed")
@@ -956,6 +1029,10 @@ def main():
             settings.FLOOD_MAX_MESSAGES,
             settings.FLOOD_WINDOW_SECONDS,
             repeat_max_messages=settings.REPEAT_MAX_MESSAGES,
+            business_days=settings.business_days,
+            business_start_hour=settings.business_start_hour,
+            business_end_hour=settings.business_end_hour,
+            business_timezone=settings.business_timezone,
         ),
         poll_seconds=settings.poll_seconds,
     ).run_polling()
