@@ -261,7 +261,7 @@ def answer_prepare(plan_view: dict, omitted: int = 0) -> tuple[str, dict]:
             reply += f" ({omitted} more left out; limit {MAX_PLAN_ITEMS})."
     else:
         reply = "Advice only (no work started): nothing needed right now."
-    return reply, plan_view
+    return reply, {**plan_view, "key": "prepare"}
 
 
 def answer_progress(db: Database) -> tuple[str, dict]:
@@ -331,21 +331,21 @@ def point_to_button(button: str | None) -> tuple[str, dict]:
         reply = f"Advice only (no work started): Please use the {button} button on the dashboard to do that."
     else:
         reply = "Advice only (no work started): Please use the Do all, Approve, or Reject buttons on the dashboard to do that."
-    return reply, empty_advice_view()
+    return reply, {**empty_advice_view(), "key": "point_to_button"}
 
 
 def ask_what_meant(question: str | None) -> tuple[str, dict]:
     cleaned = question.strip() if question else ""
     if cleaned:
-        return f"Advice only (no work started): {cleaned[:200]}", empty_advice_view()
-    return "Advice only (no work started): What did you mean? Please clarify your question.", empty_advice_view()
+        return f"Advice only (no work started): {cleaned[:200]}", {**empty_advice_view(), "key": "ask_what_meant"}
+    return "Advice only (no work started): What did you mean? Please clarify your question.", {**empty_advice_view(), "key": "ask_what_meant"}
 
 
 def cannot_help() -> tuple[str, dict]:
     questions = "; ".join(SUGGESTED_QUESTIONS.values())
     return (
         f"Advice only (no work started): I cannot help with that. Try asking: {questions}",
-        empty_advice_view(),
+        {**empty_advice_view(), "key": "cannot_help"},
     )
 
 
@@ -353,5 +353,5 @@ def ai_failure_reply() -> tuple[str, dict]:
     questions = "; ".join(SUGGESTED_QUESTIONS.values())
     return (
         f"Advice only (no work started): Could not read that right now. Try asking: {questions}",
-        empty_advice_view(),
+        {**empty_advice_view(), "key": "ai_failure_reply"},
     )

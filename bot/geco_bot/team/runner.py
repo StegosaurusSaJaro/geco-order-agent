@@ -1,5 +1,5 @@
 from datetime import date, datetime
-from typing import Literal, TypedDict
+from typing import Literal, NotRequired, TypedDict
 
 from geco_bot.db import Database
 from geco_bot.team import agents, answers, calc, context, store
@@ -26,6 +26,7 @@ class ReplyView(TypedDict):
     items: list[PlanItemView]
     missed_work: list[dict[str, str]]
     refused_items: list[str]
+    key: NotRequired[str]
 
 
 def _default_as_of(as_of: date | None) -> date:
@@ -149,6 +150,8 @@ def handle_goal(db: Database, goal_id: int, as_of: date | None = None) -> dict:
             if key == "prepare":
                 fixed_plan, fixed_omitted = _build_plan(inputs, effective_date)
                 reply, reply_view = answers.answer_question(db, key, effective_date, inputs=inputs, plan_view=fixed_plan, omitted=fixed_omitted)
+            elif key == "why_amount":
+                reply, reply_view = answers.answer_question(db, key, effective_date, inputs=inputs, staff_text=goal.get("staff_text") or "")
             else:
                 reply, reply_view = answers.answer_question(db, key, effective_date, inputs=inputs)
         else:

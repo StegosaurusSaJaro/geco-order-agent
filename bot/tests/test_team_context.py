@@ -232,3 +232,65 @@ def test_prepare_keeps_do_all_working(db, monkeypatch):
         job = conn.execute("select agent, task from jobs where id = %s", (goal_result["job_ids"][0],)).fetchone()
     assert job["agent"] == "restock"
     assert job["task"] == "restock:DRY-CRM-1L"
+
+
+def test_typed_non_plan_reply_keeps_plan_for_do_all(db, monkeypatch):
+    _seed_prototype(db)
+
+    def fake_prepare(agent_name, model, instruction, prompt, schema):
+        return context.ChatDecision(
+            answer="prepare",
+            items=[agents.OperationsPlanItem(task="restock:DRY-CRM-1L", reason="low stock")],
+        )
+
+    monkeypatch.setattr(agents, "invoke_llm", fake_prepare)
+    prepare_id = staff_call(db, "select create_goal('question', %s)", "what should we prepare for")
+    prepare_result = runner.handle_goal(db, prepare_id, AS_OF)
+    assert prepare_result["reply_view"]["key"] == "prepare"
+
+    crm_item = next(
+        item["item"]
+        for item in prepare_result["reply_view"]["items"]
+        if item["agent"] == "restock" and item["target"] == "DRY-CRM-1L"
+    )
+
+    def fake_button(agent_name, model, instruction, prompt, schema):
+        return context.ChatDecision(answer="point_to_button", button="Approve")
+
+    monkeypatch.setattr(agents, "invoke_llm", fake_button)
+    button_id = staff_call(db, "select create_goal('question', %s)", "approve it")
+    button_result = runner.handle_goal(db, button_id, AS_OF)
+    assert button_result["reply_view"]["key"] == "point_to_button"
+
+    def fake_fail(agent_name, model, instruction, prompt, schema):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(agents, "invoke_llm", fake_fail)
+    fail_id = staff_call(db, "select create_goal('question', %s)", "what is going on?")
+    fail_result = runner.handle_goal(db, fail_id, AS_OF)
+    assert fail_result["reply_view"]["key"] == "ai_failure_reply"
+
+    goal_id = staff_call(db, "select create_goal('goal', %s, null, %s::text[])", "Do all", [crm_item])
+    goal_result = runner.handle_goal(db, goal_id, AS_OF)
+
+    assert goal_result["reply_view"]["advice_only"] is False
+    assert len(goal_result["job_ids"]) == 1
+    with db.pool.connection() as conn:
+        job = conn.execute("select agent, task from jobs where id = %s", (goal_result["job_ids"][0],)).fetchone()
+    assert job["agent"] == "restock"
+    assert job["task"] == "restock:DRY-CRM-1L"
+
+
+def test_suggested_why_amount_reads_staff_text(db):
+    _seed_prototype(db)
+    suggested = answers.SUGGESTED_QUESTIONS["why_amount"]
+    goal_id = staff_call(db, "select create_goal('question', %s, %s)", "Why this many Whipping Cream?", suggested)
+    result = runner.handle_goal(db, goal_id, AS_OF)
+
+    reply = result["reply"]
+    assert "Whipping Cream" in reply or "DRY-CRM-1L" in reply
+    assert "30" in reply
+    assert "10" in reply
+    assert "6" in reply
+    assert "2" in reply
+    assert result["reply_view"]["key"] == "why_amount"
