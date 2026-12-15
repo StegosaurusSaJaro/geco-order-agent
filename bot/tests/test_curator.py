@@ -1,5 +1,7 @@
 import asyncio
+from datetime import datetime, timedelta
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 from conftest import scalar
 from geco_bot import curator, main
@@ -74,7 +76,7 @@ def test_price_answer_not_saved(db):
 
 
 def test_saved_text_equals_staff_answer(db):
-    staff_answer = "We deliver Monday to Saturday."
+    staff_answer = "We deliver  Monday to Saturday.\n\t9am to 5pm 🚚 — café & Niño."
     _, qid = insert_answered_question(db, "When do you deliver?", staff_answer)
 
     async def fake_ai(prompt: str, model: str) -> dict:
@@ -92,14 +94,18 @@ def test_saved_text_equals_staff_answer(db):
     assert sent == 1
     with db.pool.connection() as conn:
         row = conn.execute(
-            "select topic, answer, wordings, audience, source, status from knowledge_entries where source = %s",
+            "select topic, answer, wordings, audience, source, status, check_again_on, approved_by"
+            " from knowledge_entries where source = %s",
             (f"staff_answer:{qid}",),
         ).fetchone()
+    expected_check_again = datetime.now(ZoneInfo(curator.TIMEZONE)).date() + timedelta(days=curator.CHECK_AGAIN_DAYS)
     assert row is not None
     assert row["answer"] == staff_answer
     assert row["topic"] == "delivery"
     assert row["audience"] == "buyers"
     assert row["status"] == "approved"
+    assert row["approved_by"] is None
+    assert row["check_again_on"] == expected_check_again
     assert set(row["wordings"].splitlines()) == {"Delivery schedule", "When do you deliver?"}
 
 
@@ -140,9 +146,15 @@ def test_food_safety_saved_unconfirmed(db):
         "Kept at 2C to 4C.",
         food_safety=True,
     )
-    _, qid_word = insert_answered_question(
+    _, qid_q_word = insert_answered_question(
         db,
-        "Are peanuts kept separate?",
+        "Is this safe for my allergic child?",
+        "Yes, it is safe.",
+        food_safety=False,
+    )
+    _, qid_a_word = insert_answered_question(
+        db,
+        "How is this stored?",
         "All allergen items are stored in sealed bins.",
         food_safety=False,
     )
@@ -150,7 +162,7 @@ def test_food_safety_saved_unconfirmed(db):
     async def fake_ai(prompt: str, model: str) -> dict:
         return {
             "topic": "storage",
-            "wordings": ["Chilled handling", "Peanut storage"],
+            "wordings": ["Chilled handling", "Allergy safety", "Item storage"],
             "conflicts_with": [],
             "one_buyer": False,
             "food_safety": False,
@@ -158,10 +170,21 @@ def test_food_safety_saved_unconfirmed(db):
 
     sent = run(main.process_answers(fake_app(), db, ai_fn=fake_ai))
 
-    assert sent == 2
-    assert scalar(db, "select status from knowledge_entries where source = %s", f"staff_answer:{qid_flag}") == "unconfirmed"
-    assert scalar(db, "select status from knowledge_entries where source = %s", f"staff_answer:{qid_word}") == "unconfirmed"
-    assert db.search_knowledge("peanuts kept separate") == []
+    assert sent == 3
+    expected_check_again = datetime.now(ZoneInfo(curator.TIMEZONE)).date() + timedelta(
+        days=curator.FOOD_SAFETY_CHECK_AGAIN_DAYS
+    )
+    for qid in (qid_flag, qid_q_word, qid_a_word):
+        with db.pool.connection() as conn:
+            row = conn.execute(
+                "select status, check_again_on, approved_by from knowledge_entries where source = %s",
+                (f"staff_answer:{qid}",),
+            ).fetchone()
+        assert row["status"] == "unconfirmed"
+        assert row["approved_by"] is None
+        assert row["check_again_on"] == expected_check_again
+    assert db.search_knowledge("allergic child") == []
+    assert db.search_knowledge("sealed bins") == []
 
 
 def test_ai_can_add_food_safety(db):
@@ -353,6 +376,28 @@ def test_wordings_screened(db):
     assert all(len(w) <= 120 for w in wordings)
     assert all("₱150" not in w and "10% off" not in w and "20 left" not in w for w in wordings)
 
+    _, qid_below_cap = insert_answered_question(
+        db,
+        "When is cutoff?",
+        "Orders before 4:00 PM ship next day.",
+    )
+
+    async def small_ai(prompt: str, model: str) -> dict:
+        return {
+            "topic": "delivery",
+            "wordings": ["Cutoff time", "cutoff time", "", "   ", "Order cutoff"],
+            "conflicts_with": [],
+            "one_buyer": False,
+            "food_safety": False,
+        }
+
+    sent2 = run(main.process_answers(fake_app(), db, ai_fn=small_ai))
+    assert sent2 == 1
+    small_wordings = scalar(
+        db, "select wordings from knowledge_entries where source = %s", f"staff_answer:{qid_below_cap}"
+    ).splitlines()
+    assert small_wordings == ["When is cutoff?", "Cutoff time", "Order cutoff"]
+
 
 def test_curated_once(db):
     _, qid = insert_answered_question(
@@ -443,3 +488,173 @@ def test_approved_answer_found_by_search(db):
     assert sent == 1
     results = db.search_knowledge("warehouse pickup hours")
     assert any(r["answer"] == staff_answer for r in results)
+
+
+def test_title_truncated_to_120_chars(db):
+    long_question = "When do you deliver " + ("a" * 110) + "?"
+    _, qid = insert_answered_question(db, long_question, "We deliver Monday to Saturday.")
+
+    async def fake_ai(prompt: str, model: str) -> dict:
+        return {
+            "topic": "delivery",
+            "wordings": ["Delivery schedule"],
+            "conflicts_with": [],
+            "one_buyer": False,
+            "food_safety": False,
+        }
+
+    sent = run(main.process_answers(fake_app(), db, ai_fn=fake_ai))
+    assert sent == 1
+    title = scalar(db, "select title from knowledge_entries where source = %s", f"staff_answer:{qid}")
+    assert len(title) == 120
+    assert title == long_question[:120]
+
+
+def test_screen_new_price_forms():
+    for text in (
+        "Delivery fee is P250.",
+        "Total is P 1,200 per case.",
+        "Price is 1200php.",
+        "Delivery is 250 piso lang po.",
+    ):
+        assert curator.screen_answer(text) is not None
+
+
+def test_screen_new_stock_and_discount_forms():
+    for text in (
+        "We still have 12 in stock.",
+        "5 na lang po ang natitira, 5 na lang po.",
+        "20 percent off for orders over a case.",
+        "Half price this Friday.",
+        "Get 10% less today.",
+    ):
+        assert curator.screen_answer(text) is not None
+
+
+def test_question_screened_for_price(db):
+    _, qid = insert_answered_question(db, "Can you do P250 each for 10kg rice?", "Yes, that works.")
+    calls = 0
+
+    async def fake_ai(prompt: str, model: str) -> dict:
+        nonlocal calls
+        calls += 1
+        return {
+            "topic": "pricing",
+            "wordings": ["Rice price"],
+            "conflicts_with": [],
+            "one_buyer": False,
+            "food_safety": False,
+        }
+
+    sent = run(main.process_answers(fake_app(), db, ai_fn=fake_ai))
+    assert sent == 1
+    assert calls == 0
+    assert scalar(db, "select count(*) from knowledge_entries where source = %s", f"staff_answer:{qid}") == 0
+
+
+def test_food_safety_inflections():
+    for text in (
+        "Is it safe for my allergic child?",
+        "When does it expire?",
+        "When does this batch expires?",
+        "Those are expired already?",
+    ):
+        assert curator.is_food_safety(text, "ok") is True
+
+
+def test_min_order_not_refused_and_approved(db):
+    for text in (
+        "Minimum order is 5 packs.",
+        "Minimum order is 10 pcs.",
+        "Minimum of 3 boxes per order.",
+    ):
+        assert curator.screen_answer(text) is None
+
+    _, qid = insert_answered_question(db, "What is the minimum order?", "Minimum order is 5 packs.")
+
+    async def fake_ai(prompt: str, model: str) -> dict:
+        return {
+            "topic": "ordering",
+            "wordings": ["Minimum order"],
+            "conflicts_with": [],
+            "one_buyer": False,
+            "food_safety": False,
+        }
+
+    sent = run(main.process_answers(fake_app(), db, ai_fn=fake_ai))
+    assert sent == 1
+    assert scalar(db, "select status from knowledge_entries where source = %s", f"staff_answer:{qid}") == "approved"
+
+
+def test_unclassified_number_saved_unconfirmed(db):
+    _, qid = insert_answered_question(db, "How many branches do you have?", "We have 42 branches.")
+
+    async def fake_ai(prompt: str, model: str) -> dict:
+        return {
+            "topic": "general",
+            "wordings": ["Branch count"],
+            "conflicts_with": [],
+            "one_buyer": False,
+            "food_safety": False,
+        }
+
+    sent = run(main.process_answers(fake_app(), db, ai_fn=fake_ai))
+    assert sent == 1
+    assert scalar(db, "select status from knowledge_entries where source = %s", f"staff_answer:{qid}") == "unconfirmed"
+
+
+def test_ai_wording_food_safety_holds_unconfirmed(db):
+    _, qid = insert_answered_question(db, "When do you deliver?", "We deliver Monday to Saturday.")
+
+    async def fake_ai(prompt: str, model: str) -> dict:
+        return {
+            "topic": "delivery",
+            "wordings": ["Is your pork halal?", "Do you have allergens?"],
+            "conflicts_with": [],
+            "one_buyer": False,
+            "food_safety": False,
+        }
+
+    sent = run(main.process_answers(fake_app(), db, ai_fn=fake_ai))
+    assert sent == 1
+    expected_check_again = datetime.now(ZoneInfo(curator.TIMEZONE)).date() + timedelta(
+        days=curator.FOOD_SAFETY_CHECK_AGAIN_DAYS
+    )
+    with db.pool.connection() as conn:
+        row = conn.execute(
+            "select status, check_again_on from knowledge_entries where source = %s",
+            (f"staff_answer:{qid}",),
+        ).fetchone()
+    assert row["status"] == "unconfirmed"
+    assert row["check_again_on"] == expected_check_again
+
+
+def test_ai_topic_sanitized_and_fallback(db):
+    _, qid_nul = insert_answered_question(db, "Is it halal?", "Ask the supplier.")
+
+    async def nul_ai(prompt: str, model: str) -> dict:
+        return {
+            "topic": "deli\x00very",
+            "wordings": ["Halal status"],
+            "conflicts_with": [],
+            "one_buyer": False,
+            "food_safety": False,
+        }
+
+    assert run(main.process_answers(fake_app(), db, ai_fn=nul_ai)) == 1
+
+    _, qid_bad = insert_answered_question(db, "When do you deliver?", "We deliver Monday to Saturday.")
+
+    async def bad_ai(prompt: str, model: str) -> dict:
+        return {
+            "topic": "!!!",
+            "wordings": ["Delivery days"],
+            "conflicts_with": [],
+            "one_buyer": False,
+            "food_safety": False,
+        }
+
+    assert run(main.process_answers(fake_app(), db, ai_fn=bad_ai)) == 1
+    assert scalar(db, "select topic from knowledge_entries where source = %s", f"staff_answer:{qid_nul}") == "delivery"
+    assert scalar(db, "select topic from knowledge_entries where source = %s", f"staff_answer:{qid_bad}") == "general"
+    assert curator._sanitize_topic("Delivery / Shipping Policy Over 30 Chars!") == "delivery  shipping policy over"

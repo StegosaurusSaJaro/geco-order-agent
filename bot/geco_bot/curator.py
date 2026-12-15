@@ -20,6 +20,7 @@ CHECK_AGAIN_DAYS = 180
 FOOD_SAFETY_CHECK_AGAIN_DAYS = 90
 MAX_TITLE_LENGTH = 120
 MAX_WORDING_LENGTH = 120
+MAX_TOPIC_LENGTH = 30
 MAX_EXTRA_WORDINGS = 5
 TIMEZONE = "Asia/Manila"
 
@@ -45,27 +46,62 @@ FOOD_SAFETY_WORDS = frozenset(
 
 _FOOD_SAFETY_PATTERN = re.compile(
     r"\b(?:"
-    r"allergens?|allerg(?:y|ies)|gluten|nuts?|peanuts?|halal|pork|"
-    r"dairy|lactose|eggs?|soy|shellfish|expiry|expiration|shelf[\s-]+life"
+    r"allerg(?:en(?:s|ic)?|y|ies|ic)|gluten(?:-?free)?|(?:pea)?nuts?|halal|pork|"
+    r"dairy|lactose|eggs?|soya?|shellfish|expir(?:y|ation|e[ds]?|ing)|"
+    r"shelf[\s-]*life|best[\s-]+before"
     r")\b",
     re.IGNORECASE,
 )
 
 _PRICE_PATTERN = re.compile(
-    r"₱|\bphp(?:\s*\d|\b)|\bphp\d+\b|\bpesos?\b|\$\s*\d|\d\s*\$",
+    r"₱|\bphp(?:\s*\d|\b)|\d\s*php\b|\bp(?:e|i)sos?\b|\bp\s*\d|\$\s*\d|\d\s*\$",
     re.IGNORECASE,
 )
 
 _DISCOUNT_PATTERN = re.compile(
-    r"\d+\s*%\s*off\b|\bdiscounts?\b|\bpromos?\b|\bsale\s+price\b",
+    r"\d+\s*(?:%|percent)\s*(?:off|less)\b|\bhalf\s+price\b|\bbuy\s+\d+\s+get\s+\d+\b|\bdiscounts?\b|\bpromos?\b|\bsale\s+price\b",
+    re.IGNORECASE,
+)
+
+_MIN_ORDER_PATTERN = re.compile(
+    r"\bmin(?:imum)?(?:\s+order)?(?:\s+(?:is|of))?\s+\d+\s+"
+    r"(?:pcs?|pieces?|packs?|units?|boxes?|cases?|bags?|bottles?|cans?|jars?|cartons?|trays?|crates?|sacks?|tins?|tubs?|items?)\b",
     re.IGNORECASE,
 )
 
 _STOCK_PATTERN = re.compile(
-    r"\b\d+\s+(?:left|remaining|available)\b"
+    r"\b\d+\s+(?:left|remaining|available|in\s+stock|na\s+lang)\b"
+    r"|\bnatitira\b"
     r"|\b(?:in\s+)?stock\s*[:=]?\s*\d+\b"
     r"|\b\d+\s+(?:pcs?|pieces?|packs?|units?|boxes?|cases?|bags?|bottles?|cans?|jars?|cartons?|trays?|crates?|sacks?|tins?|tubs?|items?)\b",
     re.IGNORECASE,
+)
+
+_SAFE_NUMBER_PATTERNS = (
+    _MIN_ORDER_PATTERN,
+    re.compile(
+        r"\b\d{1,2}(?::\d{2})?\s*(?:to|-|–)\s*\d{1,2}(?::\d{2})?\s*(?:am|pm|a\.m\.|p\.m\.)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\b\d{1,2}(?::\d{2})?\s*(?:am|pm|a\.m\.|p\.m\.)\b", re.IGNORECASE),
+    re.compile(r"\b(?:[01]?\d|2[0-3]):[0-5]\d\b"),
+    re.compile(r"\b\d{4}-\d{1,2}-\d{1,2}\b"),
+    re.compile(r"\b\d{1,2}/\d{1,2}(?:/\d{2,4})?\b"),
+    re.compile(
+        r"\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+        r"\s+\d{1,2}(?:st|nd|rd|th)?(?:\s*,?\s*\d{4})?\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b\d{1,2}(?:st|nd|rd|th)?\s+(?:of\s+)?"
+        r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+        r"(?:\s*,?\s*\d{4})?\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b\d+(?:\s*(?:to|-|–)\s*\d+)?\s*(?:business\s+|working\s+)?(?:days?|weekdays?)\b",
+        re.IGNORECASE,
+    ),
 )
 
 _APP_NAME = "geco-bot"
@@ -96,9 +132,23 @@ def screen_answer(text: str) -> str | None:
         return "contains price or currency"
     if _DISCOUNT_PATTERN.search(text):
         return "contains discount or promo"
-    if _STOCK_PATTERN.search(text):
+    stock_text = _MIN_ORDER_PATTERN.sub(" ", text)
+    if _STOCK_PATTERN.search(stock_text):
         return "contains stock count"
     return None
+
+
+def _has_unclassified_number(text: str) -> bool:
+    stripped = text
+    for pattern in _SAFE_NUMBER_PATTERNS:
+        stripped = pattern.sub(" ", stripped)
+    return bool(re.search(r"\d", stripped))
+
+
+def _sanitize_topic(raw: str | None) -> str:
+    cleaned = re.sub(r"[^a-z0-9 _]", "", (raw or "").strip().lower())
+    cleaned = cleaned.strip()[:MAX_TOPIC_LENGTH].strip()
+    return cleaned or "general"
 
 
 def is_food_safety(
@@ -173,7 +223,7 @@ async def curate_answer(
     source = f"staff_answer:{item['id']}"
     if db.has_knowledge_source(source):
         return None
-    if screen_answer(item["answer"]) is not None:
+    if screen_answer(item["question"] or "") is not None or screen_answer(item["answer"] or "") is not None:
         return None
 
     matches = list(db.search_knowledge(item["question"]))[:3]
@@ -204,13 +254,13 @@ async def curate_answer(
         kept_conflicts = [cid for cid in output.conflicts_with if cid in shown_ids]
         ai_wordings = output.wordings
         ai_food_safety = output.food_safety
-        topic = (output.topic or "general").strip().lower() or "general"
+        topic = _sanitize_topic(output.topic)
 
-    q_wording = item["question"].strip()[:MAX_WORDING_LENGTH]
+    q_wording = item["question"].replace("\x00", "").strip()[:MAX_WORDING_LENGTH]
     seen: set[str] = {q_wording.casefold()} if q_wording else set()
     extra_wordings: list[str] = []
     for wording in ai_wordings:
-        cleaned = wording.strip()
+        cleaned = wording.replace("\x00", "").strip()
         if not cleaned or len(cleaned) > MAX_WORDING_LENGTH:
             continue
         if screen_answer(cleaned) is not None:
@@ -232,8 +282,10 @@ async def curate_answer(
             fact=item.get("fact"),
         )
         or ai_food_safety
+        or any(_FOOD_SAFETY_PATTERN.search(w) for w in extra_wordings)
     )
-    status = "unconfirmed" if (food_safety or kept_conflicts or ai_failed) else "approved"
+    unclassified_number = _has_unclassified_number(item["question"] or "") or _has_unclassified_number(item["answer"] or "")
+    status = "unconfirmed" if (food_safety or kept_conflicts or ai_failed or unclassified_number) else "approved"
     title = item["question"].strip()[:MAX_TITLE_LENGTH]
     answer = item["answer"]
     check_again_on = datetime.now(ZoneInfo(TIMEZONE)).date() + timedelta(
