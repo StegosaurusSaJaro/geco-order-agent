@@ -2,7 +2,7 @@ from datetime import date, datetime
 from typing import Literal, TypedDict
 
 from geco_bot.db import Database
-from geco_bot.team import agents, calc, store
+from geco_bot.team import agents, answers, calc, store
 
 MAX_ITEM_LEN = 200
 MAX_TASK_LEN = 60
@@ -139,6 +139,18 @@ def handle_goal(db: Database, goal_id: int, as_of: date | None = None) -> dict:
     kind = goal["kind"]
     if kind == "question":
         inputs = store.load_team_inputs(db, effective_date)
+        suggested_question = goal.get("suggested_question")
+        if suggested_question in answers.QUESTION_TO_KEY:
+            key = answers.QUESTION_TO_KEY[suggested_question]
+            if key == "prepare":
+                fixed_plan, fixed_omitted = _build_plan(inputs, effective_date)
+                reply, reply_view = answers.answer_question(db, key, effective_date, inputs=inputs, plan_view=fixed_plan, omitted=fixed_omitted)
+            elif key == "why_amount":
+                reply, reply_view = answers.answer_question(db, key, effective_date, inputs=inputs, staff_text=goal.get("staff_text") or "")
+            else:
+                reply, reply_view = answers.answer_question(db, key, effective_date, inputs=inputs)
+            store.save_goal_reply(db, goal_id, reply, reply_view, finished=True)
+            return {"goal_id": goal_id, "reply": reply, "reply_view": reply_view, "job_ids": []}
         fixed_plan, fixed_omitted = _build_plan(inputs, effective_date)
         plan_view, omitted = _select_operations_plan(db, effective_date, fixed_plan, fixed_omitted, goal=goal)
         if plan_view["items"]:

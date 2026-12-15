@@ -366,3 +366,31 @@ def load_open_goal_ids(db: Database) -> list[int]:
     with db.pool.connection() as conn:
         rows = conn.execute("select id from goals where kind = 'goal' and finished_at is null order by id").fetchall()
     return [row["id"] for row in rows]
+
+
+def load_agents_paused(db: Database) -> bool:
+    with db.pool.connection() as conn:
+        row = conn.execute("select agents_paused from team_settings limit 1").fetchone()
+    return bool(row["agents_paused"]) if row else False
+
+
+def load_current_goal(db: Database) -> dict | None:
+    with db.pool.connection() as conn:
+        return conn.execute("select * from goals where kind = 'goal' and finished_at is null order by id desc limit 1").fetchone()
+
+
+def load_recent_chat_messages(db: Database, limit: int = 6) -> list[dict]:
+    with db.pool.connection() as conn:
+        rows = conn.execute(
+            "select g.id, g.goal_id, g.kind, g.staff_text, g.reply, g.created_at"
+            " from goals g"
+            " left join goals parent on parent.id = g.goal_id"
+            " where g.kind in ('question', 'goal')"
+            " and not (g.kind = 'goal' and g.finished_at is not null)"
+            " and (g.goal_id is null or parent.finished_at is null)"
+            " and (g.staff_text is not null or g.reply is not null)"
+            " order by g.id desc"
+            " limit %s",
+            (limit,),
+        ).fetchall()
+    return list(reversed(rows))
