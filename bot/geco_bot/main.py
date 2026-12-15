@@ -19,7 +19,7 @@ from telegram import (
 from telegram.error import TelegramError
 from telegram.ext import Application, CallbackQueryHandler, ContextTypes, MessageHandler, filters
 
-from geco_bot import answers, learning, onboarding, orders
+from geco_bot import answers, curator, learning, onboarding, orders
 from geco_bot.config import Settings, load_settings
 from geco_bot.db import Customer, Database
 from geco_bot.reader import Reader, check_lines
@@ -790,7 +790,13 @@ async def process_reject_notices(app: Application, db: Database) -> int:
     return sent
 
 
-async def process_answers(app: Application, db: Database) -> int:
+async def process_answers(
+    app: Application,
+    db: Database,
+    *,
+    model: str = "gemini-3.5-flash-lite",
+    ai_fn=None,
+) -> int:
     sent = 0
     failed: list[str] = []
     catalog_by_sku: dict[str, dict] | None = None
@@ -826,6 +832,13 @@ async def process_answers(app: Application, db: Database) -> int:
                 db.save_message(item["conversation_id"], "out", "bot", "text", text)
             except Exception:
                 log.exception("Failed to save answer message for question %s", item["id"])
+            if item.get("kind") == "policy":
+                try:
+                    await curator.curate_answer(db, item, model=model, ai_fn=ai_fn)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    log.exception("Failed to curate answer for question %s", item["id"])
     finally:
         for failed_id in failed:
             db.clear_answer_sent(failed_id)
@@ -979,7 +992,7 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0) -> Applicati
             except Exception:
                 log.exception("Reject notice poll failed")
             try:
-                await process_answers(application, bot.db)
+                await process_answers(application, bot.db, model=bot.reader.models[0])
             except asyncio.CancelledError:
                 raise
             except Exception:

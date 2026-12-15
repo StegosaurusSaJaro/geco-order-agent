@@ -1,5 +1,6 @@
 from contextlib import nullcontext
 from dataclasses import dataclass
+from datetime import date
 from decimal import Decimal
 
 from psycopg import errors
@@ -867,7 +868,7 @@ class Database:
                 "     limit 1"
                 "     for update skip locked"
                 " ) and c.id = q.conversation_id"
-                " returning q.id, q.conversation_id::text, q.question, q.answer, q.sku, q.fact, c.telegram_chat_id"
+                " returning q.id, q.conversation_id::text, q.question, q.kind, q.sku, q.fact, q.food_safety, q.answer, c.telegram_chat_id"
             ).fetchone()
         return row
 
@@ -886,6 +887,37 @@ class Database:
 
     def clear_answer_send_failure(self, question_id: int) -> None:
         self._answer_send_failures.discard(question_id)
+
+    def has_knowledge_source(self, source: str) -> bool:
+        with self.pool.connection() as conn:
+            row = conn.execute(
+                "select 1 from knowledge_entries where source = %s limit 1",
+                (source,),
+            ).fetchone()
+        return row is not None
+
+    def save_knowledge_entry(
+        self,
+        *,
+        title: str,
+        topic: str,
+        answer: str,
+        wordings: str,
+        audience: str,
+        source: str,
+        status: str,
+        approved_by: str | None,
+        check_again_on: date,
+    ) -> int:
+        with self.pool.connection() as conn:
+            row = conn.execute(
+                "insert into knowledge_entries"
+                " (title, topic, answer, wordings, audience, source, status, approved_by, check_again_on)"
+                " values (%s, %s, %s, %s, %s, %s, %s, %s, %s)"
+                " returning id",
+                (title, topic, answer, wordings, audience, source, status, approved_by, check_again_on),
+            ).fetchone()
+        return row["id"]
 
 
 class StockShort(Exception):
