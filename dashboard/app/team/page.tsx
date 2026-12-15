@@ -97,7 +97,7 @@ export default async function TeamPage() {
       return {
         sku: line.sku,
         name: product?.name ?? line.sku,
-        cost: toFiniteOrNull(product?.cost) ?? 0,
+        cost: toFiniteOrNull(product?.cost),
         packSize: line.pack_size,
         draftedPacks: line.drafted_packs,
         approvedPacks: line.approved_packs,

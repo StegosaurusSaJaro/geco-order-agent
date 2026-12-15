@@ -10,7 +10,7 @@ import { receiveSupplierOrder, reviewSupplierOrder } from './supplier-actions';
 export type SupplierOrderLineView = {
   sku: string;
   name: string;
-  cost: number;
+  cost: number | null;
   packSize: number;
   draftedPacks: number;
   approvedPacks: number | null;
@@ -60,13 +60,18 @@ export function SupplierOrderCard({ order }: { order: SupplierOrderView }) {
     if (order.status !== 'sent') setCounting(false);
   }, [order.id, order.status, linesKey]);
 
+  useEffect(() => {
+    setError(null);
+  }, [order.id, order.status]);
+
   const updatePacks = (sku: string, delta: number) => {
     setPacksBySku((prev) => ({ ...prev, [sku]: Math.max(0, (prev[sku] ?? 0) + delta) }));
   };
 
   const allZero = order.lines.every((line) => (packsBySku[line.sku] ?? 0) === 0);
 
-  const lineTotal = (line: SupplierOrderLineView): number => {
+  const lineTotal = (line: SupplierOrderLineView): number | null => {
+    if (line.cost === null) return null;
     if (order.status === 'waiting') return (packsBySku[line.sku] ?? line.draftedPacks) * line.packSize * line.cost;
     if (order.status === 'sent') {
       if (counting) {
@@ -79,7 +84,9 @@ export function SupplierOrderCard({ order }: { order: SupplierOrderView }) {
     return line.draftedPacks * line.packSize * line.cost;
   };
 
-  const totalCost = order.lines.reduce((sum, line) => sum + lineTotal(line), 0);
+  const lineTotals = order.lines.map((line) => lineTotal(line));
+  const totalCost = lineTotals.some((t) => t === null) ? null : lineTotals.reduce<number>((sum, t) => sum + t!, 0);
+  const totalLabel = totalCost === null ? 'Total unknown' : formatCurrency(totalCost);
 
   const handleReview = (decision: 'approve' | 'reject') => {
     startTransition(async () => {
@@ -177,7 +184,14 @@ export function SupplierOrderCard({ order }: { order: SupplierOrderView }) {
                   <span className="text-sm font-medium tabular-nums text-muted-foreground">{packLabel(line.draftedPacks)}</span>
                 )}
 
-                <span className="min-w-[4.5rem] text-right text-sm font-medium tabular-nums">{formatCurrency(lineTotal(line))}</span>
+                {(() => {
+                  const lineCost = lineTotal(line);
+                  return lineCost === null ? (
+                    <span className="min-w-[4.5rem] text-right text-xs text-muted-foreground">No cost on file</span>
+                  ) : (
+                    <span className="min-w-[4.5rem] text-right text-sm font-medium tabular-nums">{formatCurrency(lineCost)}</span>
+                  );
+                })()}
               </div>
             </div>
           );
@@ -188,7 +202,7 @@ export function SupplierOrderCard({ order }: { order: SupplierOrderView }) {
         {order.status === 'waiting' ? (
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-baseline gap-2">
-              <strong className="text-sm tabular-nums">{formatCurrency(totalCost)}</strong>
+              <strong className="text-sm tabular-nums">{totalLabel}</strong>
               <span className="text-xs text-muted-foreground">No real supplier is contacted</span>
             </div>
             <div className="flex items-center gap-2">
@@ -215,7 +229,7 @@ export function SupplierOrderCard({ order }: { order: SupplierOrderView }) {
         ) : order.status === 'sent' ? (
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-baseline gap-2">
-              <strong className="text-sm tabular-nums">{formatCurrency(totalCost)}</strong>
+              <strong className="text-sm tabular-nums">{totalLabel}</strong>
               <span className="text-xs font-medium text-[var(--dot-green)]">On the way</span>
               <span className="text-xs text-muted-foreground">No real supplier is contacted</span>
             </div>
@@ -226,7 +240,7 @@ export function SupplierOrderCard({ order }: { order: SupplierOrderView }) {
         ) : order.status === 'received' ? (
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs font-medium text-[var(--dot-green)]">Arrived and added to stock</span>
-            <strong className="text-sm tabular-nums">{formatCurrency(totalCost)}</strong>
+            <strong className="text-sm tabular-nums">{totalLabel}</strong>
           </div>
         ) : (
           <span className="text-xs font-medium text-destructive">Rejected. Nothing was sent.</span>
