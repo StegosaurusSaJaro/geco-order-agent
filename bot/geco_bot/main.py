@@ -1105,8 +1105,8 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0) -> Applicati
     app.add_handler(CallbackQueryHandler(signup_handler, pattern=r"^signup:(submit|restart)$"))
     app.add_handler(CallbackQueryHandler(button_handler, pattern=f"^{learning.WORD_CALLBACK}:"))
     app.add_handler(CallbackQueryHandler(button_handler, pattern=f"^{answers.FACT_CALLBACK}:"))
-    app.add_handler(MessageHandler((filters.Document.ALL | filters.PHOTO) & not_edited, file_handler))
     app.add_handler(CallbackQueryHandler(followup_handler, pattern=rf"^{followups.STOP_CALLBACK}:\d+$"))
+    app.add_handler(MessageHandler((filters.Document.ALL | filters.PHOTO) & not_edited, file_handler))
     return app
 
 

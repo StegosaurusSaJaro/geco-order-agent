@@ -283,9 +283,10 @@ def test_stop_button_only_stops_own_chat(db, bot):
     handlers = main.build_app("000000:TEST_TOKEN", bot).handlers[0]
     assert isinstance(handlers[2], CallbackQueryHandler)
     assert handlers[2].pattern.match("confirm:ord-1:abcd")
-    assert isinstance(handlers[-1], CallbackQueryHandler)
-    assert handlers[-1].pattern.match(followups.stop_callback(f1))
-    assert handlers[-1].pattern.match(followups.STOP_CALLBACK) is None
+    stop_handler = handlers[-2]
+    assert isinstance(stop_handler, CallbackQueryHandler)
+    assert stop_handler.pattern.match(followups.stop_callback(f1))
+    assert stop_handler.pattern.match(followups.STOP_CALLBACK) is None
 
     query = SimpleNamespace(
         data=followups.stop_callback(f1),
@@ -294,7 +295,7 @@ def test_stop_button_only_stops_own_chat(db, bot):
         message=SimpleNamespace(chat_id=CHAT, reply_text=AsyncMock(), reply_document=AsyncMock()),
     )
     update = SimpleNamespace(effective_user=SimpleNamespace(id=CAFE), callback_query=query)
-    run(handlers[-1].callback(update, None))
+    run(stop_handler.callback(update, None))
     query.message.reply_text.assert_awaited_once_with(followups.STOP_REPLY_TEXT)
 
 
@@ -401,7 +402,7 @@ def test_stop_after_demo_switch_stops_message_owner_only(db, bot):
     assert run(main.process_follow_ups(app, db, BIZ_SETTINGS, now=BIZ_NOW)) == 1
     callback_data = app.bot.calls[0]["reply_markup"].inline_keyboard[0][0].callback_data
 
-    stop_handler = main.build_app("000000:TEST_TOKEN", bot).handlers[0][-1]
+    stop_handler = main.build_app("000000:TEST_TOKEN", bot).handlers[0][-2]
     assert stop_handler.pattern.match(callback_data)
     query = SimpleNamespace(
         data=callback_data,
@@ -427,7 +428,7 @@ def test_stop_with_other_chat_followup_id_stops_nothing(db, bot):
     assert run(main.process_follow_ups(app, db, BIZ_SETTINGS, now=BIZ_NOW)) == 1
     callback_data = app.bot.calls[0]["reply_markup"].inline_keyboard[0][0].callback_data
 
-    stop_handler = main.build_app("000000:TEST_TOKEN", bot).handlers[0][-1]
+    stop_handler = main.build_app("000000:TEST_TOKEN", bot).handlers[0][-2]
     query = SimpleNamespace(
         data=callback_data,
         answer=AsyncMock(),
