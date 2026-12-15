@@ -3,6 +3,7 @@ from collections.abc import Sequence
 from datetime import date
 import os
 from pathlib import Path
+import re
 from typing import Literal
 import uuid
 
@@ -26,6 +27,12 @@ RETRY = types.HttpRetryOptions(attempts=4, initial_delay=2, exp_base=2, http_sta
 INSTRUCTIONS_DIR = Path(__file__).resolve().parent / "instructions"
 INSTRUCTION_FILES = ("company.md", "operations.md", "restock.md", "follow_up.md")
 AGENT_NAMES = ("operations", "restock", "follow_up")
+OFFER_ID_PATTERN = re.compile(r"offer #(\d+)")
+
+
+def extract_planned_offer_id(reason: str) -> int | None:
+    match = OFFER_ID_PATTERN.search(reason)
+    return int(match.group(1)) if match is not None else None
 
 
 class OperationsPlanItem(BaseModel):
@@ -147,8 +154,6 @@ def _build_restock_prompt(inputs: store.TeamInputs, as_of: date, job: dict | Non
 def _build_follow_up_prompt(inputs: store.TeamInputs, as_of: date, job: dict | None, failure_reason: str | None) -> str:
     customer_id = _target_from_job(job)
     buyer = next((b for b in inputs.buyers if b.customer_id == customer_id), None)
-    products_by_sku = {p.sku: p for p in inputs.products}
-    suggestion = next((s for s in calc.follow_up_suggestions(inputs.buyers, inputs.offers, products_by_sku, inputs.tier_prices, inputs.events, as_of) if s.customer_id == customer_id), None)
     lines = [f"Date: {as_of.isoformat()}", f"Target customer_id: {customer_id}"]
     if buyer is not None:
         problem = calc.buyer_problem(buyer)
@@ -159,10 +164,27 @@ def _build_follow_up_prompt(inputs: store.TeamInputs, as_of: date, job: dict | N
         lines.append("Buyer status: not found")
     if customer_id in inputs.queued_customer_ids:
         lines.append("Queued follow-up: already queued")
-    if suggestion is not None and suggestion.offer_id is not None:
-        lines.append(f"Allowed saved offer: offer_id={suggestion.offer_id}, sku={suggestion.sku}, discount_pct={suggestion.discount_pct}")
+    if job is not None and "reason" in job:
+        planned_offer_id = extract_planned_offer_id(job["reason"] or "")
+        if planned_offer_id is not None:
+            offer = next((o for o in inputs.offers if o.id == planned_offer_id), None)
+            lines.append("Planned kind: offer")
+            if offer is not None:
+                lines.append(f"Allowed saved offer: offer_id={offer.id}, sku={offer.sku}, discount_pct={offer.discount_pct}")
+            else:
+                lines.append(f"Allowed saved offer: offer_id={planned_offer_id}")
+        else:
+            lines.append("Planned kind: reminder")
+            lines.append("Allowed saved offer: none (reminder only)")
     else:
-        lines.append("Allowed saved offer: none (reminder only)")
+        products_by_sku = {p.sku: p for p in inputs.products}
+        suggestion = next((s for s in calc.follow_up_suggestions(inputs.buyers, inputs.offers, products_by_sku, inputs.tier_prices, inputs.events, as_of) if s.customer_id == customer_id), None)
+        if suggestion is not None and suggestion.offer_id is not None:
+            lines.append("Planned kind: offer")
+            lines.append(f"Allowed saved offer: offer_id={suggestion.offer_id}, sku={suggestion.sku}, discount_pct={suggestion.discount_pct}")
+        else:
+            lines.append("Planned kind: reminder")
+            lines.append("Allowed saved offer: none (reminder only)")
     if failure_reason:
         lines.append(f"Previous check failed: {failure_reason}")
     return "\n".join(lines)

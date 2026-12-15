@@ -1,5 +1,4 @@
 from datetime import date, datetime
-import re
 from typing import Literal, TypedDict
 
 from geco_bot.db import Database
@@ -10,7 +9,6 @@ MAX_TASK_LEN = 60
 MAX_ACTION_LEN = 200
 MAX_REASON_LEN = 300
 MAX_PLAN_ITEMS = 20
-OFFER_ID_PATTERN = re.compile(r"offer #(\d+)")
 
 
 class PlanItemView(TypedDict):
@@ -208,22 +206,19 @@ def _run_restock_job(db: Database, job: dict, as_of: date) -> dict:
     inputs = store.load_team_inputs(db, as_of)
     suggestions = calc.order_suggestions(inputs.products, inputs.events, as_of)
     suggestion = next((s for s in suggestions if s.sku == sku), None)
-    validation_error: str | None = None
-    try:
-        output = agents.run_job(db, "restock", as_of, job=job)
-        validation_error = _validate_restock_output(output, sku, suggestion)
-        if validation_error is not None:
-            output = agents.run_job(db, "restock", as_of, job=job, failure_reason=validation_error)
-            validation_error = _validate_restock_output(output, sku, suggestion)
-    except Exception:
-        validation_error = None
-    if validation_error is not None:
-        raise RuntimeError(validation_error)
     if suggestion is None:
         result = {"status": "skipped", "sku": sku}
         store.finish_job(db, job["id"], "completed", result)
         _record_action(db, job, "skipped")
         return result
+    try:
+        output = agents.run_job(db, "restock", as_of, job=job)
+        validation_error = _validate_restock_output(output, sku, suggestion)
+        if validation_error is not None:
+            output = agents.run_job(db, "restock", as_of, job=job, failure_reason=validation_error)
+            _validate_restock_output(output, sku, suggestion)
+    except Exception:
+        pass
     order_id = store.draft_supplier_order(db, job["id"], [{"sku": suggestion.sku, "packs": suggestion.packs}], suggestion.supplier)
     order = store.load_supplier_order(db, order_id)
     lines = order.get("lines", []) if order is not None else []
@@ -243,8 +238,7 @@ def _run_restock_job(db: Database, job: dict, as_of: date) -> dict:
 
 
 def _extract_planned_offer_id(reason: str) -> int | None:
-    match = OFFER_ID_PATTERN.search(reason)
-    return int(match.group(1)) if match is not None else None
+    return agents.extract_planned_offer_id(reason)
 
 
 def _validate_follow_up_output(
@@ -291,7 +285,7 @@ def _run_follow_up_job(db: Database, job: dict, as_of: date) -> dict:
         raise RuntimeError(f"Buyer {customer_id} already has a queued follow-up")
     if not calc.is_quiet_buyer(buyer) or calc.buyer_problem(buyer) is not None:
         raise RuntimeError(f"Buyer {customer_id} is not eligible for follow-up")
-    planned_offer_id = _extract_planned_offer_id(job["reason"])
+    planned_offer_id = agents.extract_planned_offer_id(job["reason"])
     products_by_sku = {p.sku: p for p in inputs.products}
     if planned_offer_id is not None:
         offer = next((o for o in inputs.offers if o.id == planned_offer_id), None)
@@ -303,7 +297,6 @@ def _run_follow_up_job(db: Database, job: dict, as_of: date) -> dict:
         default_kind, default_offer_id = "offer", offer.id
     else:
         default_kind, default_offer_id = "reminder", None
-    validation_error: str | None = None
     ai_output: agents.FollowUpOutput | None = None
     try:
         output = agents.run_job(db, "follow_up", as_of, job=job)
@@ -314,9 +307,7 @@ def _run_follow_up_job(db: Database, job: dict, as_of: date) -> dict:
         if validation_error is None:
             ai_output = output
     except Exception:
-        validation_error = None
-    if validation_error is not None:
-        raise RuntimeError(validation_error)
+        ai_output = None
     if ai_output is not None:
         kind, offer_id = ai_output.kind, ai_output.offer_id
     else:

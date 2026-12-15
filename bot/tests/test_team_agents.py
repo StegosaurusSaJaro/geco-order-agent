@@ -222,8 +222,9 @@ def test_ai_cannot_add_items_or_change_amounts(db, monkeypatch):
 
     monkeypatch.setattr(agents, "invoke_llm", fake_restock_wrong_packs)
     runner.run_next_job(db, AS_OF)
-    assert _job_row(db, restock_job_id)["status"] == "failed"
-    assert scalar(db, "select count(*) from supplier_orders") == 0
+    assert _job_row(db, restock_job_id)["status"] == "completed"
+    assert _job_row(db, restock_job_id)["result"]["quantity"] == EXPECTED_ORDERS["DRY-CRM-1L"]
+    assert scalar(db, "select count(*) from supplier_orders where job_id = %s", restock_job_id) == 1
 
     def fake_follow_up_bad_offer(agent_name, model, instruction, prompt, schema):
         return agents.FollowUpOutput(
@@ -236,8 +237,14 @@ def test_ai_cannot_add_items_or_change_amounts(db, monkeypatch):
 
     monkeypatch.setattr(agents, "invoke_llm", fake_follow_up_bad_offer)
     runner.run_next_job(db, AS_OF)
-    assert _job_row(db, follow_up_job_id)["status"] == "failed"
-    assert scalar(db, "select count(*) from follow_ups where sent_at is null") == 0
+    assert _job_row(db, follow_up_job_id)["status"] == "completed"
+    assert _job_row(db, follow_up_job_id)["result"]["offer_id"] == offer_ids["OFFER-CREAM"]
+    assert scalar(db, "select count(*) from follow_ups where customer_id = %s and offer_id = %s and sent_at is null", buyer_ids["B1"], offer_ids["OFFER-CREAM"]) == 1
+
+    with db.pool.connection() as conn, conn.transaction():
+        conn.execute("delete from follow_ups where sent_at is null")
+        conn.execute("delete from supplier_order_lines")
+        conn.execute("delete from supplier_orders")
 
     goal_id_2, goal_result_2 = _start_and_handle_goal(db, [crm_item, b1_item])
     restock_job_id_2, follow_up_job_id_2 = goal_result_2["job_ids"]
@@ -247,8 +254,9 @@ def test_ai_cannot_add_items_or_change_amounts(db, monkeypatch):
 
     monkeypatch.setattr(agents, "invoke_llm", fake_restock_wrong_sku)
     runner.run_next_job(db, AS_OF)
-    assert _job_row(db, restock_job_id_2)["status"] == "failed"
-    assert scalar(db, "select count(*) from supplier_orders") == 0
+    assert _job_row(db, restock_job_id_2)["status"] == "completed"
+    assert _job_row(db, restock_job_id_2)["result"]["sku"] == "DRY-CRM-1L"
+    assert scalar(db, "select count(*) from supplier_orders where job_id = %s", restock_job_id_2) == 1
 
     def fake_follow_up_unknown_buyer(agent_name, model, instruction, prompt, schema):
         return agents.FollowUpOutput(
@@ -261,8 +269,10 @@ def test_ai_cannot_add_items_or_change_amounts(db, monkeypatch):
 
     monkeypatch.setattr(agents, "invoke_llm", fake_follow_up_unknown_buyer)
     runner.run_next_job(db, AS_OF)
-    assert _job_row(db, follow_up_job_id_2)["status"] == "failed"
-    assert scalar(db, "select count(*) from follow_ups where sent_at is null") == 0
+    assert _job_row(db, follow_up_job_id_2)["status"] == "completed"
+    assert _job_row(db, follow_up_job_id_2)["result"]["customer_id"] == buyer_ids["B1"]
+    assert _job_row(db, follow_up_job_id_2)["result"]["offer_id"] == offer_ids["OFFER-CREAM"]
+    assert scalar(db, "select count(*) from follow_ups where customer_id = %s and offer_id = %s and sent_at is null", buyer_ids["B1"], offer_ids["OFFER-CREAM"]) == 1
 
 
 def test_failed_check_goes_back_once(db, monkeypatch):
@@ -335,6 +345,10 @@ def test_failed_check_goes_back_once(db, monkeypatch):
     assert restock_prompts_1[1] != restock_prompts_1[0]
     assert _job_row(db, restock_job_1)["status"] == "completed"
 
+    with db.pool.connection() as conn, conn.transaction():
+        conn.execute("delete from supplier_order_lines")
+        conn.execute("delete from supplier_orders")
+
     _, g2 = _start_and_handle_goal(db, [crm_item])
     restock_job_2 = g2["job_ids"][0]
     restock_calls_2 = 0
@@ -347,7 +361,8 @@ def test_failed_check_goes_back_once(db, monkeypatch):
     monkeypatch.setattr(agents, "invoke_llm", fake_restock_always_bad)
     runner.run_next_job(db, AS_OF)
     assert restock_calls_2 == 2
-    assert _job_row(db, restock_job_2)["status"] == "failed"
+    assert _job_row(db, restock_job_2)["status"] == "completed"
+    assert _job_row(db, restock_job_2)["result"]["quantity"] == EXPECTED_ORDERS["DRY-CRM-1L"]
 
     _, g3 = _start_and_handle_goal(db, [b1_item])
     follow_up_job_1 = g3["job_ids"][0]
@@ -398,7 +413,8 @@ def test_failed_check_goes_back_once(db, monkeypatch):
     monkeypatch.setattr(agents, "invoke_llm", fake_follow_up_always_bad)
     runner.run_next_job(db, AS_OF)
     assert follow_up_calls_2 == 2
-    assert _job_row(db, follow_up_job_2)["status"] == "failed"
+    assert _job_row(db, follow_up_job_2)["status"] == "completed"
+    assert _job_row(db, follow_up_job_2)["result"]["offer_id"] == offer_ids["OFFER-CREAM"]
 
 
 def test_ai_failure_falls_back_to_fixed_rules(db, monkeypatch):
@@ -502,8 +518,9 @@ def test_follow_up_cannot_swap_planned_kind_or_offer(db, monkeypatch):
     monkeypatch.setattr(agents, "invoke_llm", fake_swap_to_reminder)
     runner.run_next_job(db, AS_OF)
     assert calls == 2
-    assert _job_row(db, job_id)["status"] == "failed"
-    assert scalar(db, "select count(*) from follow_ups where sent_at is null") == 0
+    assert _job_row(db, job_id)["status"] == "completed"
+    assert _job_row(db, job_id)["result"]["kind"] == "offer"
+    assert scalar(db, "select count(*) from follow_ups where customer_id = %s and kind = 'offer' and sent_at is null", buyer_ids["B1"]) == 1
 
 
 def test_operations_prompt_includes_staff_question_text(db, monkeypatch):
@@ -587,3 +604,75 @@ def test_invoke_llm_timeout_falls_back_to_fixed_rules(db, monkeypatch):
 
     _, question_result = _ask_and_handle(db)
     assert len(question_result["reply_view"]["items"]) == len(EXPECTED_ORDERS) + len(EXPECTED_FOLLOW_UPS)
+
+
+def test_bad_answer_twice_falls_back_to_step15_and_refill_skips(db, monkeypatch):
+    buyer_ids, offer_ids = _seed_prototype(db)
+
+    def fake_down(agent_name, model, instruction, prompt, schema):
+        raise RuntimeError("model down")
+
+    monkeypatch.setattr(agents, "invoke_llm", fake_down)
+    _, question_result = _ask_and_handle(db)
+    crm_item = next(i["item"] for i in question_result["reply_view"]["items"] if i["target"] == "DRY-CRM-1L")
+    other_restock = next(i for i in question_result["reply_view"]["items"] if i["agent"] == "restock" and i["target"] != "DRY-CRM-1L")
+    other_sku = other_restock["target"]
+    b1_item = next(i["item"] for i in question_result["reply_view"]["items"] if i["target"] == buyer_ids["B1"])
+
+    _, goal_result = _start_and_handle_goal(db, [crm_item, other_restock["item"], b1_item])
+    crm_job_id, other_job_id, b1_job_id = goal_result["job_ids"]
+
+    with db.pool.connection() as conn, conn.transaction():
+        conn.execute("update products set stock_qty = 100000 where sku = %s", (other_sku,))
+
+    restock_calls = 0
+
+    def fake_bad_restock(agent_name, model, instruction, prompt, schema):
+        nonlocal restock_calls
+        restock_calls += 1
+        return agents.RestockOutput(action="draft", sku="DRY-CRM-1L", packs=999, reason="wrong packs")
+
+    monkeypatch.setattr(agents, "invoke_llm", fake_bad_restock)
+    runner.run_next_job(db, AS_OF)
+    crm_row = _job_row(db, crm_job_id)
+    assert restock_calls == 2
+    assert crm_row["status"] == "completed"
+    assert crm_row["result"]["quantity"] == EXPECTED_ORDERS["DRY-CRM-1L"]
+
+    refill_calls = 0
+
+    def fake_draft_when_refilled(agent_name, model, instruction, prompt, schema):
+        nonlocal refill_calls
+        refill_calls += 1
+        return agents.RestockOutput(action="draft", sku=other_sku, packs=2, reason="still drafting")
+
+    monkeypatch.setattr(agents, "invoke_llm", fake_draft_when_refilled)
+    runner.run_next_job(db, AS_OF)
+    other_row = _job_row(db, other_job_id)
+    assert refill_calls == 0
+    assert other_row["status"] == "completed"
+    assert other_row["result"] == {"status": "skipped", "sku": other_sku}
+    assert scalar(db, "select count(*) from supplier_orders where job_id = %s", other_job_id) == 0
+
+    follow_up_prompts: list[str] = []
+
+    def fake_bad_follow_up(agent_name, model, instruction, prompt, schema):
+        follow_up_prompts.append(prompt)
+        return agents.FollowUpOutput(
+            action="queue",
+            customer_id=buyer_ids["B1"],
+            kind="reminder",
+            offer_id=None,
+            reason="wrong kind",
+        )
+
+    monkeypatch.setattr(agents, "invoke_llm", fake_bad_follow_up)
+    runner.run_next_job(db, AS_OF)
+    b1_row = _job_row(db, b1_job_id)
+    assert len(follow_up_prompts) == 2
+    assert f"offer_id={offer_ids['OFFER-CREAM']}" in follow_up_prompts[0]
+    assert "Planned kind: offer" in follow_up_prompts[0]
+    assert b1_row["status"] == "completed"
+    assert b1_row["result"]["kind"] == "offer"
+    assert b1_row["result"]["offer_id"] == offer_ids["OFFER-CREAM"]
+    assert scalar(db, "select count(*) from follow_ups where customer_id = %s and offer_id = %s and sent_at is null", buyer_ids["B1"], offer_ids["OFFER-CREAM"]) == 1
