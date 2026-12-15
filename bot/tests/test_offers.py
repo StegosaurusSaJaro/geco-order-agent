@@ -463,3 +463,26 @@ def test_render_uses_one_pricing_read(bot, db, reader, monkeypatch):
     confirmed = run(bot.on_button(CAFE, CHAT, "confirm", reshown.order_id, reshown.draft_token))
     assert "confirmed" in confirmed.text
     assert scalar(db, "select status::text from orders where id = %s", draft.order_id) == "confirmed"
+
+
+def test_stale_confirm_all_unpriced_drops_stale_heading(bot, db, reader, monkeypatch):
+    from geco_bot.main import RESEND_ORDER_REPLY, STALE_DRAFT_REPLY
+
+    answer(reader, monkeypatch, intent="order", reply="Got it.", lines=ONE_OAT)
+    draft = run(bot.on_text(CAFE, CHAT, "2 ctn oat milk"))
+    assert draft.order_id is not None
+    oat_name = scalar(db, "select name from products where sku = %s", OAT)
+
+    with db.pool.connection() as conn:
+        conn.execute("update products set active = false where sku = %s", (OAT,))
+
+    try:
+        reply = run(bot.on_button(CAFE, CHAT, "confirm", draft.order_id, draft.draft_token))
+        assert reply.order_id is None
+        assert STALE_DRAFT_REPLY not in reply.text
+        assert orders.no_longer_sold_text([oat_name]) in reply.text
+        assert RESEND_ORDER_REPLY in reply.text
+        assert scalar(db, "select status::text from orders where id = %s", draft.order_id) == "cancelled"
+    finally:
+        with db.pool.connection() as conn:
+            conn.execute("update products set active = true where sku = %s", (OAT,))

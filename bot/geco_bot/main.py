@@ -465,8 +465,8 @@ class OrderBot:
                 current_draft = self.db.open_draft(customer.id, conversation_id)
                 if current_draft and current_draft.get("lines"):
                     body, fresh_order_id, fresh_token = self._render_draft(customer, current_draft)
-                    if fresh_order_id is None and body == ALREADY_HANDLED:
-                        text = ALREADY_HANDLED
+                    if fresh_order_id is None:
+                        text = body
                     else:
                         text = join(STALE_DRAFT_REPLY, body)
                 else:
