@@ -53,8 +53,9 @@ on conflict (id) do nothing;
 create temp table sample_orders on commit drop as
 select md5('sample-order|' || b.customer_id || '|' || w.day)::uuid as id, b.customer_id,
   md5('sample-conversation|' || b.customer_id)::uuid as conversation_id,
-  (w.day + ((('x' || substr(md5(b.customer_id::text), 1, 8))::bit(32)::bigint) % 4)::int)::timestamp at time zone 'UTC'
-    + interval '9 hours' + ((('x' || substr(md5(b.customer_id::text || w.day::text), 1, 8))::bit(32)::bigint) % 8)::int * interval '1 hour' as created_at
+  ((w.day + ((('x' || substr(md5(b.customer_id::text), 1, 8))::bit(32)::bigint) % 4)::int)::timestamp
+    + interval '8 hours' + ((('x' || substr(md5(b.customer_id::text || w.day::text), 1, 8))::bit(32)::bigint) % 9)::int * interval '1 hour')
+    at time zone 'Asia/Manila' as created_at
 from (select distinct customer_id from sample_buyers) b
 cross join (
   select generate_series('2025-12-01'::date, '2025-12-31'::date, interval '7 days')::date, '2025-12-31'::date
@@ -64,15 +65,29 @@ cross join (
 where exists (select 1 from public.customers c where c.id = b.customer_id)
   and w.day + ((('x' || substr(md5(b.customer_id::text), 1, 8))::bit(32)::bigint) % 4)::int <= w.last_day;
 
+create temp table sample_medians on commit drop as
+select kind, sku, round(percentile_cont(0.5) within group (order by order_qty)::numeric) as median_qty
+from (
+  select c.kind, ol.sku, sum(ol.quantity) as order_qty
+  from public.orders o
+  join public.customers c on c.id = o.customer_id
+  join public.order_lines ol on ol.order_id = o.id and ol.version = 1
+  where o.status in ('confirmed', 'fulfilled') and coalesce(o.po_number, '') not like 'SAMPLE-%'
+  group by o.id, c.kind, ol.sku
+) history
+group by kind, sku;
+
 create temp table sample_lines on commit drop as
 select row_number() over (partition by o.id order by b.position) as line_no, o.id as order_id, b.sku, p.unit_code,
   tp.unit_price,
-  2 + ((('x' || substr(md5(b.customer_id::text || b.sku), 1, 8))::bit(32)::bigint) % 3)::int as quantity
+  case when m.median_qty is null then 2 + ((('x' || substr(md5(b.customer_id::text || b.sku), 1, 8))::bit(32)::bigint) % 3)::int
+    else greatest(1, m.median_qty + ((('x' || substr(md5(b.customer_id::text || b.sku), 1, 8))::bit(32)::bigint) % 3)::int - 1) end as quantity
 from sample_orders o
 join sample_buyers b on b.customer_id = o.customer_id
 join public.customers c on c.id = o.customer_id
 join public.products p on p.sku = b.sku and p.active
 join public.tier_prices tp on tp.sku = p.sku and tp.tier_id = c.tier_id
+left join sample_medians m on m.kind = c.kind and m.sku = b.sku
 where b.position = 1 or ((('x' || substr(md5(o.id::text || b.sku), 1, 8))::bit(32)::bigint) % 4)::int <> 0;
 
 insert into public.orders (id, customer_id, conversation_id, status, source, po_number, version, currency, total,

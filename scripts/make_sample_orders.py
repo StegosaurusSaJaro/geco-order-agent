@@ -9,7 +9,11 @@ MAX_DAY_OFFSET = 4
 QTY_MIN = 2
 QTY_MAX = 4
 SKIP_ONE_IN = 4
-WORK_HOURS = 8
+WORK_START_HOUR = 8
+WORK_HOURS = 9
+LOCAL_TIME_ZONE = "Asia/Manila"
+LINE_VERSION = 1
+QTY_SPREAD = 3
 
 BUYER_SKUS = {
     "10000000-0000-4000-8000-000000000001": ("COF-ARB-1K", "DRY-WHL-1L", "PKG-CUP8-50", "PKG-LID-50"),
@@ -60,8 +64,9 @@ on conflict (id) do nothing;
 create temp table sample_orders on commit drop as
 select md5('sample-order|' || b.customer_id || '|' || w.day)::uuid as id, b.customer_id,
   md5('sample-conversation|' || b.customer_id)::uuid as conversation_id,
-  (w.day + {stable_hash("b.customer_id::text", MAX_DAY_OFFSET)})::timestamp at time zone 'UTC'
-    + interval '9 hours' + {stable_hash("b.customer_id::text || w.day::text", WORK_HOURS)} * interval '1 hour' as created_at
+  ((w.day + {stable_hash("b.customer_id::text", MAX_DAY_OFFSET)})::timestamp
+    + interval '{WORK_START_HOUR} hours' + {stable_hash("b.customer_id::text || w.day::text", WORK_HOURS)} * interval '1 hour')
+    at time zone '{LOCAL_TIME_ZONE}' as created_at
 from (select distinct customer_id from sample_buyers) b
 cross join (
 {window_selects}
@@ -69,15 +74,29 @@ cross join (
 where exists (select 1 from public.customers c where c.id = b.customer_id)
   and w.day + {stable_hash("b.customer_id::text", MAX_DAY_OFFSET)} <= w.last_day;
 
+create temp table sample_medians on commit drop as
+select kind, sku, round(percentile_cont(0.5) within group (order by order_qty)::numeric) as median_qty
+from (
+  select c.kind, ol.sku, sum(ol.quantity) as order_qty
+  from public.orders o
+  join public.customers c on c.id = o.customer_id
+  join public.order_lines ol on ol.order_id = o.id and ol.version = {LINE_VERSION}
+  where o.status in ('confirmed', 'fulfilled') and coalesce(o.po_number, '') not like 'SAMPLE-%'
+  group by o.id, c.kind, ol.sku
+) history
+group by kind, sku;
+
 create temp table sample_lines on commit drop as
 select row_number() over (partition by o.id order by b.position) as line_no, o.id as order_id, b.sku, p.unit_code,
   tp.unit_price,
-  {QTY_MIN} + {stable_hash("b.customer_id::text || b.sku", qty_span)} as quantity
+  case when m.median_qty is null then {QTY_MIN} + {stable_hash("b.customer_id::text || b.sku", qty_span)}
+    else greatest(1, m.median_qty + {stable_hash("b.customer_id::text || b.sku", QTY_SPREAD)} - 1) end as quantity
 from sample_orders o
 join sample_buyers b on b.customer_id = o.customer_id
 join public.customers c on c.id = o.customer_id
 join public.products p on p.sku = b.sku and p.active
 join public.tier_prices tp on tp.sku = p.sku and tp.tier_id = c.tier_id
+left join sample_medians m on m.kind = c.kind and m.sku = b.sku
 where b.position = 1 or {stable_hash("o.id::text || b.sku", SKIP_ONE_IN)} <> 0;
 
 insert into public.orders (id, customer_id, conversation_id, status, source, po_number, version, currency, total,

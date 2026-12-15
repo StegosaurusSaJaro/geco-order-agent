@@ -1,20 +1,30 @@
 from datetime import datetime, timezone
 from decimal import Decimal
 
+from datetime import date
+
 from conftest import REPO, scalar
 from geco_bot.db import LINE_VERSION
+from geco_bot.team import calc, store
 
 SAMPLE_SQL = REPO / "supabase/capstone_sample.sql"
 ORDERS_SQL = REPO / "supabase/capstone_orders.sql"
 DEMO_ACCOUNT_1_ID = "10000000-0000-4000-8000-000000000101"
+DEMO_ACCOUNT_2_ID = "10000000-0000-4000-8000-000000000102"
 DEMO_CHAT = 9101
+DEMO_CHAT_2 = 9102
+DEMO_DAY = date(2026, 12, 22)
+HOTEL_PEER_SKU = "COF-ARB-1K"
+BUSINESS_OPEN_HOUR = 8
+BUSINESS_CLOSE_HOUR = 17
+BUSINESS_TIME_ZONE = "Asia/Manila"
 FIRST_ORDER_DAY = datetime(2025, 12, 1, tzinfo=timezone.utc)
 LAST_ORDER_DAY = datetime(2026, 12, 1, tzinfo=timezone.utc)
 SAMPLE_PO_PREFIX = "SAMPLE-%"
 BUYERS_WITH_ORDERS = 10
 HOLD_FACTOR = 3
 LIVE_DEMO_QUANTITY = 3
-OVER_HOLD_QUANTITY = 15
+DEMO_TELEGRAM_USER_ID = 900000001
 STOCK_FLOOR = 1000
 
 
@@ -46,7 +56,7 @@ def _sample_counts(db):
     )
 
 
-def _draft_of(db, sku, quantity):
+def _draft_of(db, sku, quantity, customer_id=DEMO_ACCOUNT_1_ID, chat_id=DEMO_CHAT):
     row = _rows(
         db,
         "select p.unit_code, tp.unit_price from products p"
@@ -54,13 +64,13 @@ def _draft_of(db, sku, quantity):
         " join customers c on c.tier_id = tp.tier_id"
         " where p.sku = %s and c.id = %s",
         sku,
-        DEMO_ACCOUNT_1_ID,
+        customer_id,
     )[0]
     qty = Decimal(quantity)
     line_total = qty * row["unit_price"]
     line = {"sku": sku, "quantity": qty, "unit_code": row["unit_code"], "unit_price": row["unit_price"], "line_total": line_total}
-    conversation_id = db.conversation_id(DEMO_ACCOUNT_1_ID, DEMO_CHAT)
-    return db.create_draft(DEMO_ACCOUNT_1_ID, conversation_id, [line], line_total)
+    conversation_id = db.conversation_id(customer_id, chat_id)
+    return db.create_draft(customer_id, conversation_id, [line], line_total)
 
 
 def _demo_sku(db):
@@ -129,9 +139,81 @@ def test_demo_order_not_held(db):
     usual = _draft_of(db, sku, LIVE_DEMO_QUANTITY)
     assert db.confirm(usual, DEMO_ACCOUNT_1_ID) == "confirmed"
 
-    big = _draft_of(db, sku, OVER_HOLD_QUANTITY)
+    own_median = scalar(
+        db,
+        "select percentile_cont(0.5) within group (order by q)::numeric from ("
+        " select sum(ol.quantity) as q from order_lines ol join orders o on o.id = ol.order_id"
+        " where o.customer_id = %s and o.status in ('confirmed', 'fulfilled') and o.id <> %s"
+        " and ol.sku = %s and ol.version = %s group by o.id) h",
+        DEMO_ACCOUNT_1_ID,
+        usual,
+        sku,
+        LINE_VERSION,
+    )
+    big = _draft_of(db, sku, own_median * HOLD_FACTOR + 1)
     assert db.confirm(big, DEMO_ACCOUNT_1_ID) == "held"
     assert scalar(db, "select review_reasons from orders where id = %s", big) == ["quantity"]
+
+
+def test_hotel_demo_order_at_peer_median_not_held(db):
+    _load_all(db)
+    with db.pool.connection() as conn:
+        conn.execute("update products set stock_qty = %s", (STOCK_FLOOR,))
+    peer_median = scalar(
+        db,
+        "select percentile_cont(0.5) within group (order by q)::numeric from ("
+        " select sum(ol.quantity) as q from orders o"
+        " join customers c on c.id = o.customer_id"
+        " join order_lines ol on ol.order_id = o.id and ol.version = %s"
+        " where c.kind = 'hotel' and o.status in ('confirmed', 'fulfilled')"
+        " and coalesce(o.po_number, '') not like %s and ol.sku = %s group by o.id) h",
+        LINE_VERSION,
+        SAMPLE_PO_PREFIX,
+        HOTEL_PEER_SKU,
+    )
+    assert peer_median is not None
+
+    draft = _draft_of(db, HOTEL_PEER_SKU, peer_median, DEMO_ACCOUNT_2_ID, DEMO_CHAT_2)
+
+    assert db.confirm(draft, DEMO_ACCOUNT_2_ID) == "confirmed"
+    assert scalar(db, "select review_reasons from orders where id = %s", draft) == []
+
+
+def test_order_times_inside_business_hours(db):
+    _load_all(db)
+
+    outside = scalar(
+        db,
+        "select count(*) from orders o, lateral ("
+        " select (o.created_at at time zone %s) as created, (o.confirmed_at at time zone %s) as confirmed) t"
+        " where o.po_number like %s and not ("
+        " extract(isodow from t.created) between 1 and 5"
+        " and t.created::time >= make_time(%s, 0, 0) and t.created::time < make_time(%s, 0, 0)"
+        " and t.confirmed::time >= make_time(%s, 0, 0) and t.confirmed::time < make_time(%s, 0, 0)"
+        " and t.confirmed::date = t.created::date)",
+        BUSINESS_TIME_ZONE,
+        BUSINESS_TIME_ZONE,
+        SAMPLE_PO_PREFIX,
+        BUSINESS_OPEN_HOUR,
+        BUSINESS_CLOSE_HOUR,
+        BUSINESS_OPEN_HOUR,
+        BUSINESS_CLOSE_HOUR,
+    )
+    assert scalar(db, "select count(*) from orders where po_number like %s", SAMPLE_PO_PREFIX) > 0
+    assert outside == 0
+
+
+def test_demo_accounts_quiet_on_demo_day(db):
+    _load_all(db)
+
+    for account_id in (DEMO_ACCOUNT_1_ID, DEMO_ACCOUNT_2_ID):
+        with db.pool.connection() as conn:
+            linked = conn.execute(
+                "select customer_id::text from public.switch_demo_account(%s)", (DEMO_TELEGRAM_USER_ID,)
+            ).fetchone()
+        assert linked["customer_id"] == account_id
+        buyers = {b.customer_id: b for b in store.load_team_inputs(db, DEMO_DAY).buyers}
+        assert calc.is_quiet_buyer(buyers[account_id])
 
 
 def test_only_confirmed_or_fulfilled_in_date_range(db):
