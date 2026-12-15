@@ -25,6 +25,7 @@ from geco_bot.db import Customer, Database
 from geco_bot.reader import Reader, check_lines
 from geco_bot.receipt import build_receipt_pdf, order_ref
 from geco_bot.screen import FLAGGED_REPLY, load_rules, screen
+from geco_bot.team import runner as team_runner, store as team_store
 
 log = logging.getLogger(__name__)
 
@@ -906,7 +907,7 @@ async def process_follow_ups(app: Application, db: Database, now_settings=None, 
     return sent
 
 
-def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0) -> Application:
+def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0, team_seconds: float = 5.0) -> Application:
     async def text_handler(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         msg = update.effective_message
         user = update.effective_user
@@ -1087,15 +1088,46 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0) -> Applicati
                 log.exception("Word log clean-up failed")
             await asyncio.sleep(poll_seconds)
 
+    async def team_loop(application: Application):
+        try:
+            await asyncio.to_thread(team_store.requeue_running_jobs, bot.db)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("Team requeue failed")
+        while True:
+            try:
+                now = bot.now_fn() if bot.now_fn is not None else None
+                await asyncio.to_thread(
+                    team_runner.run_team_pass,
+                    bot.db,
+                    now,
+                    bot.business_days,
+                    bot.business_start_hour,
+                    bot.business_end_hour,
+                    bot.business_timezone,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("Team pass failed")
+            await asyncio.sleep(team_seconds)
+
     async def post_init(application: Application):
         application.bot_data["receipt_task"] = asyncio.create_task(poll_loop(application))
+        application.bot_data["team_task"] = asyncio.create_task(team_loop(application))
 
     async def post_shutdown(application: Application):
-        task = application.bot_data.pop("receipt_task", None)
-        if task is not None:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+        for key in ("receipt_task", "team_task"):
+            task = application.bot_data.pop(key, None)
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        try:
+            await asyncio.to_thread(team_store.requeue_running_jobs, bot.db)
+        except Exception:
+            log.exception("Team shutdown requeue failed")
 
     not_edited = ~filters.UpdateType.EDITED
     app = Application.builder().token(token).post_init(post_init).post_shutdown(post_shutdown).build()
@@ -1133,6 +1165,7 @@ def main():
             business_timezone=settings.business_timezone,
         ),
         poll_seconds=settings.poll_seconds,
+        team_seconds=settings.team_seconds,
     ).run_polling()
 
 
