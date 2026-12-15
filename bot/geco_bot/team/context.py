@@ -1,0 +1,118 @@
+from datetime import date
+import os
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+from geco_bot.db import Database
+from geco_bot.team import agents, store
+
+MAX_BRIEFING_REPLY_LEN = 500
+
+CHAT_DECISION_ANSWERS = (
+    "running_low",
+    "gone_quiet",
+    "offer_recipients",
+    "why_amount",
+    "saved_offers",
+    "prepare",
+    "progress",
+    "point_to_button",
+    "ask_what_meant",
+    "cannot_help",
+)
+
+
+class ChatDecision(BaseModel):
+    answer: Literal[
+        "running_low",
+        "gone_quiet",
+        "offer_recipients",
+        "why_amount",
+        "saved_offers",
+        "prepare",
+        "progress",
+        "point_to_button",
+        "ask_what_meant",
+        "cannot_help",
+    ]
+    sku: str | None = None
+    button: Literal["Do all", "Approve", "Reject"] | None = None
+    question: str | None = Field(default=None, max_length=200)
+    items: list[agents.OperationsPlanItem] = Field(default_factory=list)
+
+
+def build_briefing(
+    db: Database,
+    goal: dict,
+    as_of: date,
+    *,
+    instructions: dict[str, str] | None = None,
+    failure_reason: str | None = None,
+) -> str:
+    loaded = instructions if instructions is not None else agents.INSTRUCTIONS
+    agents_paused = store.load_agents_paused(db)
+    current_goal = store.load_current_goal(db)
+    recent_messages = store.load_recent_chat_messages(db, 6)
+    inputs = store.load_team_inputs(db, as_of)
+    numbers_prompt = agents._build_operations_prompt(inputs, as_of, goal, failure_reason)
+
+    sections = [
+        loaded["company"],
+        loaded["operations"],
+        f"Date: {as_of.isoformat()}\nAgents paused: {agents_paused}",
+    ]
+
+    if current_goal is not None:
+        jobs = store.load_goal_jobs(db, current_goal["id"])
+        orders = store.load_goal_supplier_orders(db, current_goal["id"])
+        goal_lines = [
+            f"Current goal #{current_goal['id']}: {agents.sanitize_prompt_name(current_goal.get('staff_text') or '')}",
+            f"Jobs ({len(jobs)}):",
+        ]
+        for job in jobs:
+            goal_lines.append(
+                f"- #{job['id']} {agents.sanitize_prompt_name(job['agent'])} {agents.sanitize_prompt_name(job['task'])} [{agents.sanitize_prompt_name(job['status'])}]"
+            )
+        goal_lines.append(f"Supplier orders ({len(orders)}):")
+        for order in orders:
+            supplier = agents.sanitize_prompt_name(order.get("supplier") or "unknown")
+            goal_lines.append(f"- #{order['id']} {supplier} [{agents.sanitize_prompt_name(order['status'])}]")
+        sections.append("\n".join(goal_lines))
+    else:
+        sections.append("Current goal: none")
+
+    if recent_messages:
+        msg_lines = ["Recent chat messages (oldest first):"]
+        for msg in recent_messages:
+            staff = msg.get("staff_text")
+            reply = msg.get("reply")
+            if staff:
+                msg_lines.append(f"- Staff: {agents.sanitize_prompt_name(staff)}")
+            if reply:
+                msg_lines.append(f"- Reply: {agents.sanitize_prompt_name(reply)[:MAX_BRIEFING_REPLY_LEN]}")
+        sections.append("\n".join(msg_lines))
+    else:
+        sections.append("Recent chat messages: none")
+
+    sections.append(numbers_prompt)
+    return "\n\n".join(sections)
+
+
+def decide_chat(
+    db: Database,
+    goal: dict,
+    as_of: date,
+    *,
+    instructions: dict[str, str] | None = None,
+    model: str | None = None,
+    failure_reason: str | None = None,
+) -> ChatDecision:
+    loaded = instructions if instructions is not None else agents.INSTRUCTIONS
+    briefing = build_briefing(db, goal, as_of, instructions=loaded, failure_reason=failure_reason)
+    instruction = f"{loaded['company']}\n\n{loaded['operations']}"
+    chosen_model = model or os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+    result = agents.invoke_llm("operations", chosen_model, instruction, briefing, ChatDecision)
+    if isinstance(result, ChatDecision):
+        return result
+    return ChatDecision.model_validate(result)

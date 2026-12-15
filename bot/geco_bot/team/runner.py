@@ -1,8 +1,8 @@
 from datetime import date, datetime
-from typing import Literal, TypedDict
+from typing import Literal, NotRequired, TypedDict
 
 from geco_bot.db import Database
-from geco_bot.team import agents, answers, calc, store
+from geco_bot.team import agents, answers, calc, context, store
 
 MAX_ITEM_LEN = 200
 MAX_TASK_LEN = 60
@@ -26,6 +26,7 @@ class ReplyView(TypedDict):
     items: list[PlanItemView]
     missed_work: list[dict[str, str]]
     refused_items: list[str]
+    key: NotRequired[str]
 
 
 def _default_as_of(as_of: date | None) -> date:
@@ -99,18 +100,7 @@ def _validate_operations_output(output: object, fixed_plan: ReplyView) -> str | 
     return None
 
 
-def _select_operations_plan(db: Database, effective_date: date, fixed_plan: ReplyView, fixed_omitted: int, goal: dict | None = None) -> tuple[ReplyView, int]:
-    try:
-        output = agents.run_job(db, "operations", effective_date, job=goal)
-        reason = _validate_operations_output(output, fixed_plan)
-        if reason is not None:
-            output = agents.run_job(db, "operations", effective_date, job=goal, failure_reason=reason)
-            reason = _validate_operations_output(output, fixed_plan)
-            if reason is not None:
-                return fixed_plan, fixed_omitted
-    except Exception:
-        return fixed_plan, fixed_omitted
-
+def _apply_operations_items(output: agents.OperationsOutput, fixed_plan: ReplyView) -> ReplyView:
     fixed_by_task = {item["task"]: item for item in fixed_plan["items"]}
     selected_items: list[PlanItemView] = []
     for ai_item in output.items:
@@ -127,7 +117,7 @@ def _select_operations_plan(db: Database, effective_date: date, fixed_plan: Repl
                 waits_for=base_item["waits_for"],
             )
         )
-    return ReplyView(advice_only=True, items=selected_items, missed_work=fixed_plan["missed_work"], refused_items=[]), fixed_omitted
+    return ReplyView(advice_only=True, items=selected_items, missed_work=fixed_plan["missed_work"], refused_items=[])
 
 
 def handle_goal(db: Database, goal_id: int, as_of: date | None = None) -> dict:
@@ -149,18 +139,42 @@ def handle_goal(db: Database, goal_id: int, as_of: date | None = None) -> dict:
                 reply, reply_view = answers.answer_question(db, key, effective_date, inputs=inputs, staff_text=goal.get("staff_text") or "")
             else:
                 reply, reply_view = answers.answer_question(db, key, effective_date, inputs=inputs)
-            store.save_goal_reply(db, goal_id, reply, reply_view, finished=True)
-            return {"goal_id": goal_id, "reply": reply, "reply_view": reply_view, "job_ids": []}
-        fixed_plan, fixed_omitted = _build_plan(inputs, effective_date)
-        plan_view, omitted = _select_operations_plan(db, effective_date, fixed_plan, fixed_omitted, goal=goal)
-        if plan_view["items"]:
-            reply = f"Advice only (no work started): {'; '.join(item['item'] for item in plan_view['items'])}"
-            if omitted:
-                reply += f" ({omitted} more left out; limit {MAX_PLAN_ITEMS})."
         else:
-            reply = "Advice only (no work started): nothing needed right now."
-        store.save_goal_reply(db, goal_id, reply, plan_view, finished=True)
-        return {"goal_id": goal_id, "reply": reply, "reply_view": plan_view, "job_ids": []}
+            try:
+                decision = context.decide_chat(db, goal, effective_date)
+            except Exception:
+                reply, reply_view = answers.ai_failure_reply()
+            else:
+                if decision.answer == "prepare":
+                    fixed_plan, fixed_omitted = _build_plan(inputs, effective_date)
+                    output = agents.OperationsOutput(items=decision.items)
+                    reason = _validate_operations_output(output, fixed_plan)
+                    if reason is not None:
+                        try:
+                            retry_decision = context.decide_chat(db, goal, effective_date, failure_reason=reason)
+                        except Exception:
+                            plan_view = fixed_plan
+                        else:
+                            if retry_decision.answer == "prepare":
+                                retry_output = agents.OperationsOutput(items=retry_decision.items)
+                                plan_view = _apply_operations_items(retry_output, fixed_plan) if _validate_operations_output(retry_output, fixed_plan) is None else fixed_plan
+                            else:
+                                plan_view = fixed_plan
+                    else:
+                        plan_view = _apply_operations_items(output, fixed_plan)
+                    reply, reply_view = answers.answer_prepare(plan_view, fixed_omitted)
+                elif decision.answer == "why_amount":
+                    reply, reply_view = answers.answer_question(db, "why_amount", effective_date, inputs=inputs, sku=decision.sku, staff_text=goal.get("staff_text") or "")
+                elif decision.answer in ("running_low", "gone_quiet", "offer_recipients", "saved_offers", "progress"):
+                    reply, reply_view = answers.answer_question(db, decision.answer, effective_date, inputs=inputs)
+                elif decision.answer == "point_to_button":
+                    reply, reply_view = answers.point_to_button(decision.button)
+                elif decision.answer == "ask_what_meant":
+                    reply, reply_view = answers.ask_what_meant()
+                else:
+                    reply, reply_view = answers.cannot_help()
+        store.save_goal_reply(db, goal_id, reply, reply_view, finished=True)
+        return {"goal_id": goal_id, "reply": reply, "reply_view": reply_view, "job_ids": []}
     if kind == "goal":
         plan = store.load_latest_question_plan(db, before_goal_id=goal_id)
         if plan is None:
