@@ -231,6 +231,24 @@ def test_tap_on_an_older_question_adds_the_latest_amount_once(bot, db, reader, m
     assert scalar(db, LINES_SQL) == {**{line["sku"]: line["quantity"] for line in extra}, ALMOND: 5}
 
 
+def test_tap_adds_the_amount_updated_in_place_over_a_newer_row(bot, db, reader, monkeypatch):
+    say(bot, reader, monkeypatch, known_line(), unknown_line("oatsyde", 1))
+    on_order_id = log_id(db, "oatsyde")
+    conversation_id = scalar(db, f"select conversation_id::text from {DRAFTS}")
+    late_message_id = db.save_message(conversation_id, "in", "customer", "text", "5 oatsyde")
+    late_item = {
+        "word": "oatsyde",
+        "quantity": 5,
+        "buyer_unit": "none",
+        "question_kind": learning.TEACHABLE_KIND,
+        "offered_skus": [ALMOND],
+    }
+    db.log_words(late_message_id, scalar(db, f"select customer_id::text from {DRAFTS}"), None, [late_item])
+    say(bot, reader, monkeypatch, known_line(), unknown_line("oatsyde", 3), edit_draft=True)
+    tap(bot, on_order_id, ALMOND)
+    assert scalar(db, LINES_SQL) == {EGGS: 1, ALMOND: 3}
+
+
 def test_draft_started_by_a_tap_keeps_missing_words_listed(bot, db, reader, monkeypatch):
     say(bot, reader, monkeypatch, unknown_line("oatsyde", 3), sugar_by_weight(2))
     query = tap(bot, log_id(db, "oatsyde"), ALMOND)

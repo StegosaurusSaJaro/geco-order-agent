@@ -242,8 +242,9 @@ class Database:
                 seen.add(key)
                 if key in listed:
                     conn.execute(
-                        "update word_log set quantity = %s, buyer_unit = %s where id = %s and listed",
-                        (item["quantity"], item["buyer_unit"], listed[key]),
+                        "update word_log set quantity = %s, buyer_unit = %s, message_id = coalesce(%s, message_id)"
+                        " where id = %s and listed",
+                        (item["quantity"], item["buyer_unit"], message_id, listed[key]),
                     )
                     continue
                 rows.append(
@@ -275,7 +276,8 @@ class Database:
                 "select w.id, w.message_id, w.word, w.quantity, w.buyer_unit, w.question_kind, w.offered_skus,"
                 " w.status::text, w.listed, coalesce("
                 "     (select m.conversation_id from messages m where m.id = w.message_id),"
-                "     (select o.conversation_id from orders o where o.id = w.order_id))::text as conversation_id"
+                "     (select o.conversation_id from orders o where o.id = w.order_id))::text as conversation_id,"
+                " coalesce((select m.created_at from messages m where m.id = w.message_id), w.created_at) as asked_at"
                 " from word_log w where w.customer_id = %s and (w.listed or w.id = %s)"
                 " order by w.id for update",
                 (customer.id, log_id),
@@ -303,7 +305,10 @@ class Database:
                 row for row in rows
                 if row["listed"] and (row["conversation_id"] == conversation_id or row["id"] == log_id)
             ]
-            latest = {normalize_word(row["word"]): row for row in listed_here}
+            latest = {
+                normalize_word(row["word"]): row
+                for row in sorted(listed_here, key=lambda row: (row["asked_at"], row["id"]))
+            }
             key = normalize_word(word["word"])
             quantity = latest[key]["quantity"]
             if (
