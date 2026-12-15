@@ -125,13 +125,19 @@ def test_r1_legacy_confirm_without_token_is_stale_and_cancel_works_with_or_witho
     assert scalar(db, "select status::text from orders where id = %s", draft2.order_id) == "cancelled"
 
 
+def test_token_changes_with_price():
+    line_a = {"sku": OAT, "quantity": Decimal("2"), "unit_code": "CTN12", "unit_price": Decimal("28.50")}
+    line_b = {"sku": OAT, "quantity": Decimal("2"), "unit_code": "CTN12", "unit_price": Decimal("25.65")}
+    assert orders.draft_token([line_a]) != orders.draft_token([line_b])
+
+
 def test_r1_draft_token_properties_and_callback_length_across_paths(bot, db, reader, monkeypatch):
-    line_a = {"sku": OAT, "quantity": Decimal("2.00"), "unit_code": "CTN12"}
-    line_b = {"sku": EGGS, "quantity": Decimal("3"), "unit_code": "TRAY30"}
+    line_a = {"sku": OAT, "quantity": Decimal("2.00"), "unit_code": "CTN12", "unit_price": Decimal("28.50")}
+    line_b = {"sku": EGGS, "quantity": Decimal("3"), "unit_code": "TRAY30", "unit_price": Decimal("9.60")}
     assert orders.draft_token([line_a, line_b]) == orders.draft_token([line_b, line_a])
     assert len(orders.draft_token([line_a, line_b])) == 8
 
-    line_a_changed = {"sku": OAT, "quantity": Decimal("4"), "unit_code": "CTN12"}
+    line_a_changed = {"sku": OAT, "quantity": Decimal("4"), "unit_code": "CTN12", "unit_price": Decimal("28.50")}
     assert orders.draft_token([line_a_changed, line_b]) != orders.draft_token([line_a, line_b])
 
     answer(reader, monkeypatch, intent="order", reply="Got it.", lines=ONE_LINE)

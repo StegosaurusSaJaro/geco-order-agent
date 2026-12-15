@@ -56,7 +56,20 @@ def price_lines(kept: list[dict], products: dict[str, dict]):
             unpriced.append(line["sku"])
             continue
         unit_price = product["unit_price"]
-        lines.append({**line, "unit_price": unit_price, "line_total": (unit_price * line["quantity"]).quantize(CENT)})
+        tier_price = product.get("tier_price", unit_price)
+        offer_id = product.get("offer_id")
+        saving_per_unit = product.get("saving_per_unit", Decimal("0.00"))
+        line_total = (unit_price * line["quantity"]).quantize(CENT)
+        lines.append(
+            {
+                **line,
+                "unit_price": unit_price,
+                "tier_price": tier_price,
+                "offer_id": offer_id,
+                "saving_per_unit": saving_per_unit,
+                "line_total": line_total,
+            }
+        )
     total = sum((line["line_total"] for line in lines), Decimal("0.00"))
     return lines, unpriced, total
 
@@ -74,10 +87,17 @@ def draft_text(
     for n, line in enumerate(lines, start=1):
         p = products[line["sku"]]
         rows.append(f"{n}. {p['name']}")
-        rows.append(
-            f"   {amount(line['quantity'])} × {p['unit_name']} @ {money(line['unit_price'])}"
-            f" = {money(line['line_total'])}"
-        )
+        if line.get("saving_per_unit", Decimal("0")) > 0:
+            rows.append(
+                f"   {amount(line['quantity'])} × {p['unit_name']} @ {money(line['unit_price'])}"
+                f" (was {money(line['tier_price'])}, save {money(line['saving_per_unit'])})"
+                f" = {money(line['line_total'])}"
+            )
+        else:
+            rows.append(
+                f"   {amount(line['quantity'])} × {p['unit_name']} @ {money(line['unit_price'])}"
+                f" = {money(line['line_total'])}"
+            )
         if line["quantity"] > p["stock_qty"]:
             rows.append(f"   ⚠️ Only {amount(p['stock_qty'])} available, staff will check this line")
     rows.extend([DRAFT_DIVIDER, f"Total: {money(total)}"])
@@ -118,10 +138,10 @@ def not_included_text(words: list[str]) -> str:
 
 def draft_token(lines: list[dict]) -> str:
     canonical = sorted(
-        (line["sku"], amount(line["quantity"]), line["unit_code"])
+        (line["sku"], amount(line["quantity"]), line["unit_code"], f"{Decimal(line['unit_price']):.2f}")
         for line in lines
     )
-    payload = "\n".join(f"{sku}|{qty}|{unit}" for sku, qty, unit in canonical)
+    payload = "\n".join(f"{sku}|{qty}|{unit}|{price}" for sku, qty, unit, price in canonical)
     return hashlib.sha256(payload.encode()).hexdigest()[:8]
 
 

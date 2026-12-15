@@ -6,7 +6,7 @@ from psycopg import errors
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
-from geco_bot import orders
+from geco_bot import offers, orders
 from geco_bot.learning import NONE_CHOICE, TEACHABLE_KIND, normalize_word
 from geco_bot.reader import unit_allowed
 from geco_bot.receipt import order_ref
@@ -315,7 +315,7 @@ class Database:
                 return "used", None
             if choice == NONE_CHOICE:
                 return "none", None
-            product = self.price_and_stock(customer.tier_id, [choice], conn).get(choice)
+            product = self.price_and_stock(customer.tier_id, [choice], conn, customer_id=customer.id).get(choice)
             if product is None:
                 return "unavailable", None
             if word["status"] == "pending":
@@ -392,18 +392,14 @@ class Database:
         ).rowcount
         if not added:
             conn.execute(
-                "insert into order_lines (order_id, version, line_no, sku, quantity, unit_code, unit_price, line_total)"
-                " select %s, %s, coalesce(max(line_no), 0) + 1, %s, %s, %s, %s, %s"
+                "insert into order_lines (order_id, version, line_no, sku, quantity, unit_code, unit_price, line_total, offer_id)"
+                " select %s, %s, coalesce(max(line_no), 0) + 1, %s, %s, %s, %s, %s, %s"
                 " from order_lines where order_id = %s and version = %s",
                 (order_id, LINE_VERSION, product["sku"], quantity, product["unit_code"], product["unit_price"],
-                 (product["unit_price"] * quantity).quantize(orders.CENT), order_id, LINE_VERSION),
+                 (product["unit_price"] * quantity).quantize(orders.CENT), product.get("offer_id"),
+                 order_id, LINE_VERSION),
             )
-        conn.execute(
-            "update order_lines ol set unit_price = tp.unit_price, line_total = tp.unit_price * ol.quantity"
-            " from tier_prices tp join products p on p.sku = tp.sku"
-            " where tp.sku = ol.sku and tp.tier_id = %s and p.active and ol.order_id = %s and ol.version = %s",
-            (customer.tier_id, order_id, LINE_VERSION),
-        )
+        self._reprice_order_lines(conn, order_id, customer.id, customer.tier_id)
         conn.execute(
             "update orders set updated_at = now(), total ="
             " (select sum(line_total) from order_lines where order_id = %s and version = %s)"
@@ -412,6 +408,24 @@ class Database:
         )
         return order_id, started
 
+    def _reprice_order_lines(self, conn, order_id: str, customer_id: str, tier_id: int) -> None:
+        skus = [
+            r["sku"]
+            for r in conn.execute(
+                "select distinct sku from order_lines where order_id = %s and version = %s",
+                (order_id, LINE_VERSION),
+            ).fetchall()
+        ]
+        if not skus:
+            return
+        priced = self.price_and_stock(tier_id, skus, conn, customer_id=customer_id)
+        for sku, info in priced.items():
+            conn.execute(
+                "update order_lines set unit_price = %s, line_total = round(%s * quantity, 2), offer_id = %s"
+                " where order_id = %s and version = %s and sku = %s",
+                (info["unit_price"], info["unit_price"], info["offer_id"], order_id, LINE_VERSION, sku),
+            )
+
     def delete_stale_words(self, days: int) -> int:
         with self.pool.connection() as conn:
             return conn.execute(
@@ -419,16 +433,45 @@ class Database:
                 (days,),
             ).rowcount
 
-    def price_and_stock(self, tier_id: int, skus: list[str], conn=None) -> dict[str, dict]:
+    def price_and_stock(
+        self, tier_id: int, skus: list[str], conn=None, customer_id: str | None = None
+    ) -> dict[str, dict]:
         with nullcontext(conn) if conn else self.pool.connection() as conn:
             rows = conn.execute(
-                "select p.sku, p.name, p.unit_code, u.name as unit_name, tp.unit_price, p.stock_qty"
+                "select p.sku, p.name, p.unit_code, u.name as unit_name, tp.unit_price as tier_price, p.stock_qty, p.cost"
                 " from products p"
                 " join units_of_measure u on u.code = p.unit_code"
                 " join tier_prices tp on tp.sku = p.sku and tp.tier_id = %s"
                 " where p.active and p.sku = any(%s) order by p.category, p.sku",
                 (tier_id, skus),
             ).fetchall()
+            if customer_id is not None and rows:
+                now = conn.execute("select now() as now").fetchone()["now"]
+                completed_orders = conn.execute(
+                    "select count(*) as n from orders"
+                    " where customer_id = %s and status in ('confirmed', 'fulfilled')",
+                    (customer_id,),
+                ).fetchone()["n"]
+                offer_rows = conn.execute(
+                    "select id, sku, discount_pct, starts_at, ends_at, min_completed_orders, active"
+                    " from offers where active and sku = any(%s) order by id",
+                    (skus,),
+                ).fetchall()
+                by_sku: dict[str, list[offers.Offer]] = {}
+                for offer_row in offer_rows:
+                    by_sku.setdefault(offer_row["sku"], []).append(offers.Offer(**offer_row))
+                for row in rows:
+                    best = offers.best_offer(
+                        row["tier_price"], row["cost"], completed_orders, by_sku.get(row["sku"], []), now=now
+                    )
+                    row["unit_price"] = best.unit_price
+                    row["offer_id"] = best.offer.id if best.offer else None
+                    row["saving_per_unit"] = best.saving_per_unit
+            else:
+                for row in rows:
+                    row["unit_price"] = row["tier_price"]
+                    row["offer_id"] = None
+                    row["saving_per_unit"] = Decimal("0.00")
         return {r["sku"]: r for r in rows}
 
     def price_list(self, tier_id: int) -> list[dict]:
@@ -466,10 +509,10 @@ class Database:
                     ).fetchone()["id"]
                     for line_no, line in enumerate(lines, start=1):
                         conn.execute(
-                            "insert into order_lines (order_id, version, line_no, sku, quantity, unit_code, unit_price, line_total)"
-                            " values (%s, %s, %s, %s, %s, %s, %s, %s)",
+                            "insert into order_lines (order_id, version, line_no, sku, quantity, unit_code, unit_price, line_total, offer_id)"
+                            " values (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
                             (order_id, LINE_VERSION, line_no, line["sku"], line["quantity"], line["unit_code"],
-                             line["unit_price"], line["line_total"]),
+                             line["unit_price"], line["line_total"], line.get("offer_id")),
                         )
                 return order_id
             except errors.UniqueViolation as exc:
@@ -488,7 +531,7 @@ class Database:
             if order is None:
                 return None
             lines = conn.execute(
-                "select sku, quantity, unit_code from order_lines"
+                "select sku, quantity, unit_code, unit_price from order_lines"
                 " where order_id = %s and version = %s order by line_no",
                 (order["id"], LINE_VERSION),
             ).fetchall()
@@ -517,7 +560,7 @@ class Database:
                 ).fetchone()
                 return "closed" if newer is None else "stale"
             saved = conn.execute(
-                "select sku, quantity, unit_code from order_lines"
+                "select sku, quantity, unit_code, unit_price from order_lines"
                 " where order_id = %s and version = %s order by line_no",
                 (order_id, LINE_VERSION),
             ).fetchall()
@@ -534,12 +577,27 @@ class Database:
             )
             for line_no, line in enumerate(lines, start=1):
                 conn.execute(
-                    "insert into order_lines (order_id, version, line_no, sku, quantity, unit_code, unit_price, line_total)"
-                    " values (%s, %s, %s, %s, %s, %s, %s, %s)",
+                    "insert into order_lines (order_id, version, line_no, sku, quantity, unit_code, unit_price, line_total, offer_id)"
+                    " values (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
                     (order_id, LINE_VERSION, line_no, line["sku"], line["quantity"], line["unit_code"],
-                     line["unit_price"], line["line_total"]),
+                     line["unit_price"], line["line_total"], line.get("offer_id")),
                 )
         return "updated"
+
+    def reprice_draft(self, order_id: str, customer_id: str, tier_id: int) -> None:
+        with self.pool.connection() as conn, conn.transaction():
+            draft = conn.execute(
+                "select id from orders where id = %s and customer_id = %s and status = 'draft' for update",
+                (order_id, customer_id),
+            ).fetchone()
+            if draft is None:
+                return
+            self._reprice_order_lines(conn, order_id, customer_id, tier_id)
+            conn.execute(
+                "update orders set total = coalesce((select sum(line_total) from order_lines where order_id = %s and version = %s), 0),"
+                " updated_at = now() where id = %s",
+                (order_id, LINE_VERSION, order_id),
+            )
 
     def order_belongs_to(self, order_id: str, customer_id: str, conversation_id: str) -> bool:
         with self.pool.connection() as conn:
@@ -565,14 +623,32 @@ class Database:
             ).fetchone()
             if row is None or row["status"] != "draft":
                 return "handled"
+            lines = conn.execute(
+                "select sku, quantity, unit_code, unit_price from order_lines"
+                " where order_id = %s and version = %s order by line_no",
+                (order_id, LINE_VERSION),
+            ).fetchall()
+            if expected_token is not None and orders.draft_token(lines) != expected_token:
+                return "stale"
+            skus = sorted({line["sku"] for line in lines})
+            locked = conn.execute(
+                "select sku, cost, active from products where sku = any(%s) order by sku for update",
+                (skus,),
+            ).fetchall()
+            if len(locked) != len(skus) or any(not p["active"] for p in locked):
+                return "stale"
             if expected_token is not None:
-                lines = conn.execute(
-                    "select sku, quantity, unit_code from order_lines"
-                    " where order_id = %s and version = %s order by line_no",
-                    (order_id, LINE_VERSION),
-                ).fetchall()
-                if orders.draft_token(lines) != expected_token:
-                    return "stale"
+                customer_tier = conn.execute(
+                    "select tier_id from customers where id = %s",
+                    (customer_id,),
+                ).fetchone()["tier_id"]
+                priced = self.price_and_stock(customer_tier, skus, conn, customer_id=customer_id)
+                for line in lines:
+                    if (
+                        line["sku"] not in priced
+                        or Decimal(line["unit_price"]).quantize(orders.CENT) != priced[line["sku"]]["unit_price"]
+                    ):
+                        return "stale"
             conn.execute(
                 "update orders set status = 'confirmed', confirmed_at = now(), updated_at = now() where id = %s",
                 (order_id,),

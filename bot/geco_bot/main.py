@@ -243,7 +243,9 @@ class OrderBot:
     def _render_draft(
         self, customer, draft: dict, heading: str = orders.DRAFT_HEADING
     ) -> tuple[str, str | None, str | None]:
-        products = self.db.price_and_stock(customer.tier_id, [line["sku"] for line in draft["lines"]])
+        products = self.db.price_and_stock(
+            customer.tier_id, [line["sku"] for line in draft["lines"]], customer_id=customer.id
+        )
         lines, unpriced, total = orders.price_lines(draft["lines"], products)
         if unpriced:
             return join(orders.dropped_text(unpriced), RESEND_ORDER_REPLY), None, None
@@ -265,7 +267,9 @@ class OrderBot:
     ) -> Reply:
         if reading is None:
             return Reply(READ_FAILED)
-        facts = orders.reply_facts(self.db.price_and_stock(customer.tier_id, orders.placeholder_skus(reading.reply)))
+        facts = orders.reply_facts(
+            self.db.price_and_stock(customer.tier_id, orders.placeholder_skus(reading.reply), customer_id=customer.id)
+        )
         said = orders.fill_placeholders(reading.reply, facts).replace(learning.NUL, "").strip()
         outcome = answers.resolve_answer(
             self.db,
@@ -327,7 +331,7 @@ class OrderBot:
             kept = []
         refused_note = orders.refused_text(refused, self.reader.catalog_by_sku)
         po_number = learning.clean_text(reading.po_number) or None
-        products = self.db.price_and_stock(customer.tier_id, [line["sku"] for line in kept])
+        products = self.db.price_and_stock(customer.tier_id, [line["sku"] for line in kept], customer_id=customer.id)
         lines, unpriced, total = orders.price_lines(kept, products)
         dropped += unpriced
         if not lines:
@@ -455,6 +459,8 @@ class OrderBot:
             if outcome == "stale":
                 current_draft = self.db.open_draft(customer.id, conversation_id)
                 if current_draft and current_draft.get("lines"):
+                    self.db.reprice_draft(current_draft["id"], customer.id, customer.tier_id)
+                    current_draft = self.db.open_draft(customer.id, conversation_id)
                     body, fresh_order_id, fresh_token = self._render_draft(customer, current_draft)
                     text = join(STALE_DRAFT_REPLY, body)
                 else:
