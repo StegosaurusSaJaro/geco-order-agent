@@ -867,7 +867,7 @@ class Database:
                 "     limit 1"
                 "     for update skip locked"
                 " ) and c.id = q.conversation_id"
-                " returning q.id, q.conversation_id::text, q.question, q.answer, c.telegram_chat_id"
+                " returning q.id, q.conversation_id::text, q.question, q.answer, q.sku, q.fact, c.telegram_chat_id"
             ).fetchone()
         return row
 

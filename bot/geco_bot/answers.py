@@ -28,7 +28,14 @@ def fact_reply(product_name: str, fact: str, value: str | None) -> str:
     return template.format(name=product_name)
 
 
-def format_staff_answer(answer_text: str) -> str:
+def format_staff_answer(
+    answer_text: str,
+    product_name: str | None = None,
+    fact: str | None = None,
+) -> str:
+    if product_name and fact:
+        fact_label = fact.replace("_", " ")
+        return f"About {product_name}, {fact_label}:\n{answer_text}"
     return f"{STAFF_ANSWER_PREFIX}\n{answer_text}"
 
 

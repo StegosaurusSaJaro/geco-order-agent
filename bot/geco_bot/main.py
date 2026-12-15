@@ -615,6 +615,7 @@ class OrderBot:
             source=source,
             draft=draft,
             message_id=inbound_id,
+            question_text=caption or "",
         )
         self._record_reply(conversation_id, inbound_id, reply)
         return reply
@@ -792,15 +793,24 @@ async def process_reject_notices(app: Application, db: Database) -> int:
 async def process_answers(app: Application, db: Database) -> int:
     sent = 0
     failed: list[str] = []
+    catalog_by_sku: dict[str, dict] | None = None
     try:
         while (item := db.claim_due_answer()) is not None:
+            product_name = None
+            if item.get("sku") and item.get("fact"):
+                if catalog_by_sku is None:
+                    catalog_by_sku = {p["sku"]: p for p in db.catalog()}
+                product = catalog_by_sku.get(item["sku"])
+                if product is not None:
+                    product_name = product["name"]
+            text = answers.format_staff_answer(
+                item["answer"],
+                product_name=product_name,
+                fact=item.get("fact"),
+            )
             try:
-                text = answers.format_staff_answer(item["answer"])
                 if item["telegram_chat_id"] > 0:
                     await app.bot.send_message(chat_id=item["telegram_chat_id"], text=text)
-                db.save_message(item["conversation_id"], "out", "bot", "text", text)
-                db.clear_answer_send_failure(item["id"])
-                sent += 1
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -809,6 +819,13 @@ async def process_answers(app: Application, db: Database) -> int:
                     failed.append(item["id"])
                 else:
                     log.exception("Failed to send answer for question %s a second time; not retrying", item["id"])
+                continue
+            db.clear_answer_send_failure(item["id"])
+            sent += 1
+            try:
+                db.save_message(item["conversation_id"], "out", "bot", "text", text)
+            except Exception:
+                log.exception("Failed to save answer message for question %s", item["id"])
     finally:
         for failed_id in failed:
             db.clear_answer_sent(failed_id)

@@ -209,3 +209,113 @@ def test_fact_taps_open_separate_rows_per_sku(db):
     assert first != second
     assert repeat == first
     assert scalar(db, "select count(*) from open_questions where conversation_id = %s", conv_id) == 2
+
+
+def test_file_caption_questions_open_separate_rows(bot, db, reader, monkeypatch):
+    answer(reader, monkeypatch, intent="question", reply="ok")
+
+    run(bot.on_file(CAFE, CHAT, "photo", "Do you deliver on Sunday?", None, "image/jpeg", b"\xff\xd8\xff"))
+    run(bot.on_file(CAFE, CHAT, "photo", "What is your return policy?", None, "image/jpeg", b"\xff\xd8\xff"))
+
+    with db.pool.connection() as conn:
+        rows = conn.execute("select question from open_questions order by id").fetchall()
+    assert [r["question"] for r in rows] == ["Do you deliver on Sunday?", "What is your return policy?"]
+
+
+def test_save_message_failure_after_send_sends_once(bot, db, monkeypatch):
+    _, qid = insert_answered_question(db, "Question?", "Answer.")
+    original = db.save_message
+    state = {"calls": 0}
+
+    def flaky(*args, **kwargs):
+        state["calls"] += 1
+        if state["calls"] == 1:
+            raise RuntimeError("db blip")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(db, "save_message", flaky)
+    app = fake_app()
+
+    first = run(main.process_answers(app, db))
+    second = run(main.process_answers(app, db))
+
+    assert first == 1
+    assert second == 0
+    assert len(app.bot.calls) == 1
+    assert scalar(db, "select answer_sent_at is not null from open_questions where id = %s", qid) is True
+
+
+def test_fact_answer_names_product(bot, db, monkeypatch):
+    customer = db.customer_by_telegram_id(CAFE)
+    conv_id = db.conversation_id(customer.id, CHAT)
+    q_sku = db.open_question(conv_id, "", "product_fact", sku=OAT, fact="gluten_free", food_safety=True)
+    q_no_sku = db.open_question(conv_id, "", "product_fact", sku=None, fact="gluten_free", food_safety=True)
+    with db.pool.connection() as conn:
+        conn.execute("update open_questions set answer = 'no', answered_at = now() where id = %s", (q_sku,))
+        conn.execute("update open_questions set answer = 'maybe', answered_at = now() where id = %s", (q_no_sku,))
+
+    app = fake_app()
+    sent = run(main.process_answers(app, db))
+
+    assert sent == 2
+    oat_name = next(p["name"] for p in db.catalog() if p["sku"] == OAT)
+    assert app.bot.calls[0]["text"] == f"About {oat_name}, gluten free:\nno"
+    assert app.bot.calls[1]["text"] == "Here is the answer to your question:\nmaybe"
+
+    q_missing = db.open_question(conv_id, "", "product_fact", sku=OAT, fact="halal", food_safety=True)
+    with db.pool.connection() as conn:
+        conn.execute("update open_questions set answer = 'yes', answered_at = now() where id = %s", (q_missing,))
+    monkeypatch.setattr(db, "catalog", lambda: [])
+    app2 = fake_app()
+    assert run(main.process_answers(app2, db)) == 1
+    assert app2.bot.calls[0]["text"] == "Here is the answer to your question:\nyes"
+
+
+def test_poll_loop_sends_due_answer(bot, db, monkeypatch):
+    _, qid = insert_answered_question(db, "When do you deliver?", "Mon-Sat.")
+    app = main.build_app("123:TEST", bot, poll_seconds=0.01)
+    sent_calls = []
+
+    async def fake_send(_self, chat_id, text, **kwargs):
+        sent_calls.append({"chat_id": chat_id, "text": text, **kwargs})
+
+    async def stop_sleep(_seconds):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(type(app.bot), "send_message", fake_send)
+    monkeypatch.setattr(main.asyncio, "sleep", stop_sleep)
+
+    async def drive_one_pass():
+        await app.post_init(app)
+        try:
+            await app.bot_data["receipt_task"]
+        except asyncio.CancelledError:
+            pass
+
+    run(drive_one_pass())
+
+    assert len(sent_calls) == 1
+    assert sent_calls[0]["chat_id"] == CHAT
+    assert "Mon-Sat." in sent_calls[0]["text"]
+    assert scalar(db, "select answer_sent_at is not null from open_questions where id = %s", qid) is True
+
+
+def test_reply_at_business_hour_edges(db, reader, monkeypatch):
+    answer(reader, monkeypatch, intent="question", reply="ignored")
+
+    bot_open = main.OrderBot(
+        db,
+        reader,
+        now_fn=lambda: datetime(2026, 12, 14, 8, 0, tzinfo=ZoneInfo("Asia/Manila")),
+    )
+    at_open = run(bot_open.on_text(CAFE, CHAT, "What is your return policy?"))
+    assert "soon" in at_open.text.lower()
+
+    bot_close = main.OrderBot(
+        db,
+        reader,
+        now_fn=lambda: datetime(2026, 12, 14, 17, 0, tzinfo=ZoneInfo("Asia/Manila")),
+    )
+    at_close = run(bot_close.on_text(CAFE, CHAT, "What is your delivery schedule?"))
+    assert "soon" not in at_close.text.lower()
+    assert "tomorrow" in at_close.text.lower()

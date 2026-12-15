@@ -61,7 +61,8 @@ def test_question_with_draft_shows_reminder(bot, db, reader, monkeypatch):
 
     reply = run(bot.on_text(CAFE, CHAT, "when do you deliver?"))
 
-    assert sentence in reply.text
+    assert sentence not in reply.text
+    assert "I've passed your question to our team" in reply.text
     assert "You still have an open draft\n\n" in reply.text
     assert "Draft order" not in reply.text
     assert "1. Barista Almond Milk 1L\n   2 × Carton of 12" in reply.text
@@ -136,7 +137,8 @@ def test_reminder_unpriced_sku_omits_total_and_buttons(bot, db, reader, monkeypa
         reply = run(bot.on_text(CAFE, CHAT, "when do you deliver?"))
 
         assert reply.order_id is None
-        assert sentence in reply.text
+        assert sentence not in reply.text
+        assert "I've passed your question to our team" in reply.text
         assert f"{OPEN_DRAFT_REMINDER}:" in reply.text
         assert OAT in reply.text
         assert RESEND_ORDER_REPLY in reply.text
