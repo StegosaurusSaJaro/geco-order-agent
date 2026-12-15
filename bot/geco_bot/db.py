@@ -47,6 +47,10 @@ def _format_history(rows: list[dict]) -> list[dict]:
     return result
 
 
+def _sent_order(sent_at, telegram_message_id, message_id) -> tuple:
+    return sent_at, telegram_message_id or 0, str(message_id or "")
+
+
 @dataclass(frozen=True)
 class Customer:
     id: str
@@ -231,21 +235,35 @@ class Database:
         seen = set()
         rows = []
         with self.pool.connection() as conn, conn.transaction():
-            listed = {
-                normalize_word(row["word"]): row["id"]
-                for row in conn.execute("select id, word from word_log where order_id = %s and listed", (order_id,))
+            held = conn.execute(
+                "select id, word, message_id::text, created_at from word_log"
+                " where order_id = %s and listed order by id for update",
+                (order_id,),
+            ).fetchall()
+            sent = {
+                row["id"]: _sent_order(row["created_at"], row["telegram_message_id"], row["id"])
+                for row in conn.execute(
+                    "select id::text, created_at, telegram_message_id from messages where id = any(%s::uuid[])",
+                    ([message_id, *(row["message_id"] for row in held)],),
+                )
             }
+            incoming = sent.get(message_id)
+            listed = {normalize_word(row["word"]): row for row in held}
             for item in items:
                 key = normalize_word(item["word"])
                 if key in seen:
                     continue
                 seen.add(key)
                 if key in listed:
-                    conn.execute(
-                        "update word_log set quantity = %s, buyer_unit = %s, message_id = coalesce(%s, message_id)"
-                        " where id = %s and listed",
-                        (item["quantity"], item["buyer_unit"], message_id, listed[key]),
-                    )
+                    row = listed[key]
+                    held_order = sent.get(row["message_id"]) or _sent_order(row["created_at"], None, None)
+                    if incoming is None or incoming >= held_order:
+                        conn.execute(
+                            "update word_log set quantity = %s, buyer_unit = %s,"
+                            " message_id = coalesce(%s, message_id)"
+                            " where id = %s and listed",
+                            (item["quantity"], item["buyer_unit"], message_id, row["id"]),
+                        )
                     continue
                 rows.append(
                     conn.execute(
@@ -277,7 +295,8 @@ class Database:
                 " w.status::text, w.listed, coalesce("
                 "     (select m.conversation_id from messages m where m.id = w.message_id),"
                 "     (select o.conversation_id from orders o where o.id = w.order_id))::text as conversation_id,"
-                " coalesce((select m.created_at from messages m where m.id = w.message_id), w.created_at) as asked_at"
+                " coalesce((select m.created_at from messages m where m.id = w.message_id), w.created_at) as asked_at,"
+                " (select m.telegram_message_id from messages m where m.id = w.message_id) as telegram_message_id"
                 " from word_log w where w.customer_id = %s and (w.listed or w.id = %s)"
                 " order by w.id for update",
                 (customer.id, log_id),
@@ -307,7 +326,13 @@ class Database:
             ]
             latest = {
                 normalize_word(row["word"]): row
-                for row in sorted(listed_here, key=lambda row: (row["asked_at"], row["id"]))
+                for row in sorted(
+                    listed_here,
+                    key=lambda row: (
+                        _sent_order(row["asked_at"], row["telegram_message_id"], row["message_id"]),
+                        row["id"],
+                    ),
+                )
             }
             key = normalize_word(word["word"])
             quantity = latest[key]["quantity"]

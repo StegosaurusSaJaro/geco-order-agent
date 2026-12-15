@@ -257,3 +257,50 @@ def test_draft_started_by_a_tap_keeps_missing_words_listed(bot, db, reader, monk
     _, order_id, token = button.callback_data.split(":")
     confirmed = run(bot.on_button(CAFE, CHAT, "confirm", order_id, token))
     assert "Not included yet: asukal puti" in confirmed.text
+
+
+def oatsyde_item(quantity):
+    return {
+        "word": "oatsyde",
+        "quantity": quantity,
+        "buyer_unit": "none",
+        "question_kind": learning.TEACHABLE_KIND,
+        "offered_skus": [ALMOND],
+    }
+
+
+def saved_message(db, quantity, telegram_message_id=None):
+    customer_id = db.customer_by_telegram_id(CAFE).id
+    conversation_id = db.conversation_id(customer_id, CHAT)
+    body = f"{quantity} oatsyde"
+    return db.save_message(conversation_id, "in", "customer", "text", body, telegram_message_id)
+
+
+def log_late(db, message_id, order_id, quantity):
+    customer_id = db.customer_by_telegram_id(CAFE).id
+    db.log_words(message_id, customer_id, order_id, [oatsyde_item(quantity)])
+
+
+def test_an_older_message_handled_late_keeps_the_newer_amount(bot, db, reader, monkeypatch):
+    older_message_id = saved_message(db, 5)
+    draft = say(bot, reader, monkeypatch, known_line(), unknown_line("oatsyde", 3))
+    log_late(db, older_message_id, draft.order_id, 5)
+    tap(bot, log_id(db, "oatsyde"), ALMOND)
+    assert scalar(db, LINES_SQL) == {EGGS: 1, ALMOND: 3}
+
+
+def test_messages_sent_at_the_same_time_order_by_telegram_id(bot, db, reader, monkeypatch):
+    draft = say(bot, reader, monkeypatch, known_line(), unknown_line("oatsyde", 1))
+    on_order_id = log_id(db, "oatsyde")
+    earlier_message_id = saved_message(db, 5, telegram_message_id=1)
+    later_message_id = saved_message(db, 3, telegram_message_id=2)
+    with db.pool.connection() as conn:
+        conn.execute(
+            "update messages set created_at = now() where id = any(%s::uuid[])",
+            ([earlier_message_id, later_message_id],),
+        )
+    log_late(db, later_message_id, draft.order_id, 3)
+    log_late(db, earlier_message_id, draft.order_id, 5)
+    log_late(db, earlier_message_id, None, 5)
+    tap(bot, on_order_id, ALMOND)
+    assert scalar(db, LINES_SQL) == {EGGS: 1, ALMOND: 3}
