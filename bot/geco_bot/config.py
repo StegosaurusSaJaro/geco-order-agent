@@ -21,6 +21,10 @@ class Settings:
     FLOOD_MAX_MESSAGES: int = 8
     FLOOD_WINDOW_SECONDS: int = 60
     REPEAT_MAX_MESSAGES: int = 3
+    business_days: tuple[int, ...] = (0, 1, 2, 3, 4, 5)
+    business_start_hour: int = 8
+    business_end_hour: int = 17
+    business_timezone: str = "Asia/Manila"
 
 
 def load_settings() -> Settings:
@@ -37,4 +41,12 @@ def load_settings() -> Settings:
         FLOOD_MAX_MESSAGES=int(os.environ.get("FLOOD_MAX_MESSAGES") or "8"),
         FLOOD_WINDOW_SECONDS=int(os.environ.get("FLOOD_WINDOW_SECONDS") or "60"),
         REPEAT_MAX_MESSAGES=int(os.environ.get("REPEAT_MAX_MESSAGES") or "3"),
+        business_days=tuple(
+            int(d.strip())
+            for d in (os.environ.get("BUSINESS_DAYS") or "0,1,2,3,4,5").split(",")
+            if d.strip()
+        ),
+        business_start_hour=int(os.environ.get("BUSINESS_START_HOUR") or "8"),
+        business_end_hour=int(os.environ.get("BUSINESS_END_HOUR") or "17"),
+        business_timezone=os.environ.get("BUSINESS_TIMEZONE") or "Asia/Manila",
     )

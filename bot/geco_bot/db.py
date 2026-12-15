@@ -68,6 +68,7 @@ class Database:
             check=ConnectionPool.check_connection,
             open=True,
         )
+        self._answer_send_failures: set[int] = set()
 
     def close(self):
         self.pool.close()
@@ -837,12 +838,52 @@ class Database:
         food_safety: bool = False,
     ) -> int:
         with self.pool.connection() as conn:
+            existing = conn.execute(
+                "select id from open_questions"
+                " where conversation_id = %s and question = %s and answer is null"
+                " order by id limit 1",
+                (conversation_id, question),
+            ).fetchone()
+            if existing:
+                return existing["id"]
             row = conn.execute(
                 "insert into open_questions (conversation_id, question, kind, sku, fact, food_safety)"
                 " values (%s, %s, %s, %s, %s, %s) returning id",
                 (conversation_id, question, kind, sku, fact, food_safety),
             ).fetchone()
         return row["id"]
+
+    def claim_due_answer(self) -> dict | None:
+        with self.pool.connection() as conn:
+            row = conn.execute(
+                "update open_questions q set answer_sent_at = now()"
+                " from conversations c"
+                " where q.id = ("
+                "     select id from open_questions"
+                "     where answer is not null and answer_sent_at is null"
+                "     order by answered_at nulls last, id"
+                "     limit 1"
+                "     for update skip locked"
+                " ) and c.id = q.conversation_id"
+                " returning q.id, q.conversation_id::text, q.question, q.answer, c.telegram_chat_id"
+            ).fetchone()
+        return row
+
+    def clear_answer_sent(self, question_id: int) -> None:
+        with self.pool.connection() as conn:
+            conn.execute(
+                "update open_questions set answer_sent_at = null where id = %s",
+                (question_id,),
+            )
+
+    def record_answer_send_failure(self, question_id: int) -> bool:
+        if question_id in self._answer_send_failures:
+            return False
+        self._answer_send_failures.add(question_id)
+        return True
+
+    def clear_answer_send_failure(self, question_id: int) -> None:
+        self._answer_send_failures.discard(question_id)
 
 
 class StockShort(Exception):
