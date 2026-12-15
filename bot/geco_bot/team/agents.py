@@ -30,7 +30,9 @@ AGENT_NAMES = ("operations", "restock", "follow_up")
 OFFER_ID_PATTERN = re.compile(r"offer #(\d+)")
 
 
-def sanitize_prompt_name(value: str) -> str:
+def sanitize_prompt_name(value: str | None) -> str:
+    if value is None:
+        return "unknown"
     return re.sub(r"[\s\x00-\x1f\x7f]+", " ", value.replace("|", "")).strip()
 
 
@@ -124,7 +126,7 @@ def _build_operations_prompt(inputs: store.TeamInputs, as_of: date, job: dict | 
     lines = [f"Date: {as_of.isoformat()}"]
     goal_text = (job.get("staff_text") or job.get("text") or job.get("reason")) if job else None
     if goal_text:
-        lines.append(f"Goal/Question: {goal_text}")
+        lines.append(f"Goal/Question: {sanitize_prompt_name(goal_text)}")
     lines.append("Plan items:")
     plan_lines = [
         f"- restock:{order.sku} | {sanitize_prompt_name(order.name)} | supplier={sanitize_prompt_name(order.supplier)} | packs={order.packs} ({order.quantity} units) | stock={order.stock_qty} | on_the_way={order.on_the_way_qty} | expected_sales={order.expected_sales} | min={order.min_stock}"

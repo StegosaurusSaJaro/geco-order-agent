@@ -114,6 +114,32 @@ def test_each_job_gets_company_and_its_own_file_only(db, tmp_path, monkeypatch):
             assert sentinels[other] not in instruction
 
 
+def test_typed_question_gets_company_and_operations_only(db, tmp_path, monkeypatch):
+    _seed_prototype(db)
+    sentinels = _write_sentinel_instructions(tmp_path)
+    loaded = agents.load_instructions(tmp_path)
+    monkeypatch.setattr(agents, "INSTRUCTIONS", loaded)
+
+    captured: list[tuple[str, str, type]] = []
+
+    def fake_invoke(agent_name, model, instruction, prompt, schema):
+        captured.append((agent_name, instruction, schema))
+        return context.ChatDecision(answer="running_low")
+
+    monkeypatch.setattr(agents, "invoke_llm", fake_invoke)
+    _, result = _ask_and_handle(db, "anything running low?")
+
+    assert result["reply_view"]["key"] == "running_low"
+    assert len(captured) == 1
+    agent_name, instruction, schema = captured[0]
+    assert agent_name == "operations"
+    assert schema is context.ChatDecision
+    assert sentinels["company.md"] in instruction
+    assert sentinels["operations.md"] in instruction
+    assert sentinels["restock.md"] not in instruction
+    assert sentinels["follow_up.md"] not in instruction
+
+
 def test_restock_cannot_message_a_buyer(db, monkeypatch):
     buyer_ids, _ = _seed_prototype(db)
 
@@ -552,15 +578,17 @@ def test_operations_prompt_includes_staff_question_text(db, monkeypatch):
 
     def fake_ops(agent_name, model, instruction, prompt, schema):
         seen_prompts.append(prompt)
-        return agents.OperationsOutput(
+        return context.ChatDecision(
+            answer="prepare",
             items=[agents.OperationsPlanItem(task="restock:DRY-CRM-1L", reason="ok")],
-            summary="ok",
         )
 
     monkeypatch.setattr(agents, "invoke_llm", fake_ops)
-    _ask_and_handle(db, "Only restock the cream, please. ZZQUESTION")
+    _, result = _ask_and_handle(db, "Only restock the cream, please. ZZQUESTION")
     assert len(seen_prompts) == 1
     assert "ZZQUESTION" in seen_prompts[0]
+    assert result["reply_view"]["key"] != "ai_failure_reply"
+    assert result["reply_view"]["key"] == "prepare"
 
 
 def test_no_skip_in_instructions_or_schemas():

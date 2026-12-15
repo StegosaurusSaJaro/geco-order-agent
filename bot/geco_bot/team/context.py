@@ -67,15 +67,17 @@ def build_briefing(
         jobs = store.load_goal_jobs(db, current_goal["id"])
         orders = store.load_goal_supplier_orders(db, current_goal["id"])
         goal_lines = [
-            f"Current goal #{current_goal['id']}: {current_goal.get('staff_text') or ''}",
+            f"Current goal #{current_goal['id']}: {agents.sanitize_prompt_name(current_goal.get('staff_text') or '')}",
             f"Jobs ({len(jobs)}):",
         ]
         for job in jobs:
-            goal_lines.append(f"- #{job['id']} {job['agent']} {job['task']} [{job['status']}]")
+            goal_lines.append(
+                f"- #{job['id']} {agents.sanitize_prompt_name(job['agent'])} {agents.sanitize_prompt_name(job['task'])} [{agents.sanitize_prompt_name(job['status'])}]"
+            )
         goal_lines.append(f"Supplier orders ({len(orders)}):")
         for order in orders:
             supplier = agents.sanitize_prompt_name(order.get("supplier") or "unknown")
-            goal_lines.append(f"- #{order['id']} {supplier} [{order['status']}]")
+            goal_lines.append(f"- #{order['id']} {supplier} [{agents.sanitize_prompt_name(order['status'])}]")
         sections.append("\n".join(goal_lines))
     else:
         sections.append("Current goal: none")
@@ -86,9 +88,9 @@ def build_briefing(
             staff = msg.get("staff_text")
             reply = msg.get("reply")
             if staff:
-                msg_lines.append(f"- Staff: {staff}")
+                msg_lines.append(f"- Staff: {agents.sanitize_prompt_name(staff)}")
             if reply:
-                msg_lines.append(f"- Reply: {reply[:MAX_BRIEFING_REPLY_LEN]}")
+                msg_lines.append(f"- Reply: {agents.sanitize_prompt_name(reply)[:MAX_BRIEFING_REPLY_LEN]}")
         sections.append("\n".join(msg_lines))
     else:
         sections.append("Recent chat messages: none")
