@@ -243,15 +243,18 @@ class OrderBot:
     def _render_draft(
         self, customer, draft: dict, heading: str = orders.DRAFT_HEADING
     ) -> tuple[str, str | None, str | None]:
+        removed = self.db.reprice_draft(draft["id"], customer.id, customer.tier_id)
         products = self.db.price_and_stock(
             customer.tier_id, [line["sku"] for line in draft["lines"]], customer_id=customer.id
         )
         lines, unpriced, total = orders.price_lines(draft["lines"], products)
-        if unpriced:
-            return join(orders.dropped_text(unpriced), RESEND_ORDER_REPLY), None, None
+        if not lines:
+            return join(orders.dropped_text(removed or unpriced), RESEND_ORDER_REPLY), None, None
         body = orders.draft_text(
             lines, products, total, [], heading=heading, not_included=self.db.listed_words(draft["id"])
         )
+        if removed:
+            body = join(body, orders.dropped_text(removed))
         return body, draft["id"], orders.draft_token(lines)
 
     def compose(
@@ -459,8 +462,6 @@ class OrderBot:
             if outcome == "stale":
                 current_draft = self.db.open_draft(customer.id, conversation_id)
                 if current_draft and current_draft.get("lines"):
-                    self.db.reprice_draft(current_draft["id"], customer.id, customer.tier_id)
-                    current_draft = self.db.open_draft(customer.id, conversation_id)
                     body, fresh_order_id, fresh_token = self._render_draft(customer, current_draft)
                     text = join(STALE_DRAFT_REPLY, body)
                 else:

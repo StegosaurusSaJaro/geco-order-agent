@@ -182,6 +182,10 @@ def test_ended_offer_makes_confirm_stale(bot, db, reader, monkeypatch):
     assert scalar(db, "select status::text from orders where id = %s", draft.order_id) == "draft"
     assert scalar(db, "select stock_qty from products where sku = %s", OAT) == stock_before
 
+    confirmed = run(bot.on_button(CAFE, CHAT, "confirm", stale_reply.order_id, stale_reply.draft_token))
+    assert "confirmed" in confirmed.text
+    assert scalar(db, "select status::text from orders where id = %s", draft.order_id) == "confirmed"
+
 
 def test_new_offer_makes_confirm_stale(bot, db, reader, monkeypatch):
     _set_cost(db, OAT, Decimal("18.00"))
@@ -288,3 +292,57 @@ def test_confirm_locks_products_in_sku_order(bot, db, reader, monkeypatch):
         "from products" in sql and "order by" in sql and "sku" in sql and "for update" in sql
         for sql in executed_sql
     )
+
+
+def test_switched_off_product_rest_of_draft_confirms(bot, db, reader, monkeypatch):
+    oat_before = scalar(db, "select stock_qty from products where sku = %s", OAT)
+    eggs_before = scalar(db, "select stock_qty from products where sku = %s", EGGS)
+    oat_name = scalar(db, "select name from products where sku = %s", OAT)
+    eggs_name = scalar(db, "select name from products where sku = %s", EGGS)
+
+    answer(reader, monkeypatch, intent="order", reply="Got it.", lines=TWO_LINES)
+    draft = run(bot.on_text(CAFE, CHAT, "2 ctn oat milk and 1 tray eggs"))
+
+    with db.pool.connection() as conn:
+        conn.execute("update products set active = false where sku = %s", (EGGS,))
+
+    stale_reply = run(bot.on_button(CAFE, CHAT, "confirm", draft.order_id, draft.draft_token))
+
+    assert stale_reply.text.startswith(main.STALE_DRAFT_REPLY)
+    assert stale_reply.order_id == draft.order_id
+    assert stale_reply.draft_token is not None
+    assert oat_name in stale_reply.text
+    assert eggs_name in stale_reply.text
+    assert f". {eggs_name}" not in stale_reply.text
+    assert scalar(db, "select status::text from orders where id = %s", draft.order_id) == "draft"
+
+    confirmed = run(bot.on_button(CAFE, CHAT, "confirm", stale_reply.order_id, stale_reply.draft_token))
+    assert "confirmed" in confirmed.text
+    assert scalar(db, "select status::text from orders where id = %s", draft.order_id) == "confirmed"
+    assert scalar(db, "select stock_qty from products where sku = %s", OAT) == oat_before - Decimal("2.00")
+    assert scalar(db, "select stock_qty from products where sku = %s", EGGS) == eggs_before
+
+
+def test_reshown_draft_confirms_first_tap(bot, db, reader, monkeypatch):
+    _set_cost(db, OAT, Decimal("18.00"))
+    offer_id = _insert_offer(db, OAT, Decimal("10.00"))
+
+    answer(reader, monkeypatch, intent="order", reply="Got it.", lines=ONE_OAT)
+    draft = run(bot.on_text(CAFE, CHAT, "2 ctn oat milk"))
+    assert scalar(db, "select unit_price from order_lines where order_id = %s", draft.order_id) == Decimal("25.65")
+
+    with db.pool.connection() as conn:
+        conn.execute(
+            "update offers set starts_at = now() - interval '2 days', ends_at = now() - interval '1 second' where id = %s",
+            (offer_id,),
+        )
+
+    answer(reader, monkeypatch, intent="chit-chat", reply="Hello!", lines=[])
+    reshown = run(bot.on_text(CAFE, CHAT, "hello"))
+    assert "$28.50" in reshown.text
+
+    confirmed = run(bot.on_button(CAFE, CHAT, "confirm", reshown.order_id, reshown.draft_token))
+    assert "confirmed" in confirmed.text
+    assert "$57.00" in confirmed.text
+    assert scalar(db, "select status::text from orders where id = %s", draft.order_id) == "confirmed"
+    assert scalar(db, "select unit_price from order_lines where order_id = %s", draft.order_id) == Decimal("28.50")

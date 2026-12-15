@@ -408,16 +408,19 @@ class Database:
         )
         return order_id, started
 
-    def _reprice_order_lines(self, conn, order_id: str, customer_id: str, tier_id: int) -> None:
-        skus = [
-            r["sku"]
-            for r in conn.execute(
-                "select distinct sku from order_lines where order_id = %s and version = %s",
-                (order_id, LINE_VERSION),
-            ).fetchall()
-        ]
-        if not skus:
-            return
+    def _reprice_order_lines(self, conn, order_id: str, customer_id: str, tier_id: int) -> list[str]:
+        rows = conn.execute(
+            "select ol.sku, p.name"
+            " from order_lines ol"
+            " left join products p on p.sku = ol.sku"
+            " where ol.order_id = %s and ol.version = %s"
+            " order by ol.line_no",
+            (order_id, LINE_VERSION),
+        ).fetchall()
+        if not rows:
+            return []
+        skus = list(dict.fromkeys(r["sku"] for r in rows))
+        names_by_sku = {r["sku"]: (r["name"] or r["sku"]) for r in rows}
         priced = self.price_and_stock(tier_id, skus, conn, customer_id=customer_id)
         for sku, info in priced.items():
             conn.execute(
@@ -425,6 +428,13 @@ class Database:
                 " where order_id = %s and version = %s and sku = %s",
                 (info["unit_price"], info["unit_price"], info["offer_id"], order_id, LINE_VERSION, sku),
             )
+        inactive_skus = [sku for sku in skus if sku not in priced]
+        if inactive_skus:
+            conn.execute(
+                "delete from order_lines where order_id = %s and version = %s and sku = any(%s)",
+                (order_id, LINE_VERSION, inactive_skus),
+            )
+        return [names_by_sku[sku] for sku in inactive_skus]
 
     def delete_stale_words(self, days: int) -> int:
         with self.pool.connection() as conn:
@@ -584,20 +594,21 @@ class Database:
                 )
         return "updated"
 
-    def reprice_draft(self, order_id: str, customer_id: str, tier_id: int) -> None:
+    def reprice_draft(self, order_id: str, customer_id: str, tier_id: int) -> list[str]:
         with self.pool.connection() as conn, conn.transaction():
             draft = conn.execute(
                 "select id from orders where id = %s and customer_id = %s and status = 'draft' for update",
                 (order_id, customer_id),
             ).fetchone()
             if draft is None:
-                return
-            self._reprice_order_lines(conn, order_id, customer_id, tier_id)
+                return []
+            removed = self._reprice_order_lines(conn, order_id, customer_id, tier_id)
             conn.execute(
                 "update orders set total = coalesce((select sum(line_total) from order_lines where order_id = %s and version = %s), 0),"
                 " updated_at = now() where id = %s",
                 (order_id, LINE_VERSION, order_id),
             )
+            return removed
 
     def order_belongs_to(self, order_id: str, customer_id: str, conversation_id: str) -> bool:
         with self.pool.connection() as conn:
