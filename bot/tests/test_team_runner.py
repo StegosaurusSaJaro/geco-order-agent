@@ -14,7 +14,7 @@ from test_team_store import (
 
 
 def _ask_and_handle(db, text: str = "What should we prepare for?") -> tuple[int, dict]:
-    goal_id = staff_call(db, "select create_goal('question', %s)", text)
+    goal_id = staff_call(db, "select create_goal('question', %s, %s)", text, text)
     result = runner.handle_goal(db, goal_id, AS_OF)
     return goal_id, result
 
