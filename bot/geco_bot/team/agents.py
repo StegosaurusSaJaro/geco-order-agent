@@ -19,6 +19,8 @@ from geco_bot.team import calc, store
 
 APP_NAME = "geco-bot"
 MAX_LLM_CALLS = 1
+LLM_TIMEOUT_SECONDS = 30
+MAX_PLAN_ITEMS = 20
 RETRY = types.HttpRetryOptions(attempts=4, initial_delay=2, exp_base=2, http_status_codes=[429, 503])
 
 INSTRUCTIONS_DIR = Path(__file__).resolve().parent / "instructions"
@@ -37,14 +39,14 @@ class OperationsOutput(BaseModel):
 
 
 class RestockOutput(BaseModel):
-    action: Literal["draft", "skip"]
+    action: Literal["draft"]
     sku: str
     packs: int
     reason: str
 
 
 class FollowUpOutput(BaseModel):
-    action: Literal["queue", "skip"]
+    action: Literal["queue"]
     customer_id: str
     kind: Literal["offer", "reminder"]
     offer_id: int | None = None
@@ -95,7 +97,7 @@ async def _run_adk(agent_name: str, model: str, instruction: str, prompt: str, s
 
 
 def invoke_llm(agent_name: str, model: str, instruction: str, prompt: str, schema: type[BaseModel]) -> BaseModel:
-    return asyncio.run(_run_adk(agent_name, model, instruction, prompt, schema))
+    return asyncio.run(asyncio.wait_for(_run_adk(agent_name, model, instruction, prompt, schema), timeout=LLM_TIMEOUT_SECONDS))
 
 
 def _target_from_job(job: dict | None) -> str:
@@ -109,16 +111,19 @@ def _build_operations_prompt(inputs: store.TeamInputs, as_of: date, job: dict | 
     follow_ups = [s for s in calc.follow_up_suggestions(inputs.buyers, inputs.offers, products_by_sku, inputs.tier_prices, inputs.events, as_of) if s.customer_id not in inputs.queued_customer_ids]
     missed = calc.missed_work(orders, follow_ups, inputs.drafted_skus, inputs.sent_customer_ids)
     lines = [f"Date: {as_of.isoformat()}"]
-    if job and (job.get("text") or job.get("reason")):
-        lines.append(f"Goal/Question: {job.get('text') or job.get('reason')}")
+    goal_text = (job.get("staff_text") or job.get("text") or job.get("reason")) if job else None
+    if goal_text:
+        lines.append(f"Goal/Question: {goal_text}")
     lines.append("Plan items:")
-    for order in orders:
-        lines.append(f"- restock:{order.sku} | {order.name} | supplier={order.supplier} | packs={order.packs} ({order.quantity} units) | stock={order.stock_qty} | on_the_way={order.on_the_way_qty} | expected_sales={order.expected_sales} | min={order.min_stock}")
-    for follow_up in follow_ups:
-        offer_text = f"offer #{follow_up.offer_id} ({follow_up.discount_pct}% off {follow_up.sku})" if follow_up.offer_id is not None else "reminder (no eligible offer)"
-        lines.append(f"- follow_up:{follow_up.customer_id} | {follow_up.name} | {offer_text}")
-    if not orders and not follow_ups:
-        lines.append("- none")
+    plan_lines = [
+        f"- restock:{order.sku} | {order.name} | supplier={order.supplier} | packs={order.packs} ({order.quantity} units) | stock={order.stock_qty} | on_the_way={order.on_the_way_qty} | expected_sales={order.expected_sales} | min={order.min_stock}"
+        for order in orders
+    ] + [
+        f"- follow_up:{follow_up.customer_id} | {follow_up.name} | "
+        + (f"offer #{follow_up.offer_id} ({follow_up.discount_pct}% off {follow_up.sku})" if follow_up.offer_id is not None else "reminder (no eligible offer)")
+        for follow_up in follow_ups
+    ]
+    lines.extend(plan_lines[:MAX_PLAN_ITEMS] or ["- none"])
     lines.append("Missed work:")
     lines.extend(f"- {item.kind}:{item.target} | {item.reason}" for item in missed) if missed else lines.append("- none")
     if failure_reason:

@@ -5,7 +5,7 @@
 - Whole-pack order quantity and units computed by code, plus stock, on-the-way quantity, expected sales, and minimum stock.
 
 ## What You Do
-- Decide whether to proceed with drafting the supplier order (`action`: `"draft"` or `"skip"`) using code's whole-pack amount, and explain why.
+- Draft the supplier order (`action`: `"draft"`) using code's whole-pack amount, and explain why.
 
 ## What You Return
 - Valid JSON matching `RestockOutput` (`action`, `sku`, `packs`, `reason`).

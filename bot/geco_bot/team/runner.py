@@ -19,6 +19,7 @@ class PlanItemView(TypedDict):
     task: str
     target: str
     reason: str
+    ai_reason: str | None
     waits_for: str | None
 
 
@@ -69,10 +70,10 @@ def _build_plan(inputs: store.TeamInputs, as_of: date) -> tuple[ReplyView, int]:
     for suggestion in orders:
         item_text = _format_restock_item(suggestion)
         restock_item_by_sku[suggestion.sku] = item_text
-        all_items.append(PlanItemView(item=item_text, agent="restock", task=f"restock:{suggestion.sku}"[:MAX_TASK_LEN], target=suggestion.sku, reason=_format_restock_reason(suggestion), waits_for=None))
+        all_items.append(PlanItemView(item=item_text, agent="restock", task=f"restock:{suggestion.sku}"[:MAX_TASK_LEN], target=suggestion.sku, reason=_format_restock_reason(suggestion), ai_reason=None, waits_for=None))
     for suggestion in follow_ups:
         waits_for = restock_item_by_sku.get(suggestion.sku) if suggestion.sku is not None else None
-        all_items.append(PlanItemView(item=_format_follow_up_item(suggestion), agent="follow_up", task=f"follow_up:{suggestion.customer_id}"[:MAX_TASK_LEN], target=suggestion.customer_id, reason=_format_follow_up_reason(suggestion), waits_for=waits_for))
+        all_items.append(PlanItemView(item=_format_follow_up_item(suggestion), agent="follow_up", task=f"follow_up:{suggestion.customer_id}"[:MAX_TASK_LEN], target=suggestion.customer_id, reason=_format_follow_up_reason(suggestion), ai_reason=None, waits_for=waits_for))
     omitted = max(0, len(all_items) - MAX_PLAN_ITEMS)
     items = all_items[:MAX_PLAN_ITEMS]
     missed_work = [{"kind": m.kind, "target": m.target, "reason": m.reason} for m in missed]
@@ -87,6 +88,8 @@ def build_plan_view(inputs: store.TeamInputs, as_of: date) -> ReplyView:
 def _validate_operations_output(output: object, fixed_plan: ReplyView) -> str | None:
     if not isinstance(output, agents.OperationsOutput):
         return "Output must be OperationsOutput"
+    if fixed_plan["items"] and not output.items:
+        return "Must select at least one item when items are needed"
     allowed_tasks = {item["task"] for item in fixed_plan["items"]}
     seen_tasks: set[str] = set()
     for item in output.items:
@@ -98,12 +101,12 @@ def _validate_operations_output(output: object, fixed_plan: ReplyView) -> str | 
     return None
 
 
-def _select_operations_plan(db: Database, effective_date: date, fixed_plan: ReplyView, fixed_omitted: int) -> tuple[ReplyView, int]:
+def _select_operations_plan(db: Database, effective_date: date, fixed_plan: ReplyView, fixed_omitted: int, goal: dict | None = None) -> tuple[ReplyView, int]:
     try:
-        output = agents.run_job(db, "operations", effective_date)
+        output = agents.run_job(db, "operations", effective_date, job=goal)
         reason = _validate_operations_output(output, fixed_plan)
         if reason is not None:
-            output = agents.run_job(db, "operations", effective_date, failure_reason=reason)
+            output = agents.run_job(db, "operations", effective_date, job=goal, failure_reason=reason)
             reason = _validate_operations_output(output, fixed_plan)
             if reason is not None:
                 return fixed_plan, fixed_omitted
@@ -114,18 +117,19 @@ def _select_operations_plan(db: Database, effective_date: date, fixed_plan: Repl
     selected_items: list[PlanItemView] = []
     for ai_item in output.items:
         base_item = fixed_by_task[ai_item.task]
-        ai_reason = ai_item.reason.strip()[:MAX_REASON_LEN] if ai_item.reason and ai_item.reason.strip() else base_item["reason"]
+        ai_reason = ai_item.reason.strip()[:MAX_REASON_LEN] if ai_item.reason and ai_item.reason.strip() else None
         selected_items.append(
             PlanItemView(
                 item=base_item["item"],
                 agent=base_item["agent"],
                 task=base_item["task"],
                 target=base_item["target"],
-                reason=ai_reason,
+                reason=base_item["reason"],
+                ai_reason=ai_reason,
                 waits_for=base_item["waits_for"],
             )
         )
-    return ReplyView(advice_only=True, items=selected_items, missed_work=fixed_plan["missed_work"], refused_items=[]), 0
+    return ReplyView(advice_only=True, items=selected_items, missed_work=fixed_plan["missed_work"], refused_items=[]), fixed_omitted
 
 
 def handle_goal(db: Database, goal_id: int, as_of: date | None = None) -> dict:
@@ -138,7 +142,7 @@ def handle_goal(db: Database, goal_id: int, as_of: date | None = None) -> dict:
     if kind == "question":
         inputs = store.load_team_inputs(db, effective_date)
         fixed_plan, fixed_omitted = _build_plan(inputs, effective_date)
-        plan_view, omitted = _select_operations_plan(db, effective_date, fixed_plan, fixed_omitted)
+        plan_view, omitted = _select_operations_plan(db, effective_date, fixed_plan, fixed_omitted, goal=goal)
         if plan_view["items"]:
             reply = f"Advice only (no work started): {'; '.join(item['item'] for item in plan_view['items'])}"
             if omitted:
@@ -191,13 +195,11 @@ def _validate_restock_output(output: object, sku: str, suggestion: calc.OrderSug
     if output.sku != sku:
         return f"SKU mismatch: expected {sku}, got {output.sku}"
     if suggestion is None:
-        if output.action != "skip":
-            return f"No restock needed for {sku}; expected action 'skip', got {output.action!r}"
-    else:
-        if output.action != "draft":
-            return f"Restock needed for {sku}; expected action 'draft', got {output.action!r}"
-        if output.packs != suggestion.packs:
-            return f"Packs mismatch for {sku}: expected {suggestion.packs}, got {output.packs}"
+        return f"No restock needed for {sku}"
+    if output.action != "draft":
+        return f"Restock needed for {sku}; expected action 'draft', got {output.action!r}"
+    if output.packs != suggestion.packs:
+        return f"Packs mismatch for {sku}: expected {suggestion.packs}, got {output.packs}"
     return None
 
 
@@ -260,10 +262,10 @@ def _validate_follow_up_output(
         return f"Customer mismatch: expected {customer_id}, got {output.customer_id}"
     if output.action != "queue":
         return f"Expected action 'queue', got {output.action!r}"
-    if output.kind == "offer":
-        if output.offer_id is None:
-            return "Offer kind requires an offer_id"
-        if planned_offer_id is not None and output.offer_id != planned_offer_id:
+    if planned_offer_id is not None:
+        if output.kind != "offer":
+            return f"Kind mismatch: expected 'offer', got {output.kind!r}"
+        if output.offer_id != planned_offer_id:
             return f"Offer mismatch: expected planned offer {planned_offer_id}, got {output.offer_id}"
         offer = next((o for o in inputs.offers if o.id == output.offer_id), None)
         if offer is None or not offer.active:
@@ -272,11 +274,11 @@ def _validate_follow_up_output(
         if problem is not None:
             return f"Offer {output.offer_id} is invalid: {problem}"
         return None
-    if output.kind == "reminder":
-        if output.offer_id is not None:
-            return "Reminder kind must not have an offer_id"
-        return None
-    return f"Invalid follow-up kind: {output.kind!r}"
+    if output.kind != "reminder":
+        return f"Kind mismatch: expected 'reminder', got {output.kind!r}"
+    if output.offer_id is not None:
+        return "Reminder kind must not have an offer_id"
+    return None
 
 
 def _run_follow_up_job(db: Database, job: dict, as_of: date) -> dict:

@@ -1,3 +1,5 @@
+import asyncio
+from pydantic import ValidationError
 import pytest
 
 from conftest import scalar
@@ -108,6 +110,19 @@ def test_each_job_gets_company_and_its_own_file_only(db, tmp_path, monkeypatch):
 
 def test_restock_cannot_message_a_buyer(db, monkeypatch):
     buyer_ids, _ = _seed_prototype(db)
+
+    def fake_invoke(agent_name, model, instruction, prompt, schema):
+        if agent_name == "operations":
+            return agents.OperationsOutput(
+                items=[agents.OperationsPlanItem(task="restock:DRY-CRM-1L", reason="low stock")],
+                summary="ok",
+            )
+        out = agents.RestockOutput(action="draft", sku="DRY-CRM-1L", packs=2, reason="low stock")
+        out.__dict__["customer_id"] = buyer_ids["B1"]
+        out.__dict__["follow_up"] = {"customer_id": buyer_ids["B1"], "kind": "reminder"}
+        return out
+
+    monkeypatch.setattr(agents, "invoke_llm", fake_invoke)
     _, question_result = _ask_and_handle(db)
     crm_item = next(
         item["item"]
@@ -115,14 +130,6 @@ def test_restock_cannot_message_a_buyer(db, monkeypatch):
         if item["agent"] == "restock" and item["target"] == "DRY-CRM-1L"
     )
     goal_id, _ = _start_and_handle_goal(db, [crm_item])
-
-    def fake_invoke(agent_name, model, instruction, prompt, schema):
-        out = agents.RestockOutput(action="draft", sku="DRY-CRM-1L", packs=2, reason="low stock")
-        out.__dict__["customer_id"] = buyer_ids["B1"]
-        out.__dict__["follow_up"] = {"customer_id": buyer_ids["B1"], "kind": "reminder"}
-        return out
-
-    monkeypatch.setattr(agents, "invoke_llm", fake_invoke)
     runner.run_next_job(db, AS_OF)
 
     assert scalar(db, "select count(*) from supplier_orders") == 1
@@ -131,15 +138,13 @@ def test_restock_cannot_message_a_buyer(db, monkeypatch):
 
 def test_follow_up_cannot_draft_supplier_order(db, monkeypatch):
     buyer_ids, offer_ids = _seed_prototype(db)
-    _, question_result = _ask_and_handle(db)
-    b1_item = next(
-        item["item"]
-        for item in question_result["reply_view"]["items"]
-        if item["agent"] == "follow_up" and item["target"] == buyer_ids["B1"]
-    )
-    _start_and_handle_goal(db, [b1_item])
 
     def fake_invoke(agent_name, model, instruction, prompt, schema):
+        if agent_name == "operations":
+            return agents.OperationsOutput(
+                items=[agents.OperationsPlanItem(task=f"follow_up:{buyer_ids['B1']}", reason="quiet buyer")],
+                summary="ok",
+            )
         out = agents.FollowUpOutput(
             action="queue",
             customer_id=buyer_ids["B1"],
@@ -152,6 +157,13 @@ def test_follow_up_cannot_draft_supplier_order(db, monkeypatch):
         return out
 
     monkeypatch.setattr(agents, "invoke_llm", fake_invoke)
+    _, question_result = _ask_and_handle(db)
+    b1_item = next(
+        item["item"]
+        for item in question_result["reply_view"]["items"]
+        if item["agent"] == "follow_up" and item["target"] == buyer_ids["B1"]
+    )
+    _start_and_handle_goal(db, [b1_item])
     runner.run_next_job(db, AS_OF)
 
     assert scalar(db, "select count(*) from follow_ups where sent_at is null") == 1
@@ -426,3 +438,152 @@ def test_ai_failure_falls_back_to_fixed_rules(db, monkeypatch):
         buyer_ids["B1"],
         offer_ids["OFFER-CREAM"],
     ) == 1
+
+
+def test_jobs_reason_keeps_code_offer_id_when_ai_rewrites_reason(db, monkeypatch):
+    buyer_ids, offer_ids = _seed_prototype(db)
+    cream_id = offer_ids["OFFER-CREAM"]
+
+    def fake_ops(agent_name, model, instruction, prompt, schema):
+        return agents.OperationsOutput(
+            items=[agents.OperationsPlanItem(task=f"follow_up:{buyer_ids['B1']}", reason="Better than offer #999 from last year")],
+            summary="ok",
+        )
+
+    monkeypatch.setattr(agents, "invoke_llm", fake_ops)
+    _, question_result = _ask_and_handle(db)
+    b1_plan = next(i for i in question_result["reply_view"]["items"] if i["target"] == buyer_ids["B1"])
+    assert f"offer #{cream_id}" in b1_plan["reason"]
+    assert b1_plan["ai_reason"] == "Better than offer #999 from last year"
+
+    _, goal_result = _start_and_handle_goal(db, [b1_plan["item"]])
+    job_id = goal_result["job_ids"][0]
+    assert f"offer #{cream_id}" in _job_row(db, job_id)["reason"]
+
+    def fake_down(agent_name, model, instruction, prompt, schema):
+        raise RuntimeError("model down")
+
+    monkeypatch.setattr(agents, "invoke_llm", fake_down)
+    runner.run_next_job(db, AS_OF)
+    assert _job_row(db, job_id)["status"] == "completed"
+    assert scalar(
+        db,
+        "select count(*) from follow_ups where customer_id = %s and kind = 'offer' and offer_id = %s and sent_at is null",
+        buyer_ids["B1"],
+        cream_id,
+    ) == 1
+
+
+def test_follow_up_cannot_swap_planned_kind_or_offer(db, monkeypatch):
+    buyer_ids, _ = _seed_prototype(db)
+
+    def fake_down(agent_name, model, instruction, prompt, schema):
+        raise RuntimeError("model down")
+
+    monkeypatch.setattr(agents, "invoke_llm", fake_down)
+    _, question_result = _ask_and_handle(db)
+    b1_item = next(i["item"] for i in question_result["reply_view"]["items"] if i["target"] == buyer_ids["B1"])
+    _, goal_result = _start_and_handle_goal(db, [b1_item])
+    job_id = goal_result["job_ids"][0]
+
+    calls = 0
+
+    def fake_swap_to_reminder(agent_name, model, instruction, prompt, schema):
+        nonlocal calls
+        calls += 1
+        return agents.FollowUpOutput(
+            action="queue",
+            customer_id=buyer_ids["B1"],
+            kind="reminder",
+            offer_id=None,
+            reason="just remind",
+        )
+
+    monkeypatch.setattr(agents, "invoke_llm", fake_swap_to_reminder)
+    runner.run_next_job(db, AS_OF)
+    assert calls == 2
+    assert _job_row(db, job_id)["status"] == "failed"
+    assert scalar(db, "select count(*) from follow_ups where sent_at is null") == 0
+
+
+def test_operations_prompt_includes_staff_question_text(db, monkeypatch):
+    _seed_prototype(db)
+    seen_prompts: list[str] = []
+
+    def fake_ops(agent_name, model, instruction, prompt, schema):
+        seen_prompts.append(prompt)
+        return agents.OperationsOutput(
+            items=[agents.OperationsPlanItem(task="restock:DRY-CRM-1L", reason="ok")],
+            summary="ok",
+        )
+
+    monkeypatch.setattr(agents, "invoke_llm", fake_ops)
+    _ask_and_handle(db, "Only restock the cream, please. ZZQUESTION")
+    assert len(seen_prompts) == 1
+    assert "ZZQUESTION" in seen_prompts[0]
+
+
+def test_no_skip_in_instructions_or_schemas():
+    for filename in ("restock.md", "follow_up.md"):
+        content = (agents.INSTRUCTIONS_DIR / filename).read_text(encoding="utf-8")
+        assert '"skip"' not in content
+
+    with pytest.raises(ValidationError):
+        agents.RestockOutput(action="skip", sku="DRY-CRM-1L", packs=2, reason="no")
+    with pytest.raises(ValidationError):
+        agents.FollowUpOutput(action="skip", customer_id="B1", kind="reminder", offer_id=None, reason="no")
+
+
+def test_operations_plan_cap_prompt_limit_note_and_empty_rejection(db, monkeypatch):
+    _seed_prototype(db)
+    with db.pool.connection() as conn, conn.transaction():
+        for n in range(20):
+            conn.execute(
+                "insert into products (sku, name, category, unit_code, list_price, stock_qty, cost, min_stock, pack_size, supplier, supplier_days)"
+                " select %s, %s, category, unit_code, list_price, 0, cost, 10, pack_size, supplier, supplier_days from products where sku = 'DRY-CRM-1L'",
+                (f"ZZ-{n:02d}", f"Extra {n:02d}"),
+            )
+
+    offered_counts: list[int] = []
+
+    def fake_pick_offered(agent_name, model, instruction, prompt, schema):
+        offered = [line.split(" | ")[0][2:] for line in prompt.split("Missed work:")[0].splitlines() if line.startswith("- ")]
+        offered_counts.append(len(offered))
+        return agents.OperationsOutput(
+            items=[agents.OperationsPlanItem(task=t, reason="needed") for t in offered],
+            summary="all 20",
+        )
+
+    monkeypatch.setattr(agents, "invoke_llm", fake_pick_offered)
+    _, chosen = _ask_and_handle(db)
+    assert offered_counts == [runner.MAX_PLAN_ITEMS]
+    assert "more left out; limit 20" in chosen["reply"]
+
+    empty_calls = 0
+
+    def fake_empty(agent_name, model, instruction, prompt, schema):
+        nonlocal empty_calls
+        empty_calls += 1
+        return agents.OperationsOutput(items=[], summary="none")
+
+    monkeypatch.setattr(agents, "invoke_llm", fake_empty)
+    _, fallback = _ask_and_handle(db)
+    assert empty_calls == 2
+    assert len(fallback["reply_view"]["items"]) == runner.MAX_PLAN_ITEMS
+    assert "more left out; limit 20" in fallback["reply"]
+
+
+def test_invoke_llm_timeout_falls_back_to_fixed_rules(db, monkeypatch):
+    _seed_prototype(db)
+    monkeypatch.setattr(agents, "LLM_TIMEOUT_SECONDS", 0.05)
+
+    async def never_answers(*args, **kwargs):
+        await asyncio.sleep(10)
+
+    monkeypatch.setattr(agents, "_run_adk", never_answers)
+
+    with pytest.raises(TimeoutError):
+        agents.invoke_llm("restock", "gemini-3.5-flash-lite", "rules", "prompt", agents.RestockOutput)
+
+    _, question_result = _ask_and_handle(db)
+    assert len(question_result["reply_view"]["items"]) == len(EXPECTED_ORDERS) + len(EXPECTED_FOLLOW_UPS)
