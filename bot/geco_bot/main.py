@@ -19,7 +19,7 @@ from telegram import (
 from telegram.error import TelegramError
 from telegram.ext import Application, CallbackQueryHandler, ContextTypes, MessageHandler, filters
 
-from geco_bot import answers, learning, onboarding, orders
+from geco_bot import answers, followups, learning, onboarding, orders
 from geco_bot.config import Settings, load_settings
 from geco_bot.db import Customer, Database
 from geco_bot.reader import Reader, check_lines
@@ -431,6 +431,11 @@ class OrderBot:
         elif outcome.action == "restart":
             self.db.restart_signup(signup["id"])
         return Reply(outcome.reply_text, reply_markup=_markup_for(outcome))
+
+    async def on_followup_stop(self, follow_up_id: int, chat_id: int) -> Reply | None:
+        if self.db.stop_follow_ups(follow_up_id, chat_id):
+            return Reply(followups.STOP_REPLY_TEXT)
+        return None
 
     def on_unknown_file(self, user_id: int, chat_id: int) -> Reply:
         if chat_id < 0:
@@ -848,6 +853,59 @@ async def process_answers(app: Application, db: Database) -> int:
     return sent
 
 
+async def process_follow_ups(app: Application, db: Database, now_settings=None, now: datetime | None = None) -> int:
+    sent = 0
+    failed: list[str] = []
+    tz_name = now_settings.business_timezone if now_settings is not None else Settings.business_timezone
+    try:
+        while (item := db.claim_due_follow_up(now_settings, now=now)) is not None:
+            if item["kind"] == "reminder":
+                text = followups.reminder_text()
+            elif item["kind"] == "offer":
+                ctx = (
+                    db.offer_for_follow_up(item["offer_id"], item["tier_id"], item["customer_id"], now=now)
+                    if item.get("offer_id") is not None
+                    else None
+                )
+                text = followups.offer_text(ctx, tz_name=tz_name) if ctx is not None else None
+                if text is None:
+                    log.info("Follow-up %s offer is no longer valid; skipping", item["id"])
+                    continue
+            else:
+                log.warning("Unknown follow-up kind %r for %s; skipping", item.get("kind"), item.get("id"))
+                continue
+            if not item.get("telegram_chat_id") or item["telegram_chat_id"] <= 0:
+                log.info("Follow-up %s has no deliverable chat (%r); skipping", item["id"], item.get("telegram_chat_id"))
+                continue
+            try:
+                await app.bot.send_message(
+                    chat_id=item["telegram_chat_id"],
+                    text=text,
+                    reply_markup=followups.stop_markup(item["id"]),
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                if db.record_follow_up_send_failure(item["id"]):
+                    log.exception("Failed to send follow-up %s; will retry once", item["id"])
+                    failed.append(item["id"])
+                else:
+                    log.exception("Failed to send follow-up %s a second time; not retrying", item["id"])
+                continue
+            db.clear_follow_up_send_failure(item["id"])
+            db.mark_follow_up_sent(item["id"])
+            sent += 1
+            if item.get("conversation_id"):
+                try:
+                    db.save_message(item["conversation_id"], "out", "bot", "text", text)
+                except Exception:
+                    log.exception("Failed to save follow-up message for %s", item["id"])
+    finally:
+        for failed_id in failed:
+            db.clear_follow_up_claimed(failed_id)
+    return sent
+
+
 def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0) -> Application:
     async def text_handler(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         msg = update.effective_message
@@ -931,6 +989,23 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0) -> Applicati
             await query.edit_message_reply_markup(reply_markup=None)
         await query.message.reply_text(reply.text, reply_markup=reply.reply_markup)
 
+    async def followup_handler(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
+        query = update.callback_query
+        user = update.effective_user
+        if query is None or query.message is None or user is None or not query.data:
+            return
+        with contextlib.suppress(TelegramError):
+            await query.answer()
+        parts = query.data.split(":")
+        if len(parts) != 3 or not parts[2].isdigit():
+            return
+        reply = await bot.on_followup_stop(int(parts[2]), query.message.chat_id)
+        if reply is None:
+            return
+        with contextlib.suppress(TelegramError):
+            await query.edit_message_reply_markup(reply_markup=None)
+        await query.message.reply_text(reply.text)
+
     async def file_handler(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         msg = update.effective_message
         user = update.effective_user
@@ -1001,6 +1076,12 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0) -> Applicati
             except Exception:
                 log.exception("Answer poll failed")
             try:
+                await process_follow_ups(application, bot.db, bot)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("Follow-up poll failed")
+            try:
                 bot.db.delete_stale_words(learning.WORD_LOG_RETENTION_DAYS)
             except Exception:
                 log.exception("Word log clean-up failed")
@@ -1024,6 +1105,7 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0) -> Applicati
     app.add_handler(CallbackQueryHandler(signup_handler, pattern=r"^signup:(submit|restart)$"))
     app.add_handler(CallbackQueryHandler(button_handler, pattern=f"^{learning.WORD_CALLBACK}:"))
     app.add_handler(CallbackQueryHandler(button_handler, pattern=f"^{answers.FACT_CALLBACK}:"))
+    app.add_handler(CallbackQueryHandler(followup_handler, pattern=rf"^{followups.STOP_CALLBACK}:\d+$"))
     app.add_handler(MessageHandler((filters.Document.ALL | filters.PHOTO) & not_edited, file_handler))
     return app
 
