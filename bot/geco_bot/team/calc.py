@@ -1,19 +1,24 @@
 from collections.abc import Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from decimal import Decimal, ROUND_CEILING, ROUND_HALF_UP
+from decimal import Decimal, ROUND_CEILING
 from zoneinfo import ZoneInfo
+
+from geco_bot.offers import (
+    CENT,
+    HUNDRED,
+    MIN_MARGIN_NUMERATOR,
+    ONE,
+    ZERO,
+    discounted_price,
+    price_floor,
+)
 
 MANILA_TZ = ZoneInfo("Asia/Manila")
 PERIOD_START_OFFSET_DAYS = 1
 DAYS_IN_WEEK = 7
 MAX_REMINDERS = 2
 MIN_ORDERS_FOR_GAP = 2
-MIN_MARGIN_NUMERATOR = Decimal("105")
-HUNDRED = Decimal("100")
-ONE = Decimal("1")
-ZERO = Decimal("0")
-CENT = Decimal("0.01")
 
 
 @dataclass(frozen=True)
@@ -177,8 +182,8 @@ def offer_problem(
         return "buyer has too few completed orders"
     if product is None or product.cost is None or tier_price is None:
         return "missing product cost or tier price"
-    floor = (product.cost * MIN_MARGIN_NUMERATOR).to_integral_value(rounding=ROUND_CEILING) / HUNDRED
-    discounted = (tier_price * (ONE - offer.discount_pct / HUNDRED)).quantize(CENT, rounding=ROUND_HALF_UP)
+    floor = price_floor(product.cost)
+    discounted = discounted_price(tier_price, offer.discount_pct)
     if discounted < floor:
         return "price would be below cost plus 5%"
     exp = expected_sales(product, events, as_of)
