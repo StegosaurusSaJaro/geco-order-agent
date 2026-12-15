@@ -39,6 +39,22 @@ function toFiniteOrNull(value: unknown): number | null {
 }
 
 const TURN_PAGE_SIZE = 30;
+const GOAL_COLUMNS =
+  'id, kind, staff_text, suggested_question, picked_items, reply, reply_view, goal_id, created_at, picked_up_at, answered_at, finished_at';
+
+function fetchLatestAgentAction(
+  supabase: Awaited<ReturnType<typeof requireUser>>['supabase'],
+  agents: string[],
+) {
+  const base = supabase
+    .from('agent_actions')
+    .select('id, agent, action, reason, result, created_at');
+  const filtered = agents.length === 1 ? base.eq('agent', agents[0]) : base.in('agent', agents);
+  return filtered
+    .order('created_at', { ascending: false })
+    .order('id', { ascending: false })
+    .limit(1);
+}
 
 export const dynamic = 'force-dynamic';
 
@@ -54,10 +70,11 @@ export default async function TeamPage({ searchParams }: TeamPageProps) {
     ? Math.floor(parsedTurns)
     : TURN_PAGE_SIZE;
 
-  const [goalsRes, jobsRes, ordersRes, linesRes, productsRes, actionsRes, settingsRes] = await Promise.all([
+  const [goalsRes, jobsRes, ordersRes, linesRes, productsRes, restockActionRes, followUpActionRes, curatorActionRes, settingsRes] = await Promise.all([
     supabase
       .from('goals')
-      .select('id, kind, staff_text, suggested_question, picked_items, reply, reply_view, goal_id, created_at, picked_up_at, answered_at, finished_at')
+      .select(GOAL_COLUMNS)
+      .is('goal_id', null)
       .order('created_at', { ascending: false })
       .order('id', { ascending: false })
       .limit(turnLimit + 1),
@@ -77,28 +94,43 @@ export default async function TeamPage({ searchParams }: TeamPageProps) {
       .from('products')
       .select('sku, name, cost')
       .order('sku', { ascending: true }),
-    supabase
-      .from('agent_actions')
-      .select('id, agent, action, reason, result, created_at')
-      .order('created_at', { ascending: false })
-      .order('id', { ascending: false })
-      .limit(100),
+    fetchLatestAgentAction(supabase, ['restock']),
+    fetchLatestAgentAction(supabase, ['follow_up']),
+    fetchLatestAgentAction(supabase, ['curator', 'learning_curator']),
     supabase
       .from('team_settings')
       .select('agents_paused')
       .limit(1),
   ]);
 
-  const rawGoals = [...((goalsRes.data ?? []) as GoalRow[])].sort((a, b) => {
+  const rawTopGoals = ((goalsRes.data ?? []) as GoalRow[]).filter((goal) => goal.goal_id === null);
+  const hasOlder = rawTopGoals.length > turnLimit;
+  const topGoals = hasOlder ? rawTopGoals.slice(0, turnLimit) : rawTopGoals;
+  const topGoalIds = topGoals.map((goal) => goal.id);
+  const childGoalsRes = topGoalIds.length > 0
+    ? await supabase
+        .from('goals')
+        .select(GOAL_COLUMNS)
+        .in('goal_id', topGoalIds)
+        .order('created_at', { ascending: true })
+        .order('id', { ascending: true })
+    : { data: [] as GoalRow[], error: null };
+  const topGoalIdSet = new Set(topGoalIds);
+  const childGoals = ((childGoalsRes.data ?? []) as GoalRow[]).filter(
+    (goal) => goal.goal_id !== null && topGoalIdSet.has(goal.goal_id),
+  );
+  const goals = [...topGoals, ...childGoals].sort((a, b) => {
     if (a.created_at !== b.created_at) return a.created_at < b.created_at ? -1 : 1;
     return a.id - b.id;
   });
-  const hasOlder = rawGoals.length > turnLimit;
-  const goals = hasOlder ? rawGoals.slice(rawGoals.length - turnLimit) : rawGoals;
   const olderHref = `/team?turns=${turnLimit + TURN_PAGE_SIZE}`;
   const jobs = (jobsRes.data ?? []) as JobRow[];
   const orders = (ordersRes.data ?? []) as SupplierOrderRow[];
-  const agentActions = (actionsRes.data ?? []) as AgentActionRow[];
+  const agentActions = [
+    ...((restockActionRes.data ?? []) as AgentActionRow[]),
+    ...((followUpActionRes.data ?? []) as AgentActionRow[]),
+    ...((curatorActionRes.data ?? []) as AgentActionRow[]),
+  ];
   const agentsPaused = Boolean((settingsRes.data as Array<{ agents_paused?: boolean }> | null)?.[0]?.agents_paused);
   const hasWaitingSupplierOrder = orders.some((order) => order.status === 'waiting');
   const hasUnfinishedJobs = jobs.some((job) => job.status === 'queued' || job.status === 'running');
@@ -148,11 +180,14 @@ export default async function TeamPage({ searchParams }: TeamPageProps) {
 
   const queryError =
     goalsRes.error?.message ??
+    childGoalsRes.error?.message ??
     jobsRes.error?.message ??
     ordersRes.error?.message ??
     linesRes.error?.message ??
     productsRes.error?.message ??
-    actionsRes.error?.message ??
+    restockActionRes.error?.message ??
+    followUpActionRes.error?.message ??
+    curatorActionRes.error?.message ??
     settingsRes.error?.message ??
     null;
 
@@ -166,6 +201,7 @@ export default async function TeamPage({ searchParams }: TeamPageProps) {
           { table: 'jobs', event: '*' },
           { table: 'supplier_orders', event: '*' },
           { table: 'agent_actions', event: '*' },
+          { table: 'team_settings', event: '*' },
         ]}
       />
       <div className="mb-4">

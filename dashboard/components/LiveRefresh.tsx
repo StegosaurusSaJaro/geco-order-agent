@@ -18,7 +18,8 @@ export type LiveSubscription = {
     | 'goals'
     | 'jobs'
     | 'agent_actions'
-    | 'supplier_orders';
+    | 'supplier_orders'
+    | 'team_settings';
   event: 'INSERT' | 'UPDATE' | '*';
   filter?: string;
 };
