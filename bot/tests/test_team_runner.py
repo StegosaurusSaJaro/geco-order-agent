@@ -117,7 +117,7 @@ def test_restock_job_drafts_whole_packs(db):
 
     with db.pool.connection() as conn:
         drafted_rows = conn.execute(
-            "select sol.sku, sol.drafted_packs, sol.pack_size, so.status, j.goal_id"
+            "select sol.sku, sol.drafted_packs, sol.pack_size, so.status, j.goal_id, j.result"
             " from supplier_order_lines sol"
             " join supplier_orders so on so.id = sol.supplier_order_id"
             " join jobs j on j.id = so.job_id"
@@ -135,6 +135,19 @@ def test_restock_job_drafts_whole_packs(db):
         if r["goal_id"] == goal_id
     }
     assert goal_drafts == {o.sku: (o.packs, o.quantity) for o in expected}
+
+    goal_results = {
+        r["sku"]: r["result"]
+        for r in drafted_rows
+        if r["goal_id"] == goal_id
+    }
+    assert {
+        sku: (res["expected_sales"], res["stock_qty"], res["on_the_way_qty"])
+        for sku, res in goal_results.items()
+    } == {
+        o.sku: (str(o.expected_sales), str(o.stock_qty), str(o.on_the_way_qty))
+        for o in expected
+    }
 
 
 def test_follow_up_job_queues_but_does_not_send(db):

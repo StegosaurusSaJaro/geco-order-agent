@@ -255,7 +255,16 @@ def _run_restock_job(db: Database, job: dict, as_of: date) -> dict:
         or matching_line.get("drafted_packs", 0) * matching_line.get("pack_size", 0) != suggestion.quantity
     ):
         raise RuntimeError(f"Supplier order {order_id} verification failed for {suggestion.sku}")
-    result = {"status": "completed", "sku": suggestion.sku, "order_id": order_id, "packs": suggestion.packs, "quantity": suggestion.quantity}
+    result = {
+        "status": "completed",
+        "sku": suggestion.sku,
+        "order_id": order_id,
+        "packs": suggestion.packs,
+        "quantity": suggestion.quantity,
+        "expected_sales": str(suggestion.expected_sales),
+        "stock_qty": str(suggestion.stock_qty),
+        "on_the_way_qty": str(suggestion.on_the_way_qty),
+    }
     store.finish_job(db, job["id"], "completed", result)
     _record_action(db, job, "completed")
     if not store.has_goal_turn(db, job["goal_id"], "supplier_order"):

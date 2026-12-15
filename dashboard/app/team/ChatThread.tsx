@@ -6,6 +6,7 @@ import { Badge } from '@/components/ui/badge';
 import { formatDateTime } from '@/lib/format';
 import { PlanCard, type ReplyView } from './PlanCard';
 import { JobList, type JobRow } from './JobList';
+import { SupplierOrderCard, type SupplierOrderView } from './SupplierOrderCard';
 
 export type GoalRow = {
   id: number;
@@ -25,6 +26,7 @@ export type GoalRow = {
 type ChatThreadProps = {
   goals: GoalRow[];
   jobsByGoal: Record<number, JobRow[]>;
+  ordersByGoal?: Record<number, SupplierOrderView[]>;
 };
 
 const NEAR_BOTTOM_PX = 80;
@@ -60,7 +62,7 @@ function renderStatusBadge(goal: GoalRow, jobCount: number) {
   return null;
 }
 
-export function ChatThread({ goals, jobsByGoal }: ChatThreadProps) {
+export function ChatThread({ goals, jobsByGoal, ordersByGoal = {} }: ChatThreadProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const mountedRef = useRef(false);
   const nearBottomRef = useRef(true);
@@ -105,6 +107,10 @@ export function ChatThread({ goals, jobsByGoal }: ChatThreadProps) {
     <div ref={scrollRef} onScroll={handleScroll} className="flex-1 overflow-y-auto overflow-x-hidden p-4 space-y-6">
       {goals.map((goal, index) => {
         const jobs = jobsByGoal[goal.id] ?? [];
+        const orders =
+          goal.kind === 'supplier_order' && goal.goal_id !== null
+            ? (ordersByGoal[goal.goal_id] ?? [])
+            : [];
         const badge = renderStatusBadge(goal, jobs.length);
         return (
           <div key={goal.id} className="space-y-3 min-w-0">
@@ -134,6 +140,9 @@ export function ChatThread({ goals, jobsByGoal }: ChatThreadProps) {
                   alreadyStarted={isPlanStarted(goals, index)}
                 />
                 <JobList jobs={jobs} />
+                {orders.map((order) => (
+                  <SupplierOrderCard key={order.id} order={order} />
+                ))}
               </div>
             </div>
           </div>
