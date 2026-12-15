@@ -796,19 +796,19 @@ async def process_answers(app: Application, db: Database) -> int:
     catalog_by_sku: dict[str, dict] | None = None
     try:
         while (item := db.claim_due_answer()) is not None:
-            product_name = None
-            if item.get("sku") and item.get("fact"):
-                if catalog_by_sku is None:
-                    catalog_by_sku = {p["sku"]: p for p in db.catalog()}
-                product = catalog_by_sku.get(item["sku"])
-                if product is not None:
-                    product_name = product["name"]
-            text = answers.format_staff_answer(
-                item["answer"],
-                product_name=product_name,
-                fact=item.get("fact"),
-            )
             try:
+                product_name = None
+                if item.get("sku") and item.get("fact"):
+                    if catalog_by_sku is None:
+                        catalog_by_sku = {p["sku"]: p for p in db.catalog()}
+                    product = catalog_by_sku.get(item["sku"])
+                    if product is not None:
+                        product_name = product["name"]
+                text = answers.format_staff_answer(
+                    item["answer"],
+                    product_name=product_name,
+                    fact=item.get("fact"),
+                )
                 if item["telegram_chat_id"] > 0:
                     await app.bot.send_message(chat_id=item["telegram_chat_id"], text=text)
             except asyncio.CancelledError:

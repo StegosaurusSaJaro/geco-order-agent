@@ -271,6 +271,36 @@ def test_fact_answer_names_product(bot, db, monkeypatch):
     assert app2.bot.calls[0]["text"] == "Here is the answer to your question:\nyes"
 
 
+def test_catalog_failure_retries_fact_answer_once(bot, db, monkeypatch):
+    customer = db.customer_by_telegram_id(CAFE)
+    conv_id = db.conversation_id(customer.id, CHAT)
+    qid = db.open_question(conv_id, "", "product_fact", sku=OAT, fact="gluten_free", food_safety=True)
+    with db.pool.connection() as conn:
+        conn.execute("update open_questions set answer = 'no', answered_at = now() where id = %s", (qid,))
+
+    original = db.catalog
+    state = {"calls": 0}
+
+    def flaky():
+        state["calls"] += 1
+        if state["calls"] == 1:
+            raise RuntimeError("catalog blip")
+        return original()
+
+    monkeypatch.setattr(db, "catalog", flaky)
+    app = fake_app()
+
+    first = run(main.process_answers(app, db))
+    second = run(main.process_answers(app, db))
+    third = run(main.process_answers(app, db))
+
+    assert first == 0
+    assert second == 1
+    assert third == 0
+    assert len(app.bot.calls) == 1
+    assert scalar(db, "select answer_sent_at is not null from open_questions where id = %s", qid) is True
+
+
 def test_poll_loop_sends_due_answer(bot, db, monkeypatch):
     _, qid = insert_answered_question(db, "When do you deliver?", "Mon-Sat.")
     app = main.build_app("123:TEST", bot, poll_seconds=0.01)
