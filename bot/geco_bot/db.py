@@ -295,7 +295,7 @@ class Database:
 
     def add_chosen_word(
         self, log_id: int, customer: Customer, conversation_id: str, choice: str
-    ) -> tuple[str | None, dict | None]:
+    ) -> tuple[str | None, dict | None, list[str]]:
         with self.pool.connection() as conn, conn.transaction():
             rows = conn.execute(
                 "select w.id, w.message_id, w.word, w.quantity, w.buyer_unit, w.question_kind, w.offered_skus,"
@@ -310,14 +310,14 @@ class Database:
             ).fetchall()
             word = next((row for row in rows if row["id"] == log_id), None)
             if word is None or (choice != NONE_CHOICE and choice not in word["offered_skus"]):
-                return None, None
+                return None, None, []
             if not word["listed"]:
-                return "used", None
+                return "used", None, []
             if choice == NONE_CHOICE:
-                return "none", None
+                return "none", None, []
             product = self.price_and_stock(customer.tier_id, [choice], conn, customer_id=customer.id).get(choice)
             if product is None:
-                return "unavailable", None
+                return "unavailable", None, []
             if word["status"] == "pending":
                 if word["question_kind"] == TEACHABLE_KIND:
                     conn.execute("select teach_word(%s, %s)", (log_id, choice))
@@ -348,8 +348,8 @@ class Database:
                 or quantity is None
                 or quantity != quantity.to_integral_value()
             ):
-                return "ask_amount", product
-            order_id, started = self._add_to_draft(conn, customer, conversation_id, product, quantity)
+                return "ask_amount", product, []
+            order_id, started, removed = self._add_to_draft(conn, customer, conversation_id, product, quantity)
             conn.execute(
                 "update word_log set listed = false where id = any(%s)",
                 ([row["id"] for row in listed_here if normalize_word(row["word"]) == key],),
@@ -362,11 +362,11 @@ class Database:
                     "update word_log set order_id = %s where id = any(%s)",
                     (order_id, [latest[other]["id"] for other in missing]),
                 )
-        return ("started" if started else "added"), product
+        return ("started" if started else "added"), product, removed
 
     def _add_to_draft(
         self, conn, customer: Customer, conversation_id: str, product: dict, quantity: Decimal
-    ) -> tuple[str, bool]:
+    ) -> tuple[str, bool, list[str]]:
         conn.execute(
             "select pg_advisory_xact_lock(hashtext(%s))", (f"open_draft:{customer.id}:{conversation_id}",)
         )
@@ -399,18 +399,20 @@ class Database:
                  (product["unit_price"] * quantity).quantize(orders.CENT), product.get("offer_id"),
                  order_id, LINE_VERSION),
             )
-        self._reprice_order_lines(conn, order_id, customer.id, customer.tier_id)
+        removed, _lines, _priced, _total = self._reprice_order_lines(conn, order_id, customer.id, customer.tier_id)
         conn.execute(
             "update orders set updated_at = now(), total ="
-            " (select sum(line_total) from order_lines where order_id = %s and version = %s)"
+            " coalesce((select sum(line_total) from order_lines where order_id = %s and version = %s), 0)"
             " where id = %s",
             (order_id, LINE_VERSION, order_id),
         )
-        return order_id, started
+        return order_id, started, removed
 
-    def _reprice_order_lines(self, conn, order_id: str, customer_id: str, tier_id: int) -> list[str]:
+    def _reprice_order_lines(
+        self, conn, order_id: str, customer_id: str, tier_id: int
+    ) -> tuple[list[str], list[dict], dict[str, dict], Decimal]:
         rows = conn.execute(
-            "select ol.sku, p.name"
+            "select ol.sku, ol.quantity, ol.unit_code, p.name"
             " from order_lines ol"
             " left join products p on p.sku = ol.sku"
             " where ol.order_id = %s and ol.version = %s"
@@ -418,7 +420,7 @@ class Database:
             (order_id, LINE_VERSION),
         ).fetchall()
         if not rows:
-            return []
+            return [], [], {}, Decimal("0.00")
         skus = list(dict.fromkeys(r["sku"] for r in rows))
         names_by_sku = {r["sku"]: (r["name"] or r["sku"]) for r in rows}
         priced = self.price_and_stock(tier_id, skus, conn, customer_id=customer_id)
@@ -434,7 +436,26 @@ class Database:
                 "delete from order_lines where order_id = %s and version = %s and sku = any(%s)",
                 (order_id, LINE_VERSION, inactive_skus),
             )
-        return [names_by_sku[sku] for sku in inactive_skus]
+        saved_rows = conn.execute(
+            "select sku, quantity, unit_code, unit_price, line_total, offer_id"
+            " from order_lines"
+            " where order_id = %s and version = %s"
+            " order by line_no",
+            (order_id, LINE_VERSION),
+        ).fetchall()
+        lines = []
+        for row in saved_rows:
+            info = priced[row["sku"]]
+            lines.append(
+                {
+                    **row,
+                    "tier_price": info["tier_price"],
+                    "saving_per_unit": info["saving_per_unit"],
+                }
+            )
+        total = sum((line["line_total"] for line in lines), Decimal("0.00"))
+        removed = [names_by_sku[sku] for sku in inactive_skus]
+        return removed, lines, priced, total
 
     def delete_stale_words(self, days: int) -> int:
         with self.pool.connection() as conn:
@@ -594,21 +615,31 @@ class Database:
                 )
         return "updated"
 
-    def reprice_draft(self, order_id: str, customer_id: str, tier_id: int) -> list[str]:
+    def reprice_draft(self, order_id: str, customer_id: str, tier_id: int) -> dict | None:
         with self.pool.connection() as conn, conn.transaction():
             draft = conn.execute(
                 "select id from orders where id = %s and customer_id = %s and status = 'draft' for update",
                 (order_id, customer_id),
             ).fetchone()
             if draft is None:
-                return []
-            removed = self._reprice_order_lines(conn, order_id, customer_id, tier_id)
-            conn.execute(
-                "update orders set total = coalesce((select sum(line_total) from order_lines where order_id = %s and version = %s), 0),"
-                " updated_at = now() where id = %s",
-                (order_id, LINE_VERSION, order_id),
-            )
-            return removed
+                return None
+            removed, lines, priced, total = self._reprice_order_lines(conn, order_id, customer_id, tier_id)
+            if not lines:
+                conn.execute(
+                    "update orders set status = 'cancelled', total = 0, updated_at = now() where id = %s",
+                    (order_id,),
+                )
+            else:
+                conn.execute(
+                    "update orders set total = %s, updated_at = now() where id = %s",
+                    (total, order_id),
+                )
+            return {
+                "lines": lines,
+                "products": priced,
+                "total": total,
+                "removed": removed,
+            }
 
     def order_belongs_to(self, order_id: str, customer_id: str, conversation_id: str) -> bool:
         with self.pool.connection() as conn:

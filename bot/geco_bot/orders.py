@@ -132,6 +132,12 @@ def dropped_text(dropped: list[str]) -> str:
     return "I couldn't match: " + ", ".join(dropped) + ". Please check the product names and try again."
 
 
+def no_longer_sold_text(names: list[str]) -> str:
+    if not names:
+        return ""
+    return "We no longer sell " + ", ".join(names) + " for your account."
+
+
 def not_included_text(words: list[str]) -> str:
     return "Not included yet: " + listed_words(words) if words else ""
 

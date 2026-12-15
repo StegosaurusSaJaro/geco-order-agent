@@ -241,20 +241,24 @@ class OrderBot:
         return processed
 
     def _render_draft(
-        self, customer, draft: dict, heading: str = orders.DRAFT_HEADING
+        self, customer, draft: dict | None, heading: str = orders.DRAFT_HEADING
     ) -> tuple[str, str | None, str | None]:
-        removed = self.db.reprice_draft(draft["id"], customer.id, customer.tier_id)
-        products = self.db.price_and_stock(
-            customer.tier_id, [line["sku"] for line in draft["lines"]], customer_id=customer.id
-        )
-        lines, unpriced, total = orders.price_lines(draft["lines"], products)
+        if not draft:
+            return ALREADY_HANDLED, None, None
+        repriced = self.db.reprice_draft(draft["id"], customer.id, customer.tier_id)
+        if repriced is None:
+            return ALREADY_HANDLED, None, None
+        lines = repriced["lines"]
+        products = repriced["products"]
+        total = repriced["total"]
+        removed = repriced["removed"]
         if not lines:
-            return join(orders.dropped_text(removed or unpriced), RESEND_ORDER_REPLY), None, None
+            return join(orders.no_longer_sold_text(removed), RESEND_ORDER_REPLY), None, None
         body = orders.draft_text(
             lines, products, total, [], heading=heading, not_included=self.db.listed_words(draft["id"])
         )
         if removed:
-            body = join(body, orders.dropped_text(removed))
+            body = join(body, orders.no_longer_sold_text(removed))
         return body, draft["id"], orders.draft_token(lines)
 
     def compose(
@@ -321,8 +325,6 @@ class OrderBot:
             and has_draft
         ):
             body, order_id, token = self._render_draft(customer, draft, heading=OPEN_DRAFT_REMINDER)
-            if order_id is None:
-                body = join(f"{OPEN_DRAFT_REMINDER}:", body)
             return Reply(join(said, body), order_id, draft_token=token, follow_ups=extra_follow_ups)
         if reading.intent != "order" and not reading.edit_draft and not question_with_lines:
             return Reply(said)
@@ -463,7 +465,10 @@ class OrderBot:
                 current_draft = self.db.open_draft(customer.id, conversation_id)
                 if current_draft and current_draft.get("lines"):
                     body, fresh_order_id, fresh_token = self._render_draft(customer, current_draft)
-                    text = join(STALE_DRAFT_REPLY, body)
+                    if fresh_order_id is None and body == ALREADY_HANDLED:
+                        text = ALREADY_HANDLED
+                    else:
+                        text = join(STALE_DRAFT_REPLY, body)
                 else:
                     fresh_order_id, fresh_token = None, None
                     text = ALREADY_HANDLED
@@ -510,7 +515,7 @@ class OrderBot:
         if customer is None or choice is None or not learning.readable_log_id(log_id):
             return None
         conversation_id = self.db.conversation_id(customer.id, chat_id)
-        outcome, product = self.db.add_chosen_word(int(log_id), customer, conversation_id, choice)
+        outcome, product, removed = self.db.add_chosen_word(int(log_id), customer, conversation_id, choice)
         if outcome is None:
             return None
         pressed_id = self.db.save_message(conversation_id, "in", "customer", "button", learning.WORD_CALLBACK)
@@ -518,7 +523,11 @@ class OrderBot:
         if outcome in ("added", "started"):
             draft = self.db.open_draft(customer.id, conversation_id)
             body, order_id, token = self._render_draft(customer, draft)
-            text = join(learning.NEW_DRAFT_NOTE if outcome == "started" else "", body)
+            text = join(
+                learning.NEW_DRAFT_NOTE if outcome == "started" else "",
+                body,
+                orders.no_longer_sold_text(removed),
+            )
         elif outcome == "ask_amount":
             text = learning.amount_question(product)
         elif outcome == "unavailable":
