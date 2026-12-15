@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from dataclasses import dataclass
 from decimal import Decimal
 
@@ -6,7 +7,8 @@ from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
 from geco_bot import orders
-from geco_bot.learning import normalize_word
+from geco_bot.learning import NONE_CHOICE, TEACHABLE_KIND, normalize_word
+from geco_bot.reader import unit_allowed
 from geco_bot.receipt import order_ref
 
 RECENT_MESSAGE_COUNT = 6
@@ -43,6 +45,10 @@ def _format_history(rows: list[dict]) -> list[dict]:
             body = f"{body} [order {ref} is closed: {row['status']}]"
         result.append({"author": row["author"], "body": body})
     return result
+
+
+def _sent_order(sent_at, telegram_message_id, message_id) -> tuple:
+    return sent_at, telegram_message_id or 0, str(message_id or "")
 
 
 @dataclass(frozen=True)
@@ -226,14 +232,39 @@ class Database:
     def log_words(
         self, message_id: str | None, customer_id: str, order_id: str | None, items: list[dict]
     ) -> list[dict]:
-        seen = {normalize_word(word) for word in self.listed_words(order_id)}
+        seen = set()
         rows = []
         with self.pool.connection() as conn, conn.transaction():
+            held = conn.execute(
+                "select id, word, message_id::text, created_at from word_log"
+                " where order_id = %s and listed order by id for update",
+                (order_id,),
+            ).fetchall()
+            sent = {
+                row["id"]: _sent_order(row["created_at"], row["telegram_message_id"], row["id"])
+                for row in conn.execute(
+                    "select id::text, created_at, telegram_message_id from messages where id = any(%s::uuid[])",
+                    ([message_id, *(row["message_id"] for row in held)],),
+                )
+            }
+            incoming = sent.get(message_id)
+            listed = {normalize_word(row["word"]): row for row in held}
             for item in items:
                 key = normalize_word(item["word"])
                 if key in seen:
                     continue
                 seen.add(key)
+                if key in listed:
+                    row = listed[key]
+                    held_order = sent.get(row["message_id"]) or _sent_order(row["created_at"], None, None)
+                    if incoming is None or incoming >= held_order:
+                        conn.execute(
+                            "update word_log set quantity = %s, buyer_unit = %s,"
+                            " message_id = coalesce(%s, message_id)"
+                            " where id = %s and listed",
+                            (item["quantity"], item["buyer_unit"], message_id, row["id"]),
+                        )
+                    continue
                 rows.append(
                     conn.execute(
                         "insert into word_log (message_id, customer_id, order_id, word, quantity, buyer_unit,"
@@ -255,6 +286,125 @@ class Database:
             ).fetchall()
         return [r["word"] for r in rows]
 
+    def add_chosen_word(
+        self, log_id: int, customer: Customer, conversation_id: str, choice: str
+    ) -> tuple[str | None, dict | None]:
+        with self.pool.connection() as conn, conn.transaction():
+            rows = conn.execute(
+                "select w.id, w.message_id, w.word, w.quantity, w.buyer_unit, w.question_kind, w.offered_skus,"
+                " w.status::text, w.listed, coalesce("
+                "     (select m.conversation_id from messages m where m.id = w.message_id),"
+                "     (select o.conversation_id from orders o where o.id = w.order_id))::text as conversation_id,"
+                " coalesce((select m.created_at from messages m where m.id = w.message_id), w.created_at) as asked_at,"
+                " (select m.telegram_message_id from messages m where m.id = w.message_id) as telegram_message_id"
+                " from word_log w where w.customer_id = %s and (w.listed or w.id = %s)"
+                " order by w.id for update",
+                (customer.id, log_id),
+            ).fetchall()
+            word = next((row for row in rows if row["id"] == log_id), None)
+            if word is None or (choice != NONE_CHOICE and choice not in word["offered_skus"]):
+                return None, None
+            if not word["listed"]:
+                return "used", None
+            if choice == NONE_CHOICE:
+                return "none", None
+            product = self.price_and_stock(customer.tier_id, [choice], conn).get(choice)
+            if product is None:
+                return "unavailable", None
+            if word["status"] == "pending":
+                if word["question_kind"] == TEACHABLE_KIND:
+                    conn.execute("select teach_word(%s, %s)", (log_id, choice))
+                else:
+                    conn.execute(
+                        "update word_log set chosen_sku = %s, status = 'chosen'"
+                        " where id = %s and status = 'pending'",
+                        (choice, log_id),
+                    )
+            listed_here = [
+                row for row in rows
+                if row["listed"] and (row["conversation_id"] == conversation_id or row["id"] == log_id)
+            ]
+            latest = {
+                normalize_word(row["word"]): row
+                for row in sorted(
+                    listed_here,
+                    key=lambda row: (
+                        _sent_order(row["asked_at"], row["telegram_message_id"], row["message_id"]),
+                        row["id"],
+                    ),
+                )
+            }
+            key = normalize_word(word["word"])
+            quantity = latest[key]["quantity"]
+            if (
+                not unit_allowed(latest[key]["buyer_unit"], product)
+                or quantity is None
+                or quantity != quantity.to_integral_value()
+            ):
+                return "ask_amount", product
+            order_id, started = self._add_to_draft(conn, customer, conversation_id, product, quantity)
+            conn.execute(
+                "update word_log set listed = false where id = any(%s)",
+                ([row["id"] for row in listed_here if normalize_word(row["word"]) == key],),
+            )
+            if started and word["message_id"] is not None:
+                missing = {
+                    normalize_word(row["word"]) for row in listed_here if row["message_id"] == word["message_id"]
+                } - {key}
+                conn.execute(
+                    "update word_log set order_id = %s where id = any(%s)",
+                    (order_id, [latest[other]["id"] for other in missing]),
+                )
+        return ("started" if started else "added"), product
+
+    def _add_to_draft(
+        self, conn, customer: Customer, conversation_id: str, product: dict, quantity: Decimal
+    ) -> tuple[str, bool]:
+        conn.execute(
+            "select pg_advisory_xact_lock(hashtext(%s))", (f"open_draft:{customer.id}:{conversation_id}",)
+        )
+        draft = conn.execute(
+            "select id::text from orders"
+            " where customer_id = %s and conversation_id = %s and status = 'draft' for update",
+            (customer.id, conversation_id),
+        ).fetchone()
+        started = draft is None
+        if started:
+            draft = conn.execute(
+                "insert into orders (customer_id, conversation_id, status, source, total)"
+                " values (%s, %s, 'draft', 'text', 0) returning id::text",
+                (customer.id, conversation_id),
+            ).fetchone()
+        order_id = draft["id"]
+        added = conn.execute(
+            "update order_lines set quantity = quantity + %s"
+            " where order_id = %s and version = %s and line_no = ("
+            "     select min(line_no) from order_lines"
+            "     where order_id = %s and version = %s and sku = %s and unit_code = %s)",
+            (quantity, order_id, LINE_VERSION, order_id, LINE_VERSION, product["sku"], product["unit_code"]),
+        ).rowcount
+        if not added:
+            conn.execute(
+                "insert into order_lines (order_id, version, line_no, sku, quantity, unit_code, unit_price, line_total)"
+                " select %s, %s, coalesce(max(line_no), 0) + 1, %s, %s, %s, %s, %s"
+                " from order_lines where order_id = %s and version = %s",
+                (order_id, LINE_VERSION, product["sku"], quantity, product["unit_code"], product["unit_price"],
+                 (product["unit_price"] * quantity).quantize(orders.CENT), order_id, LINE_VERSION),
+            )
+        conn.execute(
+            "update order_lines ol set unit_price = tp.unit_price, line_total = tp.unit_price * ol.quantity"
+            " from tier_prices tp join products p on p.sku = tp.sku"
+            " where tp.sku = ol.sku and tp.tier_id = %s and p.active and ol.order_id = %s and ol.version = %s",
+            (customer.tier_id, order_id, LINE_VERSION),
+        )
+        conn.execute(
+            "update orders set updated_at = now(), total ="
+            " (select sum(line_total) from order_lines where order_id = %s and version = %s)"
+            " where id = %s",
+            (order_id, LINE_VERSION, order_id),
+        )
+        return order_id, started
+
     def delete_stale_words(self, days: int) -> int:
         with self.pool.connection() as conn:
             return conn.execute(
@@ -262,8 +412,8 @@ class Database:
                 (days,),
             ).rowcount
 
-    def price_and_stock(self, tier_id: int, skus: list[str]) -> dict[str, dict]:
-        with self.pool.connection() as conn:
+    def price_and_stock(self, tier_id: int, skus: list[str], conn=None) -> dict[str, dict]:
+        with nullcontext(conn) if conn else self.pool.connection() as conn:
             rows = conn.execute(
                 "select p.sku, p.name, p.unit_code, u.name as unit_name, tp.unit_price, p.stock_qty"
                 " from products p"
