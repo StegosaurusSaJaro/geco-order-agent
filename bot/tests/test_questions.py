@@ -196,3 +196,16 @@ def test_unanswered_row_not_sent(bot, db, reader, monkeypatch):
     assert sent == 0
     assert app.bot.calls == []
     assert scalar(db, "select answer_sent_at from open_questions where id = %s", qid) is None
+
+
+def test_fact_taps_open_separate_rows_per_sku(db):
+    customer = db.customer_by_telegram_id(CAFE)
+    conv_id = db.conversation_id(customer.id, CHAT)
+
+    first = db.open_question(conv_id, "", "product_fact", sku="DRY-ALM-1L", fact="gluten_free", food_safety=True)
+    second = db.open_question(conv_id, "", "product_fact", sku=None, fact="gluten_free", food_safety=True)
+    repeat = db.open_question(conv_id, "", "product_fact", sku="DRY-ALM-1L", fact="gluten_free", food_safety=True)
+
+    assert first != second
+    assert repeat == first
+    assert scalar(db, "select count(*) from open_questions where conversation_id = %s", conv_id) == 2

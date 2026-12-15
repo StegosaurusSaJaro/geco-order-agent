@@ -840,9 +840,11 @@ class Database:
         with self.pool.connection() as conn:
             existing = conn.execute(
                 "select id from open_questions"
-                " where conversation_id = %s and question = %s and answer is null"
+                " where conversation_id = %s and question = %s and kind = %s"
+                " and sku is not distinct from %s and fact is not distinct from %s"
+                " and answer is null"
                 " order by id limit 1",
-                (conversation_id, question),
+                (conversation_id, question, kind, sku, fact),
             ).fetchone()
             if existing:
                 return existing["id"]
