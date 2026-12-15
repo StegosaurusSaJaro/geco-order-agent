@@ -1,7 +1,10 @@
+from datetime import date
+from decimal import Decimal
+
 import pytest
 
 from conftest import scalar
-from geco_bot.team import agents, answers, runner, store
+from geco_bot.team import agents, answers, calc, runner, store
 from test_team_sql import staff_call
 from test_team_store import AS_OF, _seed_prototype
 
@@ -93,3 +96,83 @@ def test_suggested_prepare_keeps_do_all_working(db):
         job = conn.execute("select agent, task from jobs where id = %s", (goal_result["job_ids"][0],)).fetchone()
     assert job["agent"] == "restock"
     assert job["task"] == "restock:DRY-CRM-1L"
+
+
+def test_advice_tap_keeps_plan_for_do_all(db):
+    _seed_prototype(db)
+    prepare_text = answers.SUGGESTED_QUESTIONS["prepare"]
+    prepare_id = staff_call(db, "select create_goal('question', %s, %s)", prepare_text, prepare_text)
+    prepare_result = runner.handle_goal(db, prepare_id, AS_OF)
+    assert prepare_result["reply_view"]["key"] == "prepare"
+
+    crm_item = next(
+        item["item"]
+        for item in prepare_result["reply_view"]["items"]
+        if item["agent"] == "restock" and item["target"] == "DRY-CRM-1L"
+    )
+
+    progress_text = answers.SUGGESTED_QUESTIONS["progress"]
+    progress_id = staff_call(db, "select create_goal('question', %s, %s)", progress_text, progress_text)
+    progress_result = runner.handle_goal(db, progress_id, AS_OF)
+    assert progress_result["reply_view"]["key"] == "progress"
+    assert progress_result["reply_view"]["items"] == []
+
+    goal_id = staff_call(db, "select create_goal('goal', %s, null, %s::text[])", "Do all", [crm_item])
+    goal_result = runner.handle_goal(db, goal_id, AS_OF)
+
+    assert goal_result["reply_view"]["advice_only"] is False
+    assert len(goal_result["job_ids"]) == 1
+    with db.pool.connection() as conn:
+        job = conn.execute("select agent, task from jobs where id = %s", (goal_result["job_ids"][0],)).fetchone()
+    assert job["agent"] == "restock"
+    assert job["task"] == "restock:DRY-CRM-1L"
+
+
+def test_why_amount_longer_name_wins():
+    products = [
+        calc.ProductStock(
+            sku="DRY-OAT-1L",
+            name="Oat Milk",
+            stock_qty=Decimal("60"),
+            min_stock=Decimal("20"),
+            pack_size=12,
+            supplier="Dairy Co",
+            supplier_days=2,
+            cost=Decimal("19.00"),
+            on_the_way_qty=Decimal("0"),
+            has_waiting_draft=False,
+            sales_28d=Decimal("40"),
+            weekly_sales=Decimal("10"),
+        ),
+        calc.ProductStock(
+            sku="DRY-OAT-BAR",
+            name="Oat Milk Barista",
+            stock_qty=Decimal("5"),
+            min_stock=Decimal("20"),
+            pack_size=12,
+            supplier="Dairy Co",
+            supplier_days=2,
+            cost=Decimal("22.00"),
+            on_the_way_qty=Decimal("0"),
+            has_waiting_draft=False,
+            sales_28d=Decimal("40"),
+            weekly_sales=Decimal("10"),
+        ),
+    ]
+    inputs = store.TeamInputs(
+        products=products,
+        events=[],
+        offers=[],
+        tier_prices={},
+        buyers=[],
+        drafted_skus=set(),
+        sent_customer_ids=set(),
+    )
+
+    reply, reply_view = answers.answer_why_amount(inputs, date(2026, 12, 13), staff_text="Why this many Oat Milk Barista?")
+    assert "DRY-OAT-BAR" in reply
+    assert "Oat Milk Barista" in reply
+    assert reply_view["advice_only"] is True
+
+    ambiguous_reply, _ = answers.answer_why_amount(inputs, date(2026, 12, 13), staff_text="Why this many Oat Milk and Oat Milk Barista?")
+    assert "?" in ambiguous_reply or "which" in ambiguous_reply.lower()

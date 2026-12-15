@@ -271,9 +271,20 @@ def load_goal(db: Database, goal_id: int) -> dict | None:
 def load_latest_question_plan(db: Database, before_goal_id: int | None = None) -> dict | None:
     with db.pool.connection() as conn:
         if before_goal_id is None:
-            row = conn.execute("select reply_view from goals where kind = 'question' and reply_view is not null order by id desc limit 1").fetchone()
+            row = conn.execute(
+                "select reply_view from goals "
+                "where kind = 'question' and reply_view is not null "
+                "and (reply_view->>'key' is null or reply_view->>'key' = 'prepare') "
+                "order by id desc limit 1"
+            ).fetchone()
         else:
-            row = conn.execute("select reply_view from goals where kind = 'question' and reply_view is not null and id < %s order by id desc limit 1", (before_goal_id,)).fetchone()
+            row = conn.execute(
+                "select reply_view from goals "
+                "where kind = 'question' and reply_view is not null "
+                "and (reply_view->>'key' is null or reply_view->>'key' = 'prepare') "
+                "and id < %s order by id desc limit 1",
+                (before_goal_id,),
+            ).fetchone()
     return row["reply_view"] if row else None
 
 

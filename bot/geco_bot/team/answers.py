@@ -56,23 +56,36 @@ def _match_product(
     if not text_lower:
         return None
 
-    matches: list[calc.ProductStock] = []
+    matched_products: list[tuple[calc.ProductStock, list[tuple[int, int]]]] = []
     for product in products:
         sku_term = product.sku.strip().lower()
         name_term = product.name.strip().lower()
-        matched = False
+        spans: list[tuple[int, int]] = []
         for term in (sku_term, name_term):
             if not term:
                 continue
             pattern = rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])"
-            if re.search(pattern, text_lower):
-                matched = True
-                break
-        if matched:
-            matches.append(product)
+            spans.extend(match.span() for match in re.finditer(pattern, text_lower))
+        if spans:
+            matched_products.append((product, spans))
 
-    if len(matches) == 1:
-        return matches[0]
+    kept: list[calc.ProductStock] = []
+    for idx, (product, spans) in enumerate(matched_products):
+        other_spans = [
+            span
+            for other_idx, (_, other_list) in enumerate(matched_products)
+            if other_idx != idx
+            for span in other_list
+        ]
+        has_uncontained = any(
+            not any(os <= s and e <= oe and (s, e) != (os, oe) for os, oe in other_spans)
+            for s, e in spans
+        )
+        if has_uncontained:
+            kept.append(product)
+
+    if len(kept) == 1:
+        return kept[0]
     return None
 
 
@@ -287,28 +300,30 @@ def answer_question(
     plan_view: dict | None = None,
     omitted: int = 0,
 ) -> tuple[str, dict]:
+    if key not in SUGGESTED_QUESTIONS:
+        return cannot_help()
     if key == "progress":
-        return answer_progress(db)
-    if key == "prepare":
+        reply, reply_view = answer_progress(db)
+    elif key == "prepare":
         if plan_view is None:
             resolved_inputs = inputs if inputs is not None else store.load_team_inputs(db, as_of)
             plan_view, omitted = _build_default_plan(resolved_inputs, as_of)
-        return answer_prepare(plan_view, omitted=omitted)
-    if key not in SUGGESTED_QUESTIONS:
-        return cannot_help()
-
-    resolved_inputs = inputs if inputs is not None else store.load_team_inputs(db, as_of)
-    if key == "running_low":
-        return answer_running_low(resolved_inputs, as_of)
-    if key == "gone_quiet":
-        return answer_gone_quiet(resolved_inputs, as_of)
-    if key == "offer_recipients":
-        return answer_offer_recipients(resolved_inputs, as_of)
-    if key == "why_amount":
-        return answer_why_amount(resolved_inputs, as_of, sku=sku, staff_text=staff_text)
-    if key == "saved_offers":
-        return answer_saved_offers(resolved_inputs, as_of)
-    return cannot_help()
+        reply, reply_view = answer_prepare(plan_view, omitted=omitted)
+    else:
+        resolved_inputs = inputs if inputs is not None else store.load_team_inputs(db, as_of)
+        if key == "running_low":
+            reply, reply_view = answer_running_low(resolved_inputs, as_of)
+        elif key == "gone_quiet":
+            reply, reply_view = answer_gone_quiet(resolved_inputs, as_of)
+        elif key == "offer_recipients":
+            reply, reply_view = answer_offer_recipients(resolved_inputs, as_of)
+        elif key == "why_amount":
+            reply, reply_view = answer_why_amount(resolved_inputs, as_of, sku=sku, staff_text=staff_text)
+        elif key == "saved_offers":
+            reply, reply_view = answer_saved_offers(resolved_inputs, as_of)
+        else:
+            return cannot_help()
+    return reply, {**reply_view, "key": key}
 
 
 def point_to_button(button: str | None) -> tuple[str, dict]:
