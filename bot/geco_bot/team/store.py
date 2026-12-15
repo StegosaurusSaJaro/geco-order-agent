@@ -1,7 +1,8 @@
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
+import json
 
 from geco_bot.db import Database
 from geco_bot.team.calc import BuyerRecord, EventWindow, MIN_ORDERS_FOR_GAP, OfferRule, ProductStock
@@ -20,6 +21,7 @@ class TeamInputs:
     buyers: list[BuyerRecord]
     drafted_skus: set[str]
     sent_customer_ids: set[str]
+    queued_customer_ids: set[str] = field(default_factory=set)
 
 
 def load_products(db: Database, as_of: date) -> list[ProductStock]:
@@ -236,6 +238,16 @@ def load_sent_follow_up_customers(db: Database, since_date: date) -> set[str]:
     return {row["customer_id"] for row in rows}
 
 
+def load_queued_follow_up_customers(db: Database) -> set[str]:
+    with db.pool.connection() as conn:
+        rows = conn.execute(
+            "select distinct customer_id::text as customer_id"
+            " from follow_ups"
+            " where sent_at is null"
+        ).fetchall()
+    return {row["customer_id"] for row in rows}
+
+
 def load_team_inputs(db: Database, as_of: date) -> TeamInputs:
     products = load_products(db, as_of)
     drafted_skus = {p.sku for p in products if p.has_waiting_draft}
@@ -247,4 +259,110 @@ def load_team_inputs(db: Database, as_of: date) -> TeamInputs:
         buyers=load_buyers(db, as_of),
         drafted_skus=drafted_skus,
         sent_customer_ids=load_sent_follow_up_customers(db, as_of),
+        queued_customer_ids=load_queued_follow_up_customers(db),
     )
+
+
+def load_goal(db: Database, goal_id: int) -> dict | None:
+    with db.pool.connection() as conn:
+        return conn.execute("select * from goals where id = %s", (goal_id,)).fetchone()
+
+
+def load_latest_question_plan(db: Database, before_goal_id: int | None = None) -> dict | None:
+    with db.pool.connection() as conn:
+        if before_goal_id is None:
+            row = conn.execute("select reply_view from goals where kind = 'question' and reply_view is not null order by id desc limit 1").fetchone()
+        else:
+            row = conn.execute("select reply_view from goals where kind = 'question' and reply_view is not null and id < %s order by id desc limit 1", (before_goal_id,)).fetchone()
+    return row["reply_view"] if row else None
+
+
+def mark_goal_picked_up(db: Database, goal_id: int) -> None:
+    with db.pool.connection() as conn, conn.transaction():
+        conn.execute("update goals set picked_up_at = coalesce(picked_up_at, now()) where id = %s", (goal_id,))
+
+
+def save_goal_reply(db: Database, goal_id: int, reply: str, reply_view: dict, finished: bool = False) -> None:
+    with db.pool.connection() as conn, conn.transaction():
+        conn.execute("update goals set reply = %s, reply_view = %s::jsonb, answered_at = now(), finished_at = case when %s then coalesce(finished_at, now()) else finished_at end where id = %s", (reply, json.dumps(reply_view), finished, goal_id))
+
+
+def create_job(db: Database, goal_id: int, agent: str, task: str, reason: str, waits_for: int | None = None) -> int:
+    with db.pool.connection() as conn, conn.transaction():
+        row = conn.execute("insert into jobs (goal_id, agent, task, reason, waits_for) values (%s, %s, %s, %s, %s) returning id", (goal_id, agent[:40], task[:60], reason[:300], waits_for)).fetchone()
+    return row["id"]
+
+
+def claim_next_job(db: Database) -> dict | None:
+    with db.pool.connection() as conn, conn.transaction():
+        return conn.execute("select * from claim_next_job()").fetchone()
+
+
+def finish_job(db: Database, job_id: int, status: str, result: dict) -> None:
+    with db.pool.connection() as conn, conn.transaction():
+        conn.execute("update jobs set status = %s, result = %s::jsonb where id = %s", (status, json.dumps(result), job_id))
+
+
+def record_agent_action(db: Database, agent: str, action: str, reason: str, result: str) -> int:
+    with db.pool.connection() as conn, conn.transaction():
+        row = conn.execute("insert into agent_actions (agent, action, reason, result) values (%s, %s, %s, %s) returning id", (agent[:40], action[:200], reason[:300], result[:40])).fetchone()
+    return row["id"]
+
+
+def draft_supplier_order(db: Database, job_id: int, lines: list[dict], supplier: str | None) -> int:
+    with db.pool.connection() as conn, conn.transaction():
+        row = conn.execute("select draft_supplier_order(%s, %s::jsonb, %s) as id", (job_id, json.dumps(lines), supplier)).fetchone()
+    return row["id"]
+
+
+def load_supplier_order(db: Database, order_id: int) -> dict | None:
+    with db.pool.connection() as conn:
+        order = conn.execute("select * from supplier_orders where id = %s", (order_id,)).fetchone()
+        if order is None:
+            return None
+        lines = conn.execute("select * from supplier_order_lines where supplier_order_id = %s order by sku", (order_id,)).fetchall()
+    return {**order, "lines": lines}
+
+
+def insert_follow_up(db: Database, customer_id: str, offer_id: int | None, kind: str) -> int:
+    with db.pool.connection() as conn, conn.transaction():
+        row = conn.execute("insert into follow_ups (customer_id, offer_id, kind) values (%s::uuid, %s, %s) returning id", (customer_id, offer_id, kind)).fetchone()
+    return row["id"]
+
+
+def load_follow_up(db: Database, follow_up_id: int) -> dict | None:
+    with db.pool.connection() as conn:
+        return conn.execute("select id, customer_id::text as customer_id, order_id::text as order_id, offer_id, kind, claimed_at, sent_at, created_at from follow_ups where id = %s", (follow_up_id,)).fetchone()
+
+
+def load_goal_jobs(db: Database, goal_id: int) -> list[dict]:
+    with db.pool.connection() as conn:
+        return conn.execute("select * from jobs where goal_id = %s order by id", (goal_id,)).fetchall()
+
+
+def load_goal_supplier_orders(db: Database, goal_id: int) -> list[dict]:
+    with db.pool.connection() as conn:
+        return conn.execute("select so.* from supplier_orders so join jobs j on j.id = so.job_id where j.goal_id = %s order by so.id", (goal_id,)).fetchall()
+
+
+def has_goal_turn(db: Database, goal_id: int, kind: str) -> bool:
+    with db.pool.connection() as conn:
+        row = conn.execute("select exists (select 1 from goals where goal_id = %s and kind = %s) as found", (goal_id, kind)).fetchone()
+    return bool(row["found"])
+
+
+def add_goal_turn(db: Database, goal_id: int, kind: str, reply: str, reply_view: dict | None = None, finished: bool = False) -> int:
+    with db.pool.connection() as conn, conn.transaction():
+        row = conn.execute("insert into goals (goal_id, kind, reply, reply_view, answered_at, finished_at) values (%s, %s, %s, %s::jsonb, now(), case when %s then now() else null end) returning id", (goal_id, kind, reply, json.dumps(reply_view) if reply_view is not None else None, finished)).fetchone()
+    return row["id"]
+
+
+def mark_goal_finished(db: Database, goal_id: int) -> None:
+    with db.pool.connection() as conn, conn.transaction():
+        conn.execute("update goals set finished_at = coalesce(finished_at, now()) where id = %s", (goal_id,))
+
+
+def load_open_goal_ids(db: Database) -> list[int]:
+    with db.pool.connection() as conn:
+        rows = conn.execute("select id from goals where kind = 'goal' and finished_at is null order by id").fetchall()
+    return [row["id"] for row in rows]
