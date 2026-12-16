@@ -49,6 +49,7 @@ DRAFT_REMINDER_INTENTS = ("question", "chit-chat")
 STALE_DRAFT_REPLY = "This draft has changed. Here is the latest one:"
 STALE_EDIT_NOT_SAVED = "Your last change was not saved. Send it again if you still need it."
 REFUSED_EDIT_UNCHANGED = "Your draft is unchanged. To change anything else, send that part again."
+CURATION_SHUTDOWN_TIMEOUT_SECONDS = curator.CURATION_TIMEOUT_SECONDS + 5
 
 
 @dataclass
@@ -814,6 +815,25 @@ async def process_reject_notices(app: Application, db: Database) -> int:
     return sent
 
 
+async def _run_curation(
+    db: Database,
+    item: dict,
+    *,
+    model: str,
+    ai_fn,
+    curating_ids: set[int] | None = None,
+) -> None:
+    try:
+        await curator.curate_answer(db, item, model=model, ai_fn=ai_fn)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.exception("Failed to curate answer for question %s", item["id"])
+    finally:
+        if curating_ids is not None:
+            curating_ids.discard(item["id"])
+
+
 async def process_answers(
     app: Application,
     db: Database,
@@ -857,12 +877,24 @@ async def process_answers(
             except Exception:
                 log.exception("Failed to save answer message for question %s", item["id"])
             if item.get("kind") == "policy":
-                try:
-                    await curator.curate_answer(db, item, model=model, ai_fn=ai_fn)
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    log.exception("Failed to curate answer for question %s", item["id"])
+                bot_data = getattr(app, "bot_data", None)
+                if isinstance(bot_data, dict):
+                    pending = bot_data.setdefault("pending_curations", set())
+                    curating_ids = bot_data.setdefault("curating_question_ids", set())
+                else:
+                    pending = None
+                    curating_ids = None
+                question_id = item["id"]
+                if curating_ids is not None and question_id in curating_ids:
+                    continue
+                if curating_ids is not None:
+                    curating_ids.add(question_id)
+                task = asyncio.create_task(
+                    _run_curation(db, item, model=model, ai_fn=ai_fn, curating_ids=curating_ids)
+                )
+                if pending is not None:
+                    pending.add(task)
+                    task.add_done_callback(pending.discard)
     finally:
         for failed_id in failed:
             db.clear_answer_sent(failed_id)
@@ -1145,6 +1177,8 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0, team_seconds
 
     async def post_init(application: Application):
         stop_event.clear()
+        application.bot_data["pending_curations"] = set()
+        application.bot_data["curating_question_ids"] = set()
         application.bot_data["receipt_task"] = asyncio.create_task(poll_loop(application))
         application.bot_data["team_task"] = asyncio.create_task(team_loop(application))
 
@@ -1155,29 +1189,46 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0, team_seconds
         with contextlib.suppress(asyncio.CancelledError):
             await task
 
+    async def _stop_curations(pending: set[asyncio.Task] | None) -> None:
+        if not pending:
+            return
+        tasks = [task for task in list(pending) if not task.done()]
+        if not tasks:
+            return
+        _, remaining = await asyncio.wait(tasks, timeout=CURATION_SHUTDOWN_TIMEOUT_SECONDS)
+        for task in remaining:
+            task.cancel()
+        if remaining:
+            await asyncio.gather(*remaining, return_exceptions=True)
+
     async def post_shutdown(application: Application):
         stop_event.set()
         receipt_task = application.bot_data.pop("receipt_task", None)
+        pending_curations = application.bot_data.pop("pending_curations", None)
+        application.bot_data.pop("curating_question_ids", None)
         team_task = application.bot_data.pop("team_task", None)
         try:
             await _stop_task(receipt_task)
         finally:
             try:
-                await _stop_task(team_task)
+                await _stop_curations(pending_curations)
             finally:
-                wait_finished = True
                 try:
-                    if active_pass is not None and not active_pass.done():
-                        await asyncio.wait_for(asyncio.shield(active_pass), timeout=30.0)
-                except (asyncio.TimeoutError, Exception):
-                    wait_finished = False
-                    log.exception("Team pass shutdown wait failed")
+                    await _stop_task(team_task)
                 finally:
-                    if wait_finished:
-                        try:
-                            await asyncio.to_thread(team_store.requeue_running_jobs, bot.db)
-                        except Exception:
-                            log.exception("Team shutdown requeue failed")
+                    wait_finished = True
+                    try:
+                        if active_pass is not None and not active_pass.done():
+                            await asyncio.wait_for(asyncio.shield(active_pass), timeout=30.0)
+                    except (asyncio.TimeoutError, Exception):
+                        wait_finished = False
+                        log.exception("Team pass shutdown wait failed")
+                    finally:
+                        if wait_finished:
+                            try:
+                                await asyncio.to_thread(team_store.requeue_running_jobs, bot.db)
+                            except Exception:
+                                log.exception("Team shutdown requeue failed")
 
     not_edited = ~filters.UpdateType.EDITED
     app = Application.builder().token(token).post_init(post_init).post_shutdown(post_shutdown).build()
