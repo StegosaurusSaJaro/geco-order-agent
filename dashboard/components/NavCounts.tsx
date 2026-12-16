@@ -11,11 +11,11 @@ type NavCountProps = {
 };
 
 const PILL_CLASSES =
-  'inline-block rounded-full px-1.5 font-mono text-[11px] font-medium leading-[1.5] tabular-nums';
+  'relative inline-block rounded-full px-1.5 font-mono text-[11px] font-medium leading-[1.5] tabular-nums';
 
 const PLACEMENT_CLASSES: Record<NavCountPlacement, string> = {
   sidebar: cn(PILL_CLASSES, 'ml-auto bg-foreground text-background'),
-  phone: 'ml-1 tabular-nums',
+  phone: 'relative ml-1 tabular-nums',
   tab: cn(PILL_CLASSES, 'bg-sidebar-accent text-foreground'),
 };
 
