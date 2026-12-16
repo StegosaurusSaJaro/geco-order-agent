@@ -21,6 +21,7 @@ TRACKED_TABLES = (
     "offers",
     "product_facts",
     "knowledge_entries",
+    "open_questions",
     "customers",
     "learned_aliases",
 )
@@ -101,7 +102,9 @@ def test_sample_data_demo_requirements(db):
         == "unknown"
     )
 
-    knowledge_count = scalar(db, "select count(*) from knowledge_entries")
+    knowledge_count = scalar(db, "select count(*) from knowledge_entries") + scalar(
+        db, "select count(*) from open_questions where conversation_id is null"
+    )
     assert MIN_KNOWLEDGE_ENTRIES <= knowledge_count <= MAX_KNOWLEDGE_ENTRIES
 
     with db.pool.connection() as conn:
@@ -214,7 +217,10 @@ def test_knowledge_entries_avoid_volatile_numbers_and_terms(db):
     )
 
     with db.pool.connection() as conn:
-        rows = conn.execute("select title, answer from knowledge_entries").fetchall()
+        rows = conn.execute(
+            "select title, answer from knowledge_entries"
+            " union all select question, answer from open_questions where conversation_id is null"
+        ).fetchall()
 
     offenders = [
         (row["title"], pattern.findall(row["answer"]))

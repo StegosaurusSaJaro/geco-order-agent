@@ -32,6 +32,8 @@ const SENT_TO_BUYER_MESSAGE = 'Sent to Buyer.';
 const ALREADY_HANDLED_MESSAGE = 'Already handled.';
 const CONFIRMED_MESSAGE = 'Confirmed.';
 const UNDONE_MESSAGE = 'Save undone.';
+const ADDED_MESSAGE =
+  'Added. The curator files it under Confirm shortly, unless it has prices, stock counts or discounts.';
 const ALREADY_CHANGED_MESSAGE =
   'Already changed, reload to see the current answer.';
 const STALE_VALUE_MESSAGE =
@@ -108,5 +110,18 @@ export async function undoSaveAction(
     'undone',
     UNDONE_MESSAGE,
     ALREADY_CHANGED_MESSAGE
+  );
+}
+
+export async function addStaffEntryAction(
+  question: string,
+  answer: string
+): Promise<QuestionActionResult> {
+  return runQuestionAction(
+    (supabase) =>
+      supabase.rpc('add_staff_entry', { p_question: question, p_answer: answer }),
+    'added',
+    ADDED_MESSAGE,
+    ALREADY_HANDLED_MESSAGE
   );
 }

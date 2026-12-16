@@ -9,12 +9,20 @@ import { formatWaitingAge } from '@/lib/orders';
 import { getSupabaseConfig, requireUser } from '@/lib/supabase';
 import { cn } from '@/lib/utils';
 import { QuestionForm, QuestionOutcome, type ProductFact, type QuestionKind } from './QuestionForm';
-import { ConfirmButton, SavedList, type SavedItem } from './SavedList';
+import {
+  ConfirmButton,
+  RelatedEntries,
+  SavedList,
+  StaffEntryForm,
+  type SavedItem,
+} from './SavedList';
+import { RecentChanges, type Change, type ChangeAction } from './RecentChanges';
 
 export const dynamic = 'force-dynamic';
 
 const PAGE_SIZE = 1000;
 const RECENT_SAVES_LIMIT = 10;
+const RECENT_CHANGES_LIMIT = 10;
 
 const FACT_LABELS: Record<ProductFact, string> = {
   gluten_free: 'Gluten-free',
@@ -54,6 +62,27 @@ type KnowledgeEntryRow = {
 };
 
 type RecentEntryRow = Omit<KnowledgeEntryRow, 'topic'>;
+
+type LinkRow = {
+  from_id: number;
+  to_id: number;
+  kind: 'conflicts_with' | 'derived_from' | 'related_to';
+};
+
+type LinkedEntryRow = {
+  id: number;
+  title: string;
+  answer: string;
+};
+
+type ChangeRow = {
+  id: number;
+  entry_id: number;
+  action: ChangeAction;
+  actor: string;
+  at: string;
+  knowledge_entries: { title: string } | { title: string }[] | null;
+};
 
 type AnsweredFactRow = {
   sku: string;
@@ -102,6 +131,7 @@ export default async function QuestionsPage() {
     unconfirmedEntriesRes,
     recentEntriesRes,
     answeredFactsRes,
+    changesRes,
   ] = await Promise.all([
     readAll<OpenQuestionRow>(() =>
       supabase
@@ -140,6 +170,12 @@ export default async function QuestionsPage() {
       .not('sku', 'is', null)
       .not('fact', 'is', null)
       .order('answered_at', { ascending: false }),
+    supabase
+      .from('knowledge_log')
+      .select('id, entry_id, action, actor, at, knowledge_entries(title)')
+      .order('at', { ascending: false })
+      .order('id', { ascending: false })
+      .limit(RECENT_CHANGES_LIMIT),
   ]);
 
   const queryError =
@@ -147,7 +183,8 @@ export default async function QuestionsPage() {
     factsRes.error ??
     unconfirmedEntriesRes.error ??
     recentEntriesRes.error ??
-    answeredFactsRes.error;
+    answeredFactsRes.error ??
+    changesRes.error;
 
   const openRows = openRes.rows;
   const facts = (factsRes.data ?? []) as unknown as ProductFactRow[];
@@ -163,6 +200,54 @@ export default async function QuestionsPage() {
     }
   }
   const confirmCount = unconfirmedFacts.length + unconfirmedEntries.length;
+  const changes = ((changesRes.data ?? []) as unknown as ChangeRow[]).map(
+    (row): Change => ({
+      id: row.id,
+      action: row.action,
+      actor: row.actor,
+      at: row.at,
+      title: one(row.knowledge_entries)?.title ?? `Entry ${row.entry_id}`,
+    })
+  );
+
+  const linkedIds = [...new Set([...unconfirmedEntries, ...recentEntries].map((row) => row.id))];
+  const idList = linkedIds.join(',');
+  const linksRes = linkedIds.length
+    ? await supabase
+        .from('knowledge_links')
+        .select('from_id, to_id, kind')
+        .or(`from_id.in.(${idList}),to_id.in.(${idList})`)
+    : { data: [], error: null };
+  const links = (linksRes.data ?? []) as LinkRow[];
+  const otherIds = [...new Set(links.flatMap((link) => [link.from_id, link.to_id]))];
+  const linkedEntriesRes = otherIds.length
+    ? await supabase
+        .from('knowledge_entries')
+        .select('id, title, answer')
+        .neq('status', 'undone')
+        .in('id', otherIds)
+    : { data: [], error: null };
+  const linkedEntryById = new Map(
+    ((linkedEntriesRes.data ?? []) as LinkedEntryRow[]).map((row) => [row.id, row])
+  );
+  const conflictsByEntry = new Map<number, LinkedEntryRow[]>();
+  const relatedByEntry = new Map<number, LinkedEntryRow[]>();
+  const addLinked = (target: Map<number, LinkedEntryRow[]>, entryId: number, otherId: number) => {
+    const other = linkedEntryById.get(otherId);
+    const current = target.get(entryId) ?? [];
+    if (other && !current.some((row) => row.id === otherId)) {
+      target.set(entryId, [...current, other]);
+    }
+  };
+  for (const link of links) {
+    if (link.kind === 'conflicts_with') {
+      addLinked(conflictsByEntry, link.from_id, link.to_id);
+    } else if (link.kind === 'related_to') {
+      addLinked(relatedByEntry, link.from_id, link.to_id);
+      addLinked(relatedByEntry, link.to_id, link.from_id);
+    }
+  }
+  const pageError = queryError ?? linksRes.error ?? linkedEntriesRes.error;
 
   const savedItems: SavedItem[] = [
     ...recentEntries.map((row): { savedAt: number; item: SavedItem } => ({
@@ -175,6 +260,7 @@ export default async function QuestionsPage() {
         summary: row.answer,
         status: row.status,
         canUndo: true,
+        related: relatedByEntry.get(row.id) ?? [],
       },
     })),
     ...facts.map((row): { savedAt: number; item: SavedItem } => {
@@ -220,10 +306,10 @@ export default async function QuestionsPage() {
           </p>
         </div>
 
-        {queryError ? (
+        {pageError ? (
           <Alert variant="destructive">
             <AlertCircle className="size-4" />
-            <AlertDescription>Failed to load questions: {queryError.message}</AlertDescription>
+            <AlertDescription>Failed to load questions: {pageError.message}</AlertDescription>
           </Alert>
         ) : null}
 
@@ -328,6 +414,7 @@ export default async function QuestionsPage() {
               {unconfirmedEntries.map((row) => (
                 <li
                   key={`confirm-entry-${row.id}`}
+                  id={`entry-${row.id}`}
                   className="flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-start sm:justify-between sm:gap-4"
                 >
                   <div className="min-w-0 break-words">
@@ -336,6 +423,16 @@ export default async function QuestionsPage() {
                       <Badge variant="outline">{row.topic}</Badge>
                     </div>
                     <p className="mt-1 text-sm break-words">“{row.answer}”</p>
+                    {(conflictsByEntry.get(row.id) ?? []).map((other) => (
+                      <p key={other.id} className="mt-1 text-xs text-destructive break-words">
+                        Conflicts with:{' '}
+                        <a href={`#entry-${other.id}`} className="font-medium underline underline-offset-2">
+                          {other.title}
+                        </a>{' '}
+                        <span className="text-muted-foreground">“{other.answer}”</span>
+                      </p>
+                    ))}
+                    <RelatedEntries entries={relatedByEntry.get(row.id) ?? []} />
                   </div>
                   <ConfirmButton target={{ kind: 'entry', entryId: row.id }} label={row.title} />
                 </li>
@@ -344,7 +441,11 @@ export default async function QuestionsPage() {
           )}
         </Card>
 
+        <StaffEntryForm />
+
         <SavedList items={savedItems} />
+
+        <RecentChanges changes={changes} />
       </AppShell>
     </>
   );

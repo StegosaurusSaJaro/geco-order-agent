@@ -247,3 +247,81 @@ def test_two_staff_answer_at_once(db):
 
     assert results == ["answered", "handled"]
     assert scalar(db, "select answer from open_questions where id = %s", question) == "First"
+
+
+def test_staff_read_links_but_only_the_bot_writes_them(db):
+    first, second = add_entry(db, "Delivery days"), add_entry(db, "Saturday delivery")
+    as_role(db, "service_role", "insert into knowledge_links (from_id, to_id, kind) values (%s, %s, 'conflicts_with') returning from_id", second, first)
+    assert as_role(db, "authenticated", "select to_id from knowledge_links where from_id = %s", second) == [(first,)]
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        as_role(db, "authenticated", "insert into knowledge_links (from_id, to_id, kind) values (%s, %s, 'conflicts_with')", first, second)
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        as_role(db, "anon", "select * from knowledge_links")
+
+
+def test_undo_removes_links_to_and_from_the_entry(db):
+    kept, undone, other = add_entry(db, "Delivery days"), add_entry(db, "Saturday delivery"), add_entry(db, "Pickup")
+    for from_id, to_id, kind in [(undone, kept, "conflicts_with"), (other, undone, "related_to"), (other, kept, "related_to")]:
+        scalar(db, "insert into knowledge_links (from_id, to_id, kind) values (%s, %s, %s) returning from_id", from_id, to_id, kind)
+    assert as_staff(db, "select undo_save(%s)", undone) == "undone"
+    assert as_role(db, "service_role", "select from_id, to_id from knowledge_links") == [(other, kept)]
+
+
+def test_staff_add_an_entry_for_the_curator(db):
+    assert as_staff(db, "select add_staff_entry(%s, %s)", " How can I pay? ", " GCash or cash on delivery. ") == "added"
+    row = as_role(
+        db,
+        "service_role",
+        "select conversation_id, kind, question, answer, answered_by::text, answer_sent_at is not null, curated_at from open_questions",
+    )
+    assert row == [(None, "policy", "How can I pay?", "GCash or cash on delivery.", STAFF_ID, True, None)]
+
+
+@pytest.mark.parametrize("question,answer", [("", "Yes."), ("How can I pay?", "  ")])
+def test_staff_entry_needs_question_and_answer(db, question, answer):
+    with pytest.raises(psycopg.errors.InvalidParameterValue):
+        as_staff(db, "select add_staff_entry(%s, %s)", question, answer)
+
+
+def test_staff_entry_needs_sign_in_and_staff(db):
+    with pytest.raises(psycopg.errors.InsufficientPrivilege, match="sign-in required"):
+        as_role(db, "authenticated", "select add_staff_entry('q', 'a')", staff_id="")
+    for role in ("anon", "service_role"):
+        with pytest.raises(psycopg.errors.InsufficientPrivilege, match="permission denied"):
+            as_role(db, role, "select add_staff_entry('q', 'a')")
+
+
+def test_only_staff_entries_skip_a_conversation(db):
+    with pytest.raises(psycopg.errors.CheckViolation):
+        scalar(db, "insert into open_questions (question, kind, food_safety) values ('q', 'policy', false) returning id")
+
+
+def log_rows(db, entry_id):
+    return as_role(db, "service_role", "select action, actor from knowledge_log where entry_id = %s order by id", entry_id)
+
+
+def test_every_save_confirm_undo_and_replace_is_logged(db):
+    curated = as_role(
+        db,
+        "service_role",
+        "insert into knowledge_entries (title, topic, answer, audience, source, status, check_again_on)"
+        " values ('Pickup', 'pickup', 'Pick up at the hub.', 'buyers', 'staff_answer:1', 'unconfirmed', '2027-12-31') returning id",
+    )[0][0]
+    older = add_entry(db, "Pickup hours")
+    assert as_staff(db, "select confirm_answer(%s)", curated) == "confirmed"
+    scalar(db, "update knowledge_entries set replaced_by = %s where id = %s returning id", curated, older)
+    assert as_staff(db, "select undo_save(%s)", curated) == "undone"
+
+    assert log_rows(db, curated) == [("save", "curator"), ("confirm", STAFF_ID), ("undo", STAFF_ID)]
+    assert log_rows(db, older) == [("save", "system"), ("replace", "system"), ("replace", STAFF_ID)]
+    details = as_role(db, "service_role", "select details from knowledge_log where entry_id = %s and action = 'replace' order by id", older)
+    assert [row[0] for row in details] == [{"replaced_by": curated, "previous": None}, {"replaced_by": None, "previous": curated}]
+
+
+def test_staff_read_the_log_but_cannot_write_it(db):
+    entry = add_entry(db, "Delivery days")
+    assert as_role(db, "authenticated", "select action from knowledge_log where entry_id = %s", entry) == [("save",)]
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        as_role(db, "authenticated", "insert into knowledge_log (entry_id, action, actor) values (%s, 'confirm', 'x')", entry)
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        as_role(db, "anon", "select * from knowledge_log")
