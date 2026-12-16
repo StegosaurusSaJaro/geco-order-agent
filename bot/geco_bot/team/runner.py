@@ -1,5 +1,6 @@
 from datetime import date, datetime
 import logging
+import threading
 from typing import Literal, NotRequired, TypedDict
 from zoneinfo import ZoneInfo
 
@@ -65,12 +66,13 @@ def _eligible_follow_ups(inputs: store.TeamInputs, as_of: date, *, require_deliv
         s
         for s in calc.follow_up_suggestions(inputs.buyers, inputs.offers, products_by_sku, inputs.tier_prices, inputs.events, as_of)
         if s.customer_id not in inputs.queued_customer_ids
+        and s.customer_id not in inputs.queued_follow_up_customer_ids
         and (not require_deliverable or inputs.deliverable_customer_ids is None or s.customer_id in inputs.deliverable_customer_ids)
     ]
 
 
 def _build_plan(inputs: store.TeamInputs, as_of: date) -> tuple[ReplyView, int]:
-    orders = calc.order_suggestions(inputs.products, inputs.events, as_of)
+    orders = [s for s in calc.order_suggestions(inputs.products, inputs.events, as_of) if s.sku not in inputs.queued_restock_skus]
     follow_ups = _eligible_follow_ups(inputs, as_of)
     missed = calc.missed_work(orders, follow_ups, inputs.drafted_skus, inputs.sent_customer_ids)
     all_items: list[PlanItemView] = []
@@ -238,6 +240,12 @@ def _validate_restock_output(output: object, sku: str, suggestion: calc.OrderSug
 
 def _run_restock_job(db: Database, job: dict, as_of: date) -> dict:
     sku = job["task"].split(":", 1)[1]
+    existing_order = store.load_job_supplier_order(db, job["id"])
+    if existing_order is not None:
+        result = {"status": "completed", "sku": sku, "order_id": existing_order["id"]}
+        store.finish_job(db, job["id"], "completed", result)
+        _record_action(db, job, "completed")
+        return result
     inputs = store.load_team_inputs(db, as_of)
     suggestions = calc.order_suggestions(inputs.products, inputs.events, as_of)
     suggestion = next((s for s in suggestions if s.sku == sku), None)
@@ -326,6 +334,18 @@ def _run_follow_up_job(db: Database, job: dict, as_of: date) -> dict:
     if buyer is None:
         raise RuntimeError(f"Buyer {customer_id} not found")
     if customer_id in inputs.queued_customer_ids:
+        existing_follow_up = store.load_queued_follow_up_for_job(db, customer_id, job["id"])
+        if existing_follow_up is not None:
+            result = {
+                "status": "completed",
+                "customer_id": customer_id,
+                "follow_up_id": existing_follow_up["id"],
+                "kind": existing_follow_up["kind"],
+                "offer_id": existing_follow_up["offer_id"],
+            }
+            store.finish_job(db, job["id"], "completed", result)
+            _record_action(db, job, "completed")
+            return result
         raise RuntimeError(f"Buyer {customer_id} already has a queued follow-up")
     if not calc.is_quiet_buyer(buyer) or calc.buyer_problem(buyer) is not None:
         raise RuntimeError(f"Buyer {customer_id} is not eligible for follow-up")
@@ -455,7 +475,7 @@ def create_opening_if_due(
     if store.has_opening_for_day(db, as_of):
         return None
     inputs = store.load_team_inputs(db, as_of)
-    orders = calc.order_suggestions(inputs.products, inputs.events, as_of)
+    orders = [s for s in calc.order_suggestions(inputs.products, inputs.events, as_of) if s.sku not in inputs.queued_restock_skus]
     follow_ups = _eligible_follow_ups(inputs, as_of, require_deliverable=True)
     jobs = [
         {
@@ -481,6 +501,11 @@ def create_opening_if_due(
     return store.create_opening_goal(db, as_of, reply, jobs, created_at=manila_now)
 
 
+def _sync_open_goals(db: Database) -> None:
+    for goal_id in store.load_open_goal_ids(db):
+        sync_goal_turns(db, goal_id)
+
+
 def run_team_pass(
     db: Database,
     now: datetime | None = None,
@@ -488,6 +513,8 @@ def run_team_pass(
     business_start_hour: int = 8,
     business_end_hour: int = 17,
     business_timezone: str = "Asia/Manila",
+    *,
+    stop_event: threading.Event | None = None,
 ) -> dict:
     current = _local_now(now, business_timezone)
     as_of = current.astimezone(calc.MANILA_TZ).date()
@@ -501,7 +528,19 @@ def run_team_pass(
             answered.append(goal["id"])
         except Exception:
             log.exception("Failed to handle waiting goal %s", goal["id"])
-    if store.load_agents_paused(db):
+            try:
+                store.mark_goal_picked_up(db, goal["id"])
+                store.save_goal_reply(
+                    db,
+                    goal["id"],
+                    "Sorry, I could not answer that. Please ask again.",
+                    answers.empty_advice_view(),
+                    finished=not store.load_goal_jobs(db, goal["id"]),
+                )
+            except Exception:
+                log.exception("Failed to save fallback reply for goal %s", goal["id"])
+    if store.load_agents_paused(db) or (stop_event is not None and stop_event.is_set()):
+        _sync_open_goals(db)
         return {"answered": answered, "opening_id": None, "job": None}
     opening_id = create_opening_if_due(
         db,
@@ -511,5 +550,6 @@ def run_team_pass(
         business_end_hour=business_end_hour,
         business_timezone=business_timezone,
     )
-    job = run_next_job(db, as_of=as_of)
+    job = None if (stop_event is not None and stop_event.is_set()) else run_next_job(db, as_of=as_of)
+    _sync_open_goals(db)
     return {"answered": answered, "opening_id": opening_id, "job": job}

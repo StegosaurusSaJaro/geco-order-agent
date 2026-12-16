@@ -1,7 +1,9 @@
 import asyncio
 import contextlib
+import functools
 import io
 import logging
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -1088,46 +1090,78 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0, team_seconds
                 log.exception("Word log clean-up failed")
             await asyncio.sleep(poll_seconds)
 
+    stop_event = threading.Event()
+    active_pass: asyncio.Future | None = None
+
     async def team_loop(application: Application):
+        nonlocal active_pass
         try:
             await asyncio.to_thread(team_store.requeue_running_jobs, bot.db)
         except asyncio.CancelledError:
             raise
         except Exception:
             log.exception("Team requeue failed")
-        while True:
+        while not stop_event.is_set():
             try:
                 now = bot.now_fn() if bot.now_fn is not None else None
-                await asyncio.to_thread(
-                    team_runner.run_team_pass,
-                    bot.db,
-                    now,
-                    bot.business_days,
-                    bot.business_start_hour,
-                    bot.business_end_hour,
-                    bot.business_timezone,
+                loop = asyncio.get_running_loop()
+                active_pass = loop.run_in_executor(
+                    None,
+                    functools.partial(
+                        team_runner.run_team_pass,
+                        bot.db,
+                        now,
+                        bot.business_days,
+                        bot.business_start_hour,
+                        bot.business_end_hour,
+                        bot.business_timezone,
+                        stop_event=stop_event,
+                    ),
                 )
+                await asyncio.shield(active_pass)
             except asyncio.CancelledError:
                 raise
             except Exception:
                 log.exception("Team pass failed")
+            finally:
+                if active_pass is not None and active_pass.done():
+                    active_pass = None
+            if stop_event.is_set():
+                break
             await asyncio.sleep(team_seconds)
 
     async def post_init(application: Application):
+        stop_event.clear()
         application.bot_data["receipt_task"] = asyncio.create_task(poll_loop(application))
         application.bot_data["team_task"] = asyncio.create_task(team_loop(application))
 
+    async def _stop_task(task: asyncio.Task | None) -> None:
+        if task is None:
+            return
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
     async def post_shutdown(application: Application):
-        for key in ("receipt_task", "team_task"):
-            task = application.bot_data.pop(key, None)
-            if task is not None:
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+        stop_event.set()
+        receipt_task = application.bot_data.pop("receipt_task", None)
+        team_task = application.bot_data.pop("team_task", None)
         try:
-            await asyncio.to_thread(team_store.requeue_running_jobs, bot.db)
-        except Exception:
-            log.exception("Team shutdown requeue failed")
+            await _stop_task(receipt_task)
+        finally:
+            try:
+                await _stop_task(team_task)
+            finally:
+                try:
+                    if active_pass is not None and not active_pass.done():
+                        await asyncio.wait_for(asyncio.shield(active_pass), timeout=30.0)
+                except (asyncio.TimeoutError, Exception):
+                    log.exception("Team pass shutdown wait failed")
+                finally:
+                    try:
+                        await asyncio.to_thread(team_store.requeue_running_jobs, bot.db)
+                    except Exception:
+                        log.exception("Team shutdown requeue failed")
 
     not_edited = ~filters.UpdateType.EDITED
     app = Application.builder().token(token).post_init(post_init).post_shutdown(post_shutdown).build()

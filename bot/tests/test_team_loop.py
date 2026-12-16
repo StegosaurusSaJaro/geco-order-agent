@@ -364,3 +364,173 @@ def test_opening_text_variants_and_finished_turn(db, monkeypatch):
     outside_hours = datetime(AS_OF.year, AS_OF.month, AS_OF.day, 7, 0, tzinfo=MANILA)
     assert runner.create_opening_if_due(db, now=outside_hours, business_days=ALL_DAYS) is None
     assert runner.create_opening_if_due(db, now=AS_OF_NOW) is None
+
+
+def test_shutdown_waits_for_running_pass_and_skips_new_job(db, reader, monkeypatch):
+    _seed_prototype(db)
+    _clear_team(db)
+    goal_id = staff_call(db, "select create_goal('goal', 'Restock', null, array['Restock DRY-WHL-1L'])")
+    job_id = store.create_job(db, goal_id, "restock", "restock:DRY-WHL-1L", "low stock")
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_ai(*_args, **_kwargs):
+        started.set()
+        release.wait(timeout=5.0)
+        raise RuntimeError("offline")
+
+    monkeypatch.setattr(agents, "run_job", slow_ai)
+
+    async def run_test():
+        bot = OrderBot(db, reader, business_days=(), now_fn=lambda: AS_OF_NOW)
+        app = build_app("123456:ABC", bot, poll_seconds=0.05, team_seconds=0.02)
+        await app.post_init(app)
+        for _ in range(100):
+            if started.is_set():
+                break
+            await asyncio.sleep(0.02)
+        assert started.is_set()
+
+        shutdown_task = asyncio.create_task(app.post_shutdown(app))
+        await asyncio.sleep(0.1)
+        assert not shutdown_task.done()
+        release.set()
+        await asyncio.wait_for(shutdown_task, timeout=10.0)
+
+    asyncio.run(run_test())
+    assert scalar(db, "select status from jobs where id = %s", job_id) == "completed"
+    assert scalar(db, "select count(*) from supplier_orders") == 1
+
+
+def test_rerun_after_crash_completes_without_duplicate(db, monkeypatch):
+    buyer_ids, _ = _seed_prototype(db)
+    _clear_team(db)
+    _make_positive_chats(db, [buyer_ids["B1"]])
+    monkeypatch.setattr(agents, "run_job", lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("offline")))
+
+    goal_id = staff_call(db, "select create_goal('goal', 'Work', null, array['Restock DRY-WHL-1L'])")
+    restock_id = store.create_job(db, goal_id, "restock", "restock:DRY-WHL-1L", "low stock")
+    follow_up_id = store.create_job(db, goal_id, "follow_up", f"follow_up:{buyer_ids['B1']}", "Quiet buyer")
+
+    runner.run_next_job(db, as_of=AS_OF)
+    runner.run_next_job(db, as_of=AS_OF)
+    assert scalar(db, "select count(*) from supplier_orders") == 1
+    assert scalar(db, "select count(*) from follow_ups") == 1
+
+    with db.pool.connection() as conn, conn.transaction():
+        conn.execute("update jobs set status = 'running' where id in (%s, %s)", (restock_id, follow_up_id))
+    store.requeue_running_jobs(db)
+
+    runner.run_next_job(db, as_of=AS_OF)
+    runner.run_next_job(db, as_of=AS_OF)
+    assert scalar(db, "select status from jobs where id = %s", restock_id) == "completed"
+    assert scalar(db, "select status from jobs where id = %s", follow_up_id) == "completed", scalar(db, "select result from jobs where id = %s", follow_up_id)
+    assert scalar(db, "select count(*) from supplier_orders") == 1
+    assert scalar(db, "select count(*) from follow_ups") == 1
+
+
+def test_queued_and_running_jobs_excluded_from_opening_and_plan(db, monkeypatch):
+    buyer_ids, _ = _seed_prototype(db)
+    _clear_team(db)
+    _make_positive_chats(db, list(buyer_ids.values()))
+    monkeypatch.setattr(agents, "run_job", lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("offline")))
+
+    day1_id = runner.create_opening_if_due(db, now=AS_OF_NOW, business_days=ALL_DAYS)
+    assert day1_id is not None
+    with db.pool.connection() as conn, conn.transaction():
+        conn.execute("update jobs set status = 'running' where goal_id = %s and task = 'restock:DRY-WHL-1L'", (day1_id,))
+
+    q_id = staff_call(db, "select create_goal('question', 'What should we prepare for?', 'What should we prepare for?')")
+    plan = runner.handle_goal(db, q_id, AS_OF)["reply_view"]
+    assert plan["items"] == []
+
+    day2_id = runner.create_opening_if_due(db, now=AS_OF_NOW + timedelta(days=1), business_days=ALL_DAYS)
+    assert day2_id is not None
+    assert store.load_goal(db, day2_id)["reply"] == "Good morning. Nothing needs doing today."
+    assert store.load_goal_jobs(db, day2_id) == []
+
+
+def test_pass_syncs_finished_turn_for_open_opening_after_approval(db, monkeypatch):
+    _seed_prototype(db)
+    _clear_team(db)
+    monkeypatch.setattr(agents, "run_job", lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("offline")))
+
+    opening_id = runner.create_opening_if_due(db, now=AS_OF_NOW, business_days=ALL_DAYS)
+    assert opening_id is not None
+    while runner.run_next_job(db, as_of=AS_OF) is not None:
+        pass
+
+    orders = store.load_goal_supplier_orders(db, opening_id)
+    with db.pool.connection() as conn, conn.transaction():
+        for order in orders:
+            lines = [{"sku": line["sku"], "packs": line["drafted_packs"]} for line in store.load_supplier_order(db, order["id"])["lines"]]
+            _approve_and_send_supplier_order(conn, order["id"], lines)
+
+    runner.run_team_pass(db, now=AS_OF_NOW + timedelta(hours=1), business_days=ALL_DAYS)
+    assert scalar(db, "select finished_at is not null from goals where id = %s", opening_id) is True
+    assert scalar(db, "select count(*) from goals where goal_id = %s and kind = 'finished' and reply = 'All jobs finished.'", opening_id) == 1
+
+
+def test_failed_waiting_question_gets_fixed_reply_and_no_retry(db, monkeypatch):
+    from geco_bot.team import answers as team_answers
+
+    _seed_prototype(db)
+    _clear_team(db)
+    q_id = staff_call(db, "select create_goal('question', 'What is running low?', 'What is running low?')")
+    calls = {"n": 0}
+
+    def boom(*_args, **_kwargs):
+        calls["n"] += 1
+        raise RuntimeError("transient error")
+
+    monkeypatch.setattr(team_answers, "answer_question", boom)
+    runner.run_team_pass(db, now=AS_OF_NOW, business_days=())
+    runner.run_team_pass(db, now=AS_OF_NOW, business_days=())
+
+    row = store.load_goal(db, q_id)
+    assert calls["n"] == 1
+    assert row["reply"] == "Sorry, I could not answer that. Please ask again."
+    assert row["answered_at"] is not None
+    assert row["finished_at"] is not None
+
+
+def test_failed_receipt_task_still_stops_team_task_and_requeues(db, reader, monkeypatch):
+    import contextlib
+
+    _seed_prototype(db)
+    _clear_team(db)
+    goal_id = staff_call(db, "select create_goal('goal', 'Restock', null, array['Restock DRY-WHL-1L'])")
+    job_id = store.create_job(db, goal_id, "restock", "restock:DRY-WHL-1L", "low stock")
+    with db.pool.connection() as conn, conn.transaction():
+        conn.execute("update jobs set status = 'running' where id = %s", (job_id,))
+
+    monkeypatch.setattr(runner, "run_team_pass", lambda *_args, **_kwargs: {"answered": [], "opening_id": None, "job": None})
+
+    async def run_test():
+        bot = OrderBot(db, reader, now_fn=lambda: BIZ_NOW)
+        app = build_app("123456:ABC", bot, poll_seconds=60.0, team_seconds=60.0)
+        await app.post_init(app)
+        team_task = app.bot_data["team_task"]
+        old_receipt = app.bot_data.pop("receipt_task")
+        old_receipt.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await old_receipt
+
+        async def dead_receipt():
+            raise RuntimeError("receipt boom")
+
+        crashed = asyncio.create_task(dead_receipt())
+        with contextlib.suppress(RuntimeError):
+            await crashed
+        app.bot_data["receipt_task"] = crashed
+
+        try:
+            await app.post_shutdown(app)
+        except RuntimeError:
+            pass
+        assert team_task.done()
+        assert "team_task" not in app.bot_data
+
+    asyncio.run(run_test())
+    assert scalar(db, "select status from jobs where id = %s", job_id) == "queued"

@@ -23,6 +23,8 @@ class TeamInputs:
     sent_customer_ids: set[str]
     queued_customer_ids: set[str] = field(default_factory=set)
     deliverable_customer_ids: set[str] | None = None
+    queued_restock_skus: set[str] = field(default_factory=set)
+    queued_follow_up_customer_ids: set[str] = field(default_factory=set)
 
 
 def load_products(db: Database, as_of: date) -> list[ProductStock]:
@@ -259,9 +261,32 @@ def load_deliverable_customer_ids(db: Database) -> set[str]:
     return {row["customer_id"] for row in rows}
 
 
+def load_active_job_targets(db: Database) -> tuple[set[str], set[str]]:
+    with db.pool.connection() as conn:
+        rows = conn.execute(
+            "select agent, task"
+            " from jobs"
+            " where status in ('queued', 'running')"
+            " and agent in ('restock', 'follow_up')"
+        ).fetchall()
+    restock_skus: set[str] = set()
+    follow_up_customer_ids: set[str] = set()
+    for row in rows:
+        task = row["task"]
+        if ":" not in task:
+            continue
+        target = task.split(":", 1)[1]
+        if row["agent"] == "restock":
+            restock_skus.add(target)
+        elif row["agent"] == "follow_up":
+            follow_up_customer_ids.add(target)
+    return restock_skus, follow_up_customer_ids
+
+
 def load_team_inputs(db: Database, as_of: date) -> TeamInputs:
     products = load_products(db, as_of)
     drafted_skus = {p.sku for p in products if p.has_waiting_draft}
+    queued_restock_skus, queued_follow_up_customer_ids = load_active_job_targets(db)
     return TeamInputs(
         products=products,
         events=load_events(db),
@@ -272,6 +297,8 @@ def load_team_inputs(db: Database, as_of: date) -> TeamInputs:
         sent_customer_ids=load_sent_follow_up_customers(db, as_of),
         queued_customer_ids=load_queued_follow_up_customers(db),
         deliverable_customer_ids=load_deliverable_customer_ids(db),
+        queued_restock_skus=queued_restock_skus,
+        queued_follow_up_customer_ids=queued_follow_up_customer_ids,
     )
 
 
@@ -356,6 +383,39 @@ def insert_follow_up(db: Database, customer_id: str, offer_id: int | None, kind:
 def load_follow_up(db: Database, follow_up_id: int) -> dict | None:
     with db.pool.connection() as conn:
         return conn.execute("select id, customer_id::text as customer_id, order_id::text as order_id, offer_id, kind, claimed_at, sent_at, created_at from follow_ups where id = %s", (follow_up_id,)).fetchone()
+
+
+def load_job_supplier_order(db: Database, job_id: int) -> dict | None:
+    with db.pool.connection() as conn:
+        return conn.execute("select * from supplier_orders where job_id = %s order by id desc limit 1", (job_id,)).fetchone()
+
+
+def load_queued_follow_up_for_job(db: Database, customer_id: str, job_id: int) -> dict | None:
+    with db.pool.connection() as conn:
+        job_row = conn.execute(
+            "select g.created_at from jobs j join goals g on g.id = j.goal_id where j.id = %s",
+            (job_id,),
+        ).fetchone()
+        if job_row is None:
+            return None
+        goal_created_at = job_row["created_at"]
+        other_completed = conn.execute(
+            "select 1 from jobs j join goals g on g.id = j.goal_id"
+            " where j.task = %s and j.id <> %s and j.status = 'completed' and g.created_at >= (%s - interval '1 day')"
+            " limit 1",
+            (f"follow_up:{customer_id}", job_id, goal_created_at),
+        ).fetchone()
+        if other_completed is not None:
+            return None
+        return conn.execute(
+            "select id, customer_id::text as customer_id, offer_id, kind"
+            " from follow_ups"
+            " where customer_id = %s::uuid"
+            " and sent_at is null and claimed_at is null"
+            " and created_at >= %s"
+            " order by id desc limit 1",
+            (customer_id, goal_created_at),
+        ).fetchone()
 
 
 def load_goal_jobs(db: Database, goal_id: int) -> list[dict]:
