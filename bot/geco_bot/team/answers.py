@@ -91,19 +91,7 @@ def _match_product(
 
 def _build_default_plan(inputs: store.TeamInputs, as_of: date) -> tuple[dict, int]:
     orders = calc.order_suggestions(inputs.products, inputs.events, as_of)
-    products_by_sku = {p.sku: p for p in inputs.products}
-    follow_ups = [
-        s
-        for s in calc.follow_up_suggestions(
-            inputs.buyers,
-            inputs.offers,
-            products_by_sku,
-            inputs.tier_prices,
-            inputs.events,
-            as_of,
-        )
-        if s.customer_id not in inputs.queued_customer_ids
-    ]
+    follow_ups = store.eligible_follow_ups(inputs, as_of, require_deliverable=True)
     missed = calc.missed_work(orders, follow_ups, inputs.drafted_skus, inputs.sent_customer_ids)
     all_items: list[dict] = []
     restock_item_by_sku: dict[str, str] = {}
@@ -182,17 +170,9 @@ def answer_gone_quiet(inputs: store.TeamInputs, as_of: date) -> tuple[str, dict]
 
 
 def answer_offer_recipients(inputs: store.TeamInputs, as_of: date) -> tuple[str, dict]:
-    products_by_sku = {p.sku: p for p in inputs.products}
     recipients = [
         s
-        for s in calc.follow_up_suggestions(
-            inputs.buyers,
-            inputs.offers,
-            products_by_sku,
-            inputs.tier_prices,
-            inputs.events,
-            as_of,
-        )
+        for s in store.eligible_follow_ups(inputs, as_of, require_deliverable=True)
         if s.offer_id is not None
     ]
     if not recipients:

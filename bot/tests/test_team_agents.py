@@ -752,3 +752,26 @@ def test_bad_answer_twice_falls_back_to_step15_and_refill_skips(db, monkeypatch)
     assert b1_row["result"]["kind"] == "offer"
     assert b1_row["result"]["offer_id"] == offer_ids["OFFER-CREAM"]
     assert scalar(db, "select count(*) from follow_ups where customer_id = %s and offer_id = %s and sent_at is null", buyer_ids["B1"], offer_ids["OFFER-CREAM"]) == 1
+
+
+def test_operations_prompt_skips_unreachable_and_queued_buyers(db):
+    buyer_ids, _ = _seed_prototype(db)
+    _make_reachable(db, [buyer_ids["B1"], buyer_ids["B2"]])
+    goal_id = staff_call(
+        db,
+        "select create_goal('goal', %s, null, %s::text[])",
+        "Follow up Sunrise Bakery",
+        [f"Follow up Sunrise Bakery ({buyer_ids['B2']}): reminder"],
+    )
+    with db.pool.connection() as conn, conn.transaction():
+        conn.execute(
+            "insert into jobs (goal_id, agent, task, reason, status) values (%s, 'follow_up', %s, 'already queued', 'queued')",
+            (goal_id, f"follow_up:{buyer_ids['B2']}"),
+        )
+
+    inputs = store.load_team_inputs(db, AS_OF)
+    prompt = agents._build_operations_prompt(inputs, AS_OF, None, None)
+
+    assert f"follow_up:{buyer_ids['B1']}" in prompt
+    for skipped in ("B2", "B6", "B8"):
+        assert f"follow_up:{buyer_ids[skipped]}" not in prompt

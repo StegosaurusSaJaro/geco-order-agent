@@ -60,20 +60,9 @@ def _format_follow_up_reason(suggestion: calc.FollowUpSuggestion) -> str:
     return text[:MAX_REASON_LEN]
 
 
-def _eligible_follow_ups(inputs: store.TeamInputs, as_of: date, *, require_deliverable: bool = False) -> list[calc.FollowUpSuggestion]:
-    products_by_sku = {p.sku: p for p in inputs.products}
-    return [
-        s
-        for s in calc.follow_up_suggestions(inputs.buyers, inputs.offers, products_by_sku, inputs.tier_prices, inputs.events, as_of)
-        if s.customer_id not in inputs.queued_customer_ids
-        and s.customer_id not in inputs.queued_follow_up_customer_ids
-        and (not require_deliverable or inputs.deliverable_customer_ids is None or s.customer_id in inputs.deliverable_customer_ids)
-    ]
-
-
 def _build_plan(inputs: store.TeamInputs, as_of: date) -> tuple[ReplyView, int]:
     orders = [s for s in calc.order_suggestions(inputs.products, inputs.events, as_of) if s.sku not in inputs.queued_restock_skus]
-    follow_ups = _eligible_follow_ups(inputs, as_of, require_deliverable=True)
+    follow_ups = store.eligible_follow_ups(inputs, as_of, require_deliverable=True)
     missed = calc.missed_work(orders, follow_ups, inputs.drafted_skus, inputs.sent_customer_ids)
     all_items: list[PlanItemView] = []
     restock_item_by_sku: dict[str, str] = {}
@@ -490,7 +479,7 @@ def create_opening_if_due(
         return None
     inputs = store.load_team_inputs(db, as_of)
     orders = [s for s in calc.order_suggestions(inputs.products, inputs.events, as_of) if s.sku not in inputs.queued_restock_skus]
-    follow_ups = _eligible_follow_ups(inputs, as_of, require_deliverable=True)
+    follow_ups = store.eligible_follow_ups(inputs, as_of, require_deliverable=True)
     jobs = [
         {
             "agent": "restock",
