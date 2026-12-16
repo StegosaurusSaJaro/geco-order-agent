@@ -1,10 +1,12 @@
 import asyncio
 from datetime import datetime, timedelta
+import time
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 from conftest import scalar
 from geco_bot import curator, main
+from geco_bot.reader import Reader
 
 CAFE = -100001
 CHAT = 555
@@ -30,7 +32,15 @@ class FakeBot:
 
 
 def fake_app(fail_times: int = 0):
-    return SimpleNamespace(bot=FakeBot(fail_times=fail_times))
+    return SimpleNamespace(bot=FakeBot(fail_times=fail_times), bot_data={})
+
+
+async def _process_and_wait(app, db, **kwargs):
+    sent = await main.process_answers(app, db, **kwargs)
+    pending = list(app.bot_data.get("pending_curations", ()))
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+    return sent
 
 
 def insert_answered_question(db, question_text, answer_text, user_id=CAFE, chat_id=CHAT, food_safety=False):
@@ -67,7 +77,7 @@ def test_price_answer_not_saved(db):
             "food_safety": False,
         }
 
-    sent = run(main.process_answers(fake_app(), db, ai_fn=fake_ai))
+    sent = run(_process_and_wait(fake_app(), db, ai_fn=fake_ai))
 
     assert sent == 2
     assert calls == 1
@@ -89,7 +99,7 @@ def test_saved_text_equals_staff_answer(db):
             "answer": "Deliveries run Mon-Sat.",
         }
 
-    sent = run(main.process_answers(fake_app(), db, ai_fn=fake_ai))
+    sent = run(_process_and_wait(fake_app(), db, ai_fn=fake_ai))
 
     assert sent == 1
     with db.pool.connection() as conn:
@@ -131,7 +141,7 @@ def test_product_fact_question_not_curated(db):
             "food_safety": True,
         }
 
-    sent = run(main.process_answers(fake_app(), db, ai_fn=fake_ai))
+    sent = run(_process_and_wait(fake_app(), db, ai_fn=fake_ai))
 
     assert sent == 1
     assert calls == 0
@@ -168,7 +178,7 @@ def test_food_safety_saved_unconfirmed(db):
             "food_safety": False,
         }
 
-    sent = run(main.process_answers(fake_app(), db, ai_fn=fake_ai))
+    sent = run(_process_and_wait(fake_app(), db, ai_fn=fake_ai))
 
     assert sent == 3
     expected_check_again = datetime.now(ZoneInfo(curator.TIMEZONE)).date() + timedelta(
@@ -204,7 +214,7 @@ def test_ai_can_add_food_safety(db):
             "food_safety": True,
         }
 
-    sent = run(main.process_answers(fake_app(), db, ai_fn=fake_ai))
+    sent = run(_process_and_wait(fake_app(), db, ai_fn=fake_ai))
 
     assert sent == 1
     assert scalar(db, "select status from knowledge_entries where source = %s", f"staff_answer:{qid}") == "unconfirmed"
@@ -218,7 +228,7 @@ def test_ai_failure_waits_for_staff(db, monkeypatch):
         raise RuntimeError("ai unavailable")
 
     app1 = fake_app()
-    sent1 = run(main.process_answers(app1, db, ai_fn=failing_ai))
+    sent1 = run(_process_and_wait(app1, db, ai_fn=failing_ai))
 
     assert sent1 == 1
     assert len(app1.bot.calls) == 1
@@ -248,7 +258,7 @@ def test_ai_failure_waits_for_staff(db, monkeypatch):
         }
 
     app2 = fake_app()
-    sent2 = run(main.process_answers(app2, db, ai_fn=slow_ai))
+    sent2 = run(_process_and_wait(app2, db, ai_fn=slow_ai))
 
     assert sent2 == 1
     with db.pool.connection() as conn:
@@ -280,7 +290,7 @@ def test_one_buyer_answer_not_saved(db):
             "food_safety": False,
         }
 
-    sent = run(main.process_answers(fake_app(), db, ai_fn=fake_ai))
+    sent = run(_process_and_wait(fake_app(), db, ai_fn=fake_ai))
 
     assert sent == 1
     assert scalar(db, "select count(*) from knowledge_entries where source = %s", f"staff_answer:{qid}") == 0
@@ -313,7 +323,7 @@ def test_conflict_saved_unconfirmed(db):
             "food_safety": False,
         }
 
-    sent = run(main.process_answers(fake_app(), db, ai_fn=conflict_ai))
+    sent = run(_process_and_wait(fake_app(), db, ai_fn=conflict_ai))
     assert sent == 1
     assert scalar(db, "select status from knowledge_entries where source = %s", f"staff_answer:{qid}") == "unconfirmed"
 
@@ -332,7 +342,7 @@ def test_conflict_saved_unconfirmed(db):
             "food_safety": False,
         }
 
-    sent2 = run(main.process_answers(fake_app(), db, ai_fn=invented_ai))
+    sent2 = run(_process_and_wait(fake_app(), db, ai_fn=invented_ai))
     assert sent2 == 1
     assert scalar(db, "select status from knowledge_entries where source = %s", f"staff_answer:{qid_invented}") == "unconfirmed"
 
@@ -367,7 +377,7 @@ def test_wordings_screened(db):
             "food_safety": False,
         }
 
-    sent = run(main.process_answers(fake_app(), db, ai_fn=fake_ai))
+    sent = run(_process_and_wait(fake_app(), db, ai_fn=fake_ai))
 
     assert sent == 1
     wordings = scalar(db, "select wordings from knowledge_entries where source = %s", f"staff_answer:{qid}").splitlines()
@@ -391,7 +401,7 @@ def test_wordings_screened(db):
             "food_safety": False,
         }
 
-    sent2 = run(main.process_answers(fake_app(), db, ai_fn=small_ai))
+    sent2 = run(_process_and_wait(fake_app(), db, ai_fn=small_ai))
     assert sent2 == 1
     small_wordings = scalar(
         db, "select wordings from knowledge_entries where source = %s", f"staff_answer:{qid_below_cap}"
@@ -419,8 +429,8 @@ def test_curated_once(db):
         }
 
     app = fake_app()
-    first = run(main.process_answers(app, db, ai_fn=fake_ai))
-    second = run(main.process_answers(app, db, ai_fn=fake_ai))
+    first = run(_process_and_wait(app, db, ai_fn=fake_ai))
+    second = run(_process_and_wait(app, db, ai_fn=fake_ai))
 
     assert first == 1
     assert second == 0
@@ -438,7 +448,7 @@ def test_curated_once(db):
             """,
             (f"staff_answer:{qid2}",),
         )
-    third = run(main.process_answers(app, db, ai_fn=fake_ai))
+    third = run(_process_and_wait(app, db, ai_fn=fake_ai))
     assert third == 1
     assert calls == 1
     assert scalar(db, "select count(*) from knowledge_entries where source = %s", f"staff_answer:{qid2}") == 1
@@ -457,8 +467,8 @@ def test_curator_error_does_not_resend(db, monkeypatch):
     monkeypatch.setattr(curator, "curate_answer", broken_curate)
     app = fake_app()
 
-    first = run(main.process_answers(app, db))
-    second = run(main.process_answers(app, db))
+    first = run(_process_and_wait(app, db))
+    second = run(_process_and_wait(app, db))
 
     assert first == 1
     assert second == 0
@@ -483,7 +493,7 @@ def test_approved_answer_found_by_search(db):
             "food_safety": False,
         }
 
-    sent = run(main.process_answers(fake_app(), db, ai_fn=fake_ai))
+    sent = run(_process_and_wait(fake_app(), db, ai_fn=fake_ai))
 
     assert sent == 1
     assert db.search_knowledge("warehouse pickup hours") == []
@@ -509,7 +519,7 @@ def test_title_truncated_to_120_chars(db):
             "food_safety": False,
         }
 
-    sent = run(main.process_answers(fake_app(), db, ai_fn=fake_ai))
+    sent = run(_process_and_wait(fake_app(), db, ai_fn=fake_ai))
     assert sent == 1
     title = scalar(db, "select title from knowledge_entries where source = %s", f"staff_answer:{qid}")
     assert len(title) == 120
@@ -552,7 +562,7 @@ def test_question_screened_for_price(db):
             "food_safety": False,
         }
 
-    sent = run(main.process_answers(fake_app(), db, ai_fn=fake_ai))
+    sent = run(_process_and_wait(fake_app(), db, ai_fn=fake_ai))
     assert sent == 1
     assert calls == 0
     assert scalar(db, "select count(*) from knowledge_entries where source = %s", f"staff_answer:{qid}") == 0
@@ -587,7 +597,7 @@ def test_min_order_not_refused_and_approved(db):
             "food_safety": False,
         }
 
-    sent = run(main.process_answers(fake_app(), db, ai_fn=fake_ai))
+    sent = run(_process_and_wait(fake_app(), db, ai_fn=fake_ai))
     assert sent == 1
     assert scalar(db, "select status from knowledge_entries where source = %s", f"staff_answer:{qid}") == "unconfirmed"
 
@@ -604,7 +614,7 @@ def test_unclassified_number_saved_unconfirmed(db):
             "food_safety": False,
         }
 
-    sent = run(main.process_answers(fake_app(), db, ai_fn=fake_ai))
+    sent = run(_process_and_wait(fake_app(), db, ai_fn=fake_ai))
     assert sent == 1
     assert scalar(db, "select status from knowledge_entries where source = %s", f"staff_answer:{qid}") == "unconfirmed"
 
@@ -621,7 +631,7 @@ def test_ai_wording_food_safety_holds_unconfirmed(db):
             "food_safety": False,
         }
 
-    sent = run(main.process_answers(fake_app(), db, ai_fn=fake_ai))
+    sent = run(_process_and_wait(fake_app(), db, ai_fn=fake_ai))
     assert sent == 1
     expected_check_again = datetime.now(ZoneInfo(curator.TIMEZONE)).date() + timedelta(
         days=curator.FOOD_SAFETY_CHECK_AGAIN_DAYS
@@ -647,7 +657,7 @@ def test_ai_topic_sanitized_and_fallback(db):
             "food_safety": False,
         }
 
-    assert run(main.process_answers(fake_app(), db, ai_fn=nul_ai)) == 1
+    assert run(_process_and_wait(fake_app(), db, ai_fn=nul_ai)) == 1
 
     _, qid_bad = insert_answered_question(db, "When do you deliver?", "We deliver Monday to Saturday.")
 
@@ -660,7 +670,7 @@ def test_ai_topic_sanitized_and_fallback(db):
             "food_safety": False,
         }
 
-    assert run(main.process_answers(fake_app(), db, ai_fn=bad_ai)) == 1
+    assert run(_process_and_wait(fake_app(), db, ai_fn=bad_ai)) == 1
     assert scalar(db, "select topic from knowledge_entries where source = %s", f"staff_answer:{qid_nul}") == "delivery"
     assert scalar(db, "select topic from knowledge_entries where source = %s", f"staff_answer:{qid_bad}") == "general"
     assert curator._sanitize_topic("Delivery / Shipping Policy Over 30 Chars!") == "delivery  shipping policy over"
@@ -679,7 +689,7 @@ def test_every_save_waits_for_staff(db):
             "food_safety": False,
         }
 
-    sent = run(main.process_answers(fake_app(), db, ai_fn=fake_ai))
+    sent = run(_process_and_wait(fake_app(), db, ai_fn=fake_ai))
     assert sent == 1
     assert scalar(db, "select status from knowledge_entries where source = %s", f"staff_answer:{qid}") == "unconfirmed"
     assert db.search_knowledge("When do you deliver?") == []
@@ -698,7 +708,7 @@ def test_confirmed_save_is_reused(db):
             "food_safety": False,
         }
 
-    sent = run(main.process_answers(fake_app(), db, ai_fn=fake_ai))
+    sent = run(_process_and_wait(fake_app(), db, ai_fn=fake_ai))
     assert sent == 1
     entry_id = scalar(db, "select id from knowledge_entries where source = %s", f"staff_answer:{qid}")
     assert db.search_knowledge("same-day dispatch cutoff") == []
@@ -731,7 +741,7 @@ def test_verify2_phrasings_never_auto_approved(db):
 
     for idx, phrase in enumerate(phrasings):
         _, qid = insert_answered_question(db, f"Question {idx}", phrase)
-        sent = run(main.process_answers(fake_app(), db, ai_fn=fake_ai))
+        sent = run(_process_and_wait(fake_app(), db, ai_fn=fake_ai))
         assert sent == 1
         with db.pool.connection() as conn:
             row = conn.execute(
@@ -739,3 +749,131 @@ def test_verify2_phrasings_never_auto_approved(db):
                 (f"staff_answer:{qid}",),
             ).fetchone()
         assert row is None or row["status"] == "unconfirmed"
+
+
+def test_receipt_not_delayed_by_curation(db, reader, monkeypatch):
+    _, qid = insert_answered_question(db, "When do you deliver?", "We deliver Monday to Saturday.")
+    curation_started = asyncio.Event()
+    answer_sent_at: float | None = None
+    receipt_sent_at: float | None = None
+    receipt_sent = asyncio.Event()
+
+    async def slow_curate(*_args, **_kwargs):
+        curation_started.set()
+        await asyncio.sleep(20)
+
+    monkeypatch.setattr(curator, "curate_answer", slow_curate)
+    monkeypatch.setattr(main, "CURATION_SHUTDOWN_TIMEOUT_SECONDS", 0.05, raising=False)
+
+    async def run_test():
+        nonlocal answer_sent_at, receipt_sent_at
+        bot = main.OrderBot(db, reader, business_days=())
+        app = main.build_app("123456:ABC", bot, poll_seconds=0.02, team_seconds=60.0)
+
+        async def fake_send_message(_self, **kwargs):
+            nonlocal answer_sent_at
+            answer_sent_at = time.monotonic()
+            with db.pool.connection() as conn, conn.transaction():
+                conn.execute("update orders set receipt_sent_at = now() where receipt_sent_at is null")
+                cust = conn.execute(
+                    "insert into customers (name, kind, tier_id, telegram_user_id) "
+                    "values ('Receipt Cafe', 'cafe', 1, 777002) returning id::text as id"
+                ).fetchone()
+                conv = conn.execute(
+                    "insert into conversations (customer_id, telegram_chat_id) "
+                    "values (%s::uuid, 777002) returning id::text as id",
+                    (cust["id"],),
+                ).fetchone()
+                conn.execute(
+                    "insert into orders (customer_id, conversation_id, status, source, total, confirmed_at) "
+                    "values (%s::uuid, %s::uuid, 'confirmed', 'text', 10.00, now() - interval '10 minutes')",
+                    (cust["id"], conv["id"]),
+                )
+
+        async def fake_send_document(_self, **kwargs):
+            nonlocal receipt_sent_at
+            receipt_sent_at = time.monotonic()
+            receipt_sent.set()
+
+        monkeypatch.setattr(type(app.bot), "send_message", fake_send_message)
+        monkeypatch.setattr(type(app.bot), "send_document", fake_send_document)
+        await app.post_init(app)
+        try:
+            await asyncio.wait_for(curation_started.wait(), timeout=2.0)
+            await asyncio.wait_for(receipt_sent.wait(), timeout=2.0)
+        finally:
+            await app.post_shutdown(app)
+
+    run(run_test())
+    assert answer_sent_at is not None
+    assert receipt_sent_at is not None
+    assert receipt_sent_at - answer_sent_at < 2.0
+    assert scalar(db, "select answer_sent_at is not null from open_questions where id = %s", qid) is True
+
+
+def test_curation_error_does_not_touch_send(db, monkeypatch):
+    _, qid1 = insert_answered_question(db, "When do you deliver?", "We deliver Monday to Saturday.")
+
+    async def broken_curate(*_args, **_kwargs):
+        raise RuntimeError("curation boom")
+
+    monkeypatch.setattr(curator, "curate_answer", broken_curate)
+    app = fake_app()
+
+    first = run(_process_and_wait(app, db))
+    assert first == 1
+    assert len(app.bot.calls) == 1
+    assert scalar(db, "select answer_sent_at is not null from open_questions where id = %s", qid1) is True
+
+    _, qid2 = insert_answered_question(db, "What are your hours?", "8am to 5pm.")
+    second = run(_process_and_wait(app, db))
+    assert second == 1
+    assert len(app.bot.calls) == 2
+    assert scalar(db, "select answer_sent_at is not null from open_questions where id = %s", qid2) is True
+
+
+def test_no_double_curation(db):
+    _, qid = insert_answered_question(db, "When do you deliver?", "We deliver Monday to Saturday.")
+    calls = 0
+
+    async def run_test():
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_ai(prompt: str, model: str) -> dict:
+            nonlocal calls
+            calls += 1
+            started.set()
+            await release.wait()
+            return {
+                "topic": "delivery",
+                "wordings": ["Delivery schedule"],
+                "conflicts_with": [],
+                "one_buyer": False,
+                "food_safety": False,
+            }
+
+        app = fake_app()
+        first = await main.process_answers(app, db, ai_fn=slow_ai)
+        assert first == 1
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+
+        with db.pool.connection() as conn, conn.transaction():
+            conn.execute("update open_questions set answer_sent_at = null where id = %s", (qid,))
+
+        second = await main.process_answers(app, db, ai_fn=slow_ai)
+        assert second == 1
+        assert len(app.bot.calls) == 2
+        assert calls == 1
+
+        release.set()
+        pending = list(app.bot_data.get("pending_curations", ()))
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+        third = await _process_and_wait(app, db, ai_fn=slow_ai)
+        assert third == 0
+
+    run(run_test())
+    assert calls == 1
+    assert scalar(db, "select count(*) from knowledge_entries where source = %s", f"staff_answer:{qid}") == 1

@@ -1,9 +1,11 @@
 import asyncio
 from datetime import datetime, timedelta
 import threading
+import time
 from zoneinfo import ZoneInfo
 
 from conftest import scalar
+from geco_bot import curator
 from geco_bot.config import load_settings
 from geco_bot.main import OrderBot, build_app, process_follow_ups
 from geco_bot.team import agents, runner, store
@@ -661,3 +663,95 @@ def test_partial_goal_failure_keeps_work_started_reply(db, monkeypatch):
     assert len(store.load_goal_jobs(db, goal_id)) == 1
     assert row["reply"] == "Work started (1 job(s) queued)."
     assert row["finished_at"] is None
+
+
+def test_shutdown_waits_for_running_curation(db, reader, monkeypatch):
+    import geco_bot.main as gmain
+
+    monkeypatch.setattr(gmain, "CURATION_SHUTDOWN_TIMEOUT_SECONDS", 0.4, raising=False)
+    monkeypatch.setattr(runner, "run_team_pass", lambda *_args, **_kwargs: {"answered": [], "opening_id": None, "job": None})
+
+    customer = db.customer_by_telegram_id(-100001)
+    conv_id = db.conversation_id(customer.id, 555)
+
+    def seed_question(question: str, answer_text: str) -> int:
+        qid = db.open_question(conv_id, question, "policy", food_safety=False)
+        with db.pool.connection() as conn, conn.transaction():
+            conn.execute(
+                "update open_questions set answer = %s, answered_at = now(), answer_sent_at = null where id = %s",
+                (answer_text, qid),
+            )
+        return qid
+
+    qid_short = seed_question("When do you deliver?", "We deliver Monday to Saturday.")
+
+    async def run_short():
+        started = asyncio.Event()
+
+        async def short_adk(_prompt: str, _model: str) -> curator.CuratorOutput:
+            started.set()
+            await asyncio.sleep(0.05)
+            return curator.CuratorOutput(
+                topic="delivery",
+                wordings=["Delivery schedule"],
+                conflicts_with=[],
+                one_buyer=False,
+                food_safety=False,
+            )
+
+        monkeypatch.setattr(curator, "_run_curator_adk", short_adk)
+        bot = OrderBot(db, reader, business_days=(), now_fn=lambda: BIZ_NOW)
+        app = build_app("123456:ABC", bot, poll_seconds=0.02, team_seconds=60.0)
+
+        async def fake_send_message(_self, **_kwargs):
+            return None
+
+        monkeypatch.setattr(type(app.bot), "send_message", fake_send_message)
+        await app.post_init(app)
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2.0)
+        finally:
+            t0 = time.monotonic()
+            await app.post_shutdown(app)
+            elapsed = time.monotonic() - t0
+        assert elapsed < 0.4
+
+    asyncio.run(run_short())
+    assert scalar(db, "select count(*) from knowledge_entries where source = %s", f"staff_answer:{qid_short}") == 1
+    assert scalar(db, "select status from knowledge_entries where source = %s", f"staff_answer:{qid_short}") == "unconfirmed"
+
+    qid_long = seed_question("What are your pickup hours?", "Pickup is 9am to 4pm.")
+
+    async def run_long():
+        started = asyncio.Event()
+
+        async def long_adk(_prompt: str, _model: str) -> curator.CuratorOutput:
+            started.set()
+            await asyncio.sleep(5.0)
+            return curator.CuratorOutput(
+                topic="pickup",
+                wordings=["Pickup hours"],
+                conflicts_with=[],
+                one_buyer=False,
+                food_safety=False,
+            )
+
+        monkeypatch.setattr(curator, "_run_curator_adk", long_adk)
+        bot = OrderBot(db, reader, business_days=(), now_fn=lambda: BIZ_NOW)
+        app = build_app("123456:ABC", bot, poll_seconds=0.02, team_seconds=60.0)
+
+        async def fake_send_message(_self, **_kwargs):
+            return None
+
+        monkeypatch.setattr(type(app.bot), "send_message", fake_send_message)
+        await app.post_init(app)
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2.0)
+        finally:
+            t0 = time.monotonic()
+            await app.post_shutdown(app)
+            elapsed = time.monotonic() - t0
+        assert elapsed < 1.0
+
+    asyncio.run(run_long())
+    assert scalar(db, "select count(*) from knowledge_entries where source = %s", f"staff_answer:{qid_long}") == 0
