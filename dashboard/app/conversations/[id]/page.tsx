@@ -9,13 +9,15 @@ import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { one } from '@/lib/format';
 import { getSupabaseConfig, requireUser } from '@/lib/supabase';
+import { SendNowPanel, type SendNowRequestRow } from './SendNowPanel';
 
 export const dynamic = 'force-dynamic';
 
 const MESSAGES_PAGE_SIZE = 50;
+const SENT_BANNER_TTL_MS = 5 * 60 * 1000;
 
 type CustomerRow = { name: string; kind: string | null; tiers: { name: string } | { name: string }[] | null };
-type ConversationDetailRow = { id: string; created_at: string; customers: CustomerRow | CustomerRow[] | null };
+type ConversationDetailRow = { id: string; customer_id: string; created_at: string; customers: CustomerRow | CustomerRow[] | null };
 type MessageDetailRow = {
   id: string;
   direction: string;
@@ -37,7 +39,7 @@ export default async function ConversationDetailPage({
 
   const { data: conversationData, error: conversationError } = await supabase
     .from('conversations')
-    .select('id, created_at, customers(name, kind, tiers(name))')
+    .select('id, customer_id, created_at, customers(name, kind, tiers(name))')
     .eq('id', id)
     .maybeSingle();
 
@@ -92,6 +94,21 @@ export default async function ConversationDetailPage({
     .select('id', { count: 'exact', head: true })
     .eq('conversation_id', id);
 
+  const { data: sendNowData } = await supabase
+    .from('send_now_requests')
+    .select('id, status, kind, text, refusal, sent_at')
+    .eq('customer_id', conversation.customer_id)
+    .order('id', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  const latestSendNow = (sendNowData ?? null) as SendNowRequestRow | null;
+  const isStaleSent =
+    latestSendNow?.status === 'sent' &&
+    latestSendNow.sent_at !== null &&
+    Date.now() - new Date(latestSendNow.sent_at).getTime() > SENT_BANNER_TTL_MS;
+  const activeSendNow = isStaleSent ? null : latestSendNow;
+
   const messagesError = countError || pageError || orderCountError;
   const totalMessages = messageTotal ?? 0;
   const linkedOrderCount = orderTotal ?? 0;
@@ -138,7 +155,10 @@ export default async function ConversationDetailPage({
       <LiveRefresh
         {...getSupabaseConfig()}
         channelName={`conversation-${id}`}
-        subscriptions={[{ table: 'messages', event: 'INSERT', filter: `conversation_id=eq.${id}` }]}
+        subscriptions={[
+          { table: 'messages', event: 'INSERT', filter: `conversation_id=eq.${id}` },
+          { table: 'send_now_requests', event: '*', filter: `customer_id=eq.${conversation.customer_id}` },
+        ]}
       />
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between min-w-0">
         <div className="flex flex-col gap-1 min-w-0">
@@ -161,6 +181,12 @@ export default async function ConversationDetailPage({
           </Button>
         </div>
       </div>
+
+      <SendNowPanel
+        customerId={conversation.customer_id}
+        conversationId={id}
+        request={activeSendNow}
+      />
 
       {queryError ? (
         <Alert variant="destructive">

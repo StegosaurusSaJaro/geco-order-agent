@@ -1177,6 +1177,70 @@ class Database:
             ).fetchone()
         return row is not None
 
+    _SEND_NOW_CONV = (
+        " left join lateral ("
+        " select id, telegram_chat_id from conversations"
+        " where customer_id = c.id order by (telegram_chat_id > 0) desc, created_at desc, id desc limit 1"
+        " ) conv on true"
+    )
+
+    def list_preparing_send_now(self) -> list[dict]:
+        with self.pool.connection() as conn:
+            return conn.execute(
+                "select r.id, r.customer_id::text, c.follow_ups_stopped_at, c.tier_id,"
+                " conv.id::text as conversation_id, conv.telegram_chat_id"
+                " from send_now_requests r join customers c on c.id = r.customer_id"
+                + self._SEND_NOW_CONV
+                + " where r.status = 'preparing' order by r.created_at, r.id",
+            ).fetchall()
+
+    def mark_send_now_ready(self, req_id: int, kind: str, offer_id: int | None, text: str) -> None:
+        with self.pool.connection() as conn:
+            conn.execute(
+                "update send_now_requests set status = 'ready', kind = %s, offer_id = %s, text = %s, prepared_at = now()"
+                " where id = %s and status = 'preparing'",
+                (kind, offer_id, text, req_id),
+            )
+
+    def mark_send_now_refused(self, req_id: int, refusal: str) -> None:
+        with self.pool.connection() as conn:
+            conn.execute(
+                "update send_now_requests set status = 'refused', refusal = %s, prepared_at = coalesce(prepared_at, now()) where id = %s",
+                (refusal, req_id),
+            )
+
+    def claim_confirmed_send_now(self) -> dict | None:
+        with self.pool.connection() as conn:
+            return conn.execute(
+                "update send_now_requests r set status = 'sending' from customers c"
+                + self._SEND_NOW_CONV
+                + " where r.id = (select r2.id from send_now_requests r2 where r2.status = 'confirmed'"
+                " order by r2.confirmed_at, r2.id limit 1 for update of r2 skip locked)"
+                " and c.id = r.customer_id"
+                " returning r.id, r.customer_id::text, r.kind, r.offer_id, r.text,"
+                " c.tier_id, c.follow_ups_stopped_at, conv.id::text as conversation_id, conv.telegram_chat_id",
+            ).fetchone()
+
+    def insert_sent_follow_up(self, customer_id: str, offer_id: int | None, kind: str, now: datetime | None = None) -> int:
+        with self.pool.connection() as conn:
+            row = conn.execute(
+                "insert into follow_ups (customer_id, offer_id, kind, claimed_at, sent_at)"
+                " values (%s::uuid, %s, %s, coalesce(%s::timestamptz, now()), coalesce(%s::timestamptz, now())) returning id",
+                (customer_id, offer_id, kind, now, now),
+            ).fetchone()
+        return row["id"]
+
+    def mark_send_now_sent(self, req_id: int, follow_up_id: int) -> None:
+        with self.pool.connection() as conn:
+            conn.execute("update send_now_requests set status = 'sent', follow_up_id = %s, sent_at = now() where id = %s", (follow_up_id, req_id))
+
+    def mark_send_now_failed(self, req_id: int, follow_up_id: int | None, refusal: str) -> None:
+        with self.pool.connection() as conn:
+            with conn.transaction():
+                if follow_up_id is not None:
+                    conn.execute("delete from follow_ups where id = %s", (follow_up_id,))
+                conn.execute("update send_now_requests set status = 'failed', refusal = %s, follow_up_id = null where id = %s", (refusal, req_id))
+
 class StockShort(Exception):
     pass
 
