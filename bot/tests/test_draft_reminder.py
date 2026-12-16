@@ -63,7 +63,7 @@ def test_question_with_draft_shows_reminder(bot, db, reader, monkeypatch):
     reply = run(bot.on_text(CAFE, CHAT, "when do you deliver?"))
 
     assert sentence not in reply.text
-    assert "I've passed your question to our team" in reply.text
+    assert "I don't have that information right now. Please contact your account team for this one." in reply.text
     assert "You still have an open draft\n\n" in reply.text
     assert "Draft order" not in reply.text
     assert "1. Barista Almond Milk 1L\n   2 × Carton of 12" in reply.text
@@ -140,7 +140,7 @@ def test_reminder_partial_unpriced_sku_drops_line_and_keeps_confirm(bot, db, rea
 
         assert reply.order_id == draft.order_id
         assert sentence not in reply.text
-        assert "I've passed your question to our team" in reply.text
+        assert "I don't have that information right now. Please contact your account team for this one." in reply.text
         assert f"{OPEN_DRAFT_REMINDER}\n\n" in reply.text
         assert "Barista Almond Milk 1L" in reply.text
         assert orders.no_longer_sold_text([oat_name]) in reply.text

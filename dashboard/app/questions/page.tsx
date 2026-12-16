@@ -323,7 +323,7 @@ export default async function QuestionsPage() {
                   openRows.length > 0 ? 'bg-[var(--dot-amber)]' : 'bg-[var(--dot-green)]'
                 )}
               />
-              <CardTitle className="text-[13.5px] font-semibold">Buyers waiting</CardTitle>
+              <CardTitle className="text-[13.5px] font-semibold">Questions the bot missed</CardTitle>
             </div>
             <span className="text-xs text-muted-foreground tabular-nums">
               {openRows.length} open
@@ -333,7 +333,7 @@ export default async function QuestionsPage() {
           <QuestionOutcome />
           {openRows.length === 0 ? (
             <div className="px-4 py-8 text-center text-sm text-muted-foreground">
-              No Buyers waiting.
+              No missed questions.
             </div>
           ) : (
             <ul className="divide-y divide-border">

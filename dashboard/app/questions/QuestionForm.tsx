@@ -134,7 +134,7 @@ export function QuestionForm({
             disabled={pending || choice === null}
             onClick={() => choice && submitAnswer(choice)}
           >
-            {pending ? 'Sending…' : 'Send to Buyer'}
+            {pending ? 'Saving…' : 'Save answer'}
           </Button>
         </div>
       ) : (
@@ -142,7 +142,7 @@ export function QuestionForm({
           <textarea
             rows={POLICY_ROWS}
             aria-label="Answer"
-            placeholder="Write the answer the Buyer will see"
+            placeholder="Write the answer other Buyers will get once you confirm it"
             value={answer}
             onChange={(event) => setAnswer(event.target.value)}
             disabled={pending}
@@ -150,7 +150,7 @@ export function QuestionForm({
           />
           <div className="flex justify-end">
             <Button type="button" size="sm" disabled={pending} onClick={handlePolicySubmit}>
-              {pending ? 'Sending…' : 'Send to Buyer'}
+              {pending ? 'Saving…' : 'Save answer'}
             </Button>
           </div>
         </>

@@ -233,7 +233,7 @@ def test_ai_failure_waits_for_staff(db, monkeypatch):
     sent1 = run(_process_and_wait(app1, db, ai_fn=failing_ai))
 
     assert sent1 == 1
-    assert len(app1.bot.calls) == 1
+    assert app1.bot.calls == []
     with db.pool.connection() as conn:
         row1 = conn.execute(
             "select topic, answer, wordings, status from knowledge_entries where source = %s",
@@ -510,7 +510,7 @@ def test_curator_error_does_not_resend(db, monkeypatch):
 
     assert first == 1
     assert second == 0
-    assert len(app.bot.calls) == 1
+    assert app.bot.calls == []
     assert scalar(db, "select answer_sent_at is not null from open_questions where id = %s", qid) is True
 
 
@@ -822,11 +822,29 @@ def test_verify2_phrasings_never_auto_approved(db):
 def test_receipt_not_delayed_by_curation(db, reader, monkeypatch):
     _, qid = insert_answered_question(db, "When do you deliver?", "We deliver Monday to Saturday.")
     curation_started = asyncio.Event()
-    answer_sent_at: float | None = None
+    curation_started_at: float | None = None
     receipt_sent_at: float | None = None
     receipt_sent = asyncio.Event()
 
     async def slow_curate(*_args, **_kwargs):
+        nonlocal curation_started_at
+        curation_started_at = time.monotonic()
+        with db.pool.connection() as conn, conn.transaction():
+            conn.execute("update orders set receipt_sent_at = now() where receipt_sent_at is null")
+            cust = conn.execute(
+                "insert into customers (name, kind, tier_id, telegram_user_id) "
+                "values ('Receipt Cafe', 'cafe', 1, 777002) returning id::text as id"
+            ).fetchone()
+            conv = conn.execute(
+                "insert into conversations (customer_id, telegram_chat_id) "
+                "values (%s::uuid, 777002) returning id::text as id",
+                (cust["id"],),
+            ).fetchone()
+            conn.execute(
+                "insert into orders (customer_id, conversation_id, status, source, total, confirmed_at) "
+                "values (%s::uuid, %s::uuid, 'confirmed', 'text', 10.00, now() - interval '10 minutes')",
+                (cust["id"], conv["id"]),
+            )
         curation_started.set()
         await asyncio.sleep(20)
 
@@ -834,36 +852,15 @@ def test_receipt_not_delayed_by_curation(db, reader, monkeypatch):
     monkeypatch.setattr(main, "CURATION_SHUTDOWN_TIMEOUT_SECONDS", 0.05, raising=False)
 
     async def run_test():
-        nonlocal answer_sent_at, receipt_sent_at
+        nonlocal receipt_sent_at
         bot = main.OrderBot(db, reader, business_days=())
         app = main.build_app("123456:ABC", bot, poll_seconds=0.02, team_seconds=60.0)
-
-        async def fake_send_message(_self, **kwargs):
-            nonlocal answer_sent_at
-            answer_sent_at = time.monotonic()
-            with db.pool.connection() as conn, conn.transaction():
-                conn.execute("update orders set receipt_sent_at = now() where receipt_sent_at is null")
-                cust = conn.execute(
-                    "insert into customers (name, kind, tier_id, telegram_user_id) "
-                    "values ('Receipt Cafe', 'cafe', 1, 777002) returning id::text as id"
-                ).fetchone()
-                conv = conn.execute(
-                    "insert into conversations (customer_id, telegram_chat_id) "
-                    "values (%s::uuid, 777002) returning id::text as id",
-                    (cust["id"],),
-                ).fetchone()
-                conn.execute(
-                    "insert into orders (customer_id, conversation_id, status, source, total, confirmed_at) "
-                    "values (%s::uuid, %s::uuid, 'confirmed', 'text', 10.00, now() - interval '10 minutes')",
-                    (cust["id"], conv["id"]),
-                )
 
         async def fake_send_document(_self, **kwargs):
             nonlocal receipt_sent_at
             receipt_sent_at = time.monotonic()
             receipt_sent.set()
 
-        monkeypatch.setattr(type(app.bot), "send_message", fake_send_message)
         monkeypatch.setattr(type(app.bot), "send_document", fake_send_document)
         await app.post_init(app)
         try:
@@ -873,13 +870,13 @@ def test_receipt_not_delayed_by_curation(db, reader, monkeypatch):
             await app.post_shutdown(app)
 
     run(run_test())
-    assert answer_sent_at is not None
+    assert curation_started_at is not None
     assert receipt_sent_at is not None
-    assert receipt_sent_at - answer_sent_at < 2.0
+    assert receipt_sent_at - curation_started_at < 2.0
     assert scalar(db, "select answer_sent_at is not null from open_questions where id = %s", qid) is True
 
 
-def test_curation_error_does_not_touch_send(db, monkeypatch):
+def test_curation_error_does_not_touch_claim(db, monkeypatch):
     _, qid1 = insert_answered_question(db, "When do you deliver?", "We deliver Monday to Saturday.")
 
     async def broken_curate(*_args, **_kwargs):
@@ -890,13 +887,13 @@ def test_curation_error_does_not_touch_send(db, monkeypatch):
 
     first = run(_process_and_wait(app, db))
     assert first == 1
-    assert len(app.bot.calls) == 1
+    assert app.bot.calls == []
     assert scalar(db, "select answer_sent_at is not null from open_questions where id = %s", qid1) is True
 
     _, qid2 = insert_answered_question(db, "What are your hours?", "8am to 5pm.")
     second = run(_process_and_wait(app, db))
     assert second == 1
-    assert len(app.bot.calls) == 2
+    assert app.bot.calls == []
     assert scalar(db, "select answer_sent_at is not null from open_questions where id = %s", qid2) is True
 
 
@@ -931,7 +928,7 @@ def test_no_double_curation(db):
 
         second = await main.process_answers(app, db, ai_fn=slow_ai)
         assert second == 1
-        assert len(app.bot.calls) == 2
+        assert app.bot.calls == []
         assert calls == 1
 
         release.set()
@@ -1024,7 +1021,7 @@ def test_staff_added_entry_does_not_hold_up_buyer_answers(db):
     app = fake_app()
 
     assert run(_process_and_wait(app, db, ai_fn=payment_ai)) == 1
-    assert [call["chat_id"] for call in app.bot.calls] == [CHAT]
+    assert app.bot.calls == []
     assert scalar(db, "select answer_sent_at is not null from open_questions where id = %s", buyer_qid)
 
 
