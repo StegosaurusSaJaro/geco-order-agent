@@ -1,6 +1,6 @@
 'use client';
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   ACTION_LABELS,
   RecentChanges,
@@ -12,7 +12,10 @@ import { Badge } from '@/components/ui/badge';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
 import { formatDateTime } from '@/lib/format';
 import { cn } from '@/lib/utils';
+import { KnowledgeGraph } from './KnowledgeGraph';
 import { TOPICS, TOPIC_LABELS, type KnowledgeTopic } from './topics';
+
+const VIEW_STORAGE_KEY = 'kbView';
 
 export type KnowledgeHistoryItem = {
   id: number;
@@ -115,8 +118,23 @@ export function KnowledgeView({
     [orderedEntries, conflictsByEntry]
   );
 
+  const [view, setView] = useState<'map' | 'graph'>('map');
   const [selectedTopic, setSelectedTopic] = useState<KnowledgeTopic | null>(null);
   const [selectedId, setSelectedId] = useState<number | null>(initialSelectedId);
+
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem(VIEW_STORAGE_KEY);
+      if (saved === 'map' || saved === 'graph') setView(saved);
+    } catch {}
+  }, []);
+
+  const handleSetView = (next: 'map' | 'graph') => {
+    setView(next);
+    try {
+      window.localStorage.setItem(VIEW_STORAGE_KEY, next);
+    } catch {}
+  };
 
   const activeSelectedId = selectedId !== null && entryById.has(selectedId) ? selectedId : initialSelectedId;
   const selectedEntry = activeSelectedId !== null ? (entryById.get(activeSelectedId) ?? null) : null;
@@ -158,6 +176,28 @@ export function KnowledgeView({
         <span>Last change <b className="font-mono text-[13px] font-semibold text-foreground tabular-nums">{formatDateTime(lastChangeAt)}</b></span>
       </div>
 
+      <div className="hidden min-[900px]:flex items-center gap-3 flex-wrap">
+        <div className="inline-flex rounded-lg bg-sidebar p-[3px]" role="tablist" aria-label="View">
+          {(['map', 'graph'] as const).map((tab) => (
+            <button
+              key={tab}
+              type="button"
+              role="tab"
+              aria-selected={view === tab}
+              onClick={() => handleSetView(tab)}
+              className={cn(
+                'h-[30px] rounded-md px-3.5 text-sm font-medium transition-colors cursor-pointer',
+                view === tab ? 'bg-card text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground'
+              )}
+            >
+              {tab === 'map' ? 'Topic map' : 'Graph'}
+            </button>
+          ))}
+        </div>
+        <span className="text-xs text-muted-foreground">Your choice is remembered on this device</span>
+      </div>
+
+      {view === 'map' ? (
       <Card className="hidden min-[900px]:block py-0 gap-0 overflow-hidden" data-slot="topic-map">
         <CardHeader className="flex flex-row items-center justify-between gap-2 border-b border-border px-4 py-3">
           <CardTitle className="text-[13.5px] font-semibold">Topic map</CardTitle>
@@ -209,6 +249,9 @@ export function KnowledgeView({
           <span className="inline-flex items-center gap-1.5 text-[#dc2626]">! Conflict with another answer</span>
         </div>
       </Card>
+      ) : (
+        <KnowledgeGraph entries={orderedEntries} links={links} selectedId={activeSelectedId} onSelect={selectEntry} />
+      )}
 
       <div className="grid grid-cols-1 min-[900px]:grid-cols-[minmax(0,1fr)_380px] gap-5 items-start">
         <Card className="py-0 gap-0 overflow-hidden" aria-label="Answers">
