@@ -294,11 +294,6 @@ class OrderBot:
             question_text,
             reading,
             knowledge_entries,
-            now=self.now_fn() if self.now_fn else None,
-            business_days=self.business_days,
-            business_start_hour=self.business_start_hour,
-            business_end_hour=self.business_end_hour,
-            business_timezone=self.business_timezone,
         )
         question_with_lines = reading.intent == "question" and bool(reading.lines)
         extra_follow_ups: list[Reply] = []
@@ -565,7 +560,7 @@ class OrderBot:
             return None
         self.db.save_message(conversation_id, "in", "customer", "button", answers.FACT_CALLBACK)
         if choice == learning.NONE_CHOICE:
-            text = answers.UNKNOWN_FACT_REPLY
+            text = answers.UNKNOWN_REPLY
             self.db.open_question(
                 conversation_id,
                 "",
@@ -876,55 +871,17 @@ async def process_answers(
     model: str = "gemini-3.5-flash-lite",
     ai_fn=None,
 ) -> int:
-    sent = 0
-    failed: list[str] = []
-    catalog_by_sku: dict[str, dict] | None = None
-    try:
-        while (item := db.claim_due_answer()) is not None:
-            try:
-                product_name = None
-                if item.get("sku") and item.get("fact"):
-                    if catalog_by_sku is None:
-                        catalog_by_sku = {p["sku"]: p for p in db.catalog()}
-                    product = catalog_by_sku.get(item["sku"])
-                    if product is not None:
-                        product_name = product["name"]
-                text = answers.format_staff_answer(
-                    item["answer"],
-                    product_name=product_name,
-                    fact=item.get("fact"),
-                )
-                if item["telegram_chat_id"] > 0:
-                    await app.bot.send_message(chat_id=item["telegram_chat_id"], text=text)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                if _may_have_reached_buyer(exc):
-                    log.warning("Answer for question %s timed out after it was sent; not resending", item["id"])
-                elif db.record_answer_send_failure(item["id"]):
-                    log.exception("Failed to send answer for question %s; will retry once", item["id"])
-                    failed.append(item["id"])
-                    continue
-                else:
-                    log.exception("Failed to send answer for question %s a second time; not retrying", item["id"])
-                    continue
-            db.clear_answer_send_failure(item["id"])
-            sent += 1
-            try:
-                db.save_message(item["conversation_id"], "out", "bot", "text", text)
-            except Exception:
-                log.exception("Failed to save answer message for question %s", item["id"])
-            if item.get("kind") == "policy":
-                _schedule_curation(app, db, item, model=model, ai_fn=ai_fn)
-        for _ in range(STAFF_ENTRIES_PER_PASS):
-            item = db.claim_staff_entry(STAFF_ENTRY_RETRY_SECONDS)
-            if item is None:
-                break
-            _schedule_curation(app, db, item, model=model, ai_fn=ai_fn, staff_added=True)
-    finally:
-        for failed_id in failed:
-            db.clear_answer_sent(failed_id)
-    return sent
+    handled = 0
+    while (item := db.claim_due_answer()) is not None:
+        handled += 1
+        if item.get("kind") == "policy":
+            _schedule_curation(app, db, item, model=model, ai_fn=ai_fn)
+    for _ in range(STAFF_ENTRIES_PER_PASS):
+        item = db.claim_staff_entry(STAFF_ENTRY_RETRY_SECONDS)
+        if item is None:
+            break
+        _schedule_curation(app, db, item, model=model, ai_fn=ai_fn, staff_added=True)
+    return handled
 
 
 async def process_follow_ups(app: Application, db: Database, now_settings=None, now: datetime | None = None) -> int:
