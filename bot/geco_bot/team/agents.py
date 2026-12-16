@@ -30,6 +30,12 @@ AGENT_NAMES = ("operations", "restock", "follow_up")
 OFFER_ID_PATTERN = re.compile(r"offer #(\d+)")
 
 
+def sanitize_prompt_name(value: str | None) -> str:
+    if value is None:
+        return "unknown"
+    return re.sub(r"[\s\x00-\x1f\x7f]+", " ", value.replace("|", "")).strip()
+
+
 def extract_planned_offer_id(reason: str) -> int | None:
     match = OFFER_ID_PATTERN.search(reason)
     return int(match.group(1)) if match is not None else None
@@ -120,13 +126,13 @@ def _build_operations_prompt(inputs: store.TeamInputs, as_of: date, job: dict | 
     lines = [f"Date: {as_of.isoformat()}"]
     goal_text = (job.get("staff_text") or job.get("text") or job.get("reason")) if job else None
     if goal_text:
-        lines.append(f"Goal/Question: {goal_text}")
+        lines.append(f"Goal/Question: {sanitize_prompt_name(goal_text)}")
     lines.append("Plan items:")
     plan_lines = [
-        f"- restock:{order.sku} | {order.name} | supplier={order.supplier} | packs={order.packs} ({order.quantity} units) | stock={order.stock_qty} | on_the_way={order.on_the_way_qty} | expected_sales={order.expected_sales} | min={order.min_stock}"
+        f"- restock:{order.sku} | {sanitize_prompt_name(order.name)} | supplier={sanitize_prompt_name(order.supplier)} | packs={order.packs} ({order.quantity} units) | stock={order.stock_qty} | on_the_way={order.on_the_way_qty} | expected_sales={order.expected_sales} | min={order.min_stock}"
         for order in orders
     ] + [
-        f"- follow_up:{follow_up.customer_id} | {follow_up.name} | "
+        f"- follow_up:{follow_up.customer_id} | {sanitize_prompt_name(follow_up.name)} | "
         + (f"offer #{follow_up.offer_id} ({follow_up.discount_pct}% off {follow_up.sku})" if follow_up.offer_id is not None else "reminder (no eligible offer)")
         for follow_up in follow_ups
     ]
@@ -143,7 +149,7 @@ def _build_restock_prompt(inputs: store.TeamInputs, as_of: date, job: dict | Non
     s = next((x for x in calc.order_suggestions(inputs.products, inputs.events, as_of) if x.sku == sku), None)
     lines = [f"Date: {as_of.isoformat()}", f"Target SKU: {sku}"]
     if s is not None:
-        lines.extend([f"Product: {s.name}", f"Supplier: {s.supplier}", f"Order: {s.packs} packs ({s.quantity} units)", f"Stock: {s.stock_qty}", f"On the way: {s.on_the_way_qty}", f"Expected sales: {s.expected_sales}", f"Min stock: {s.min_stock}"])
+        lines.extend([f"Product: {sanitize_prompt_name(s.name)}", f"Supplier: {sanitize_prompt_name(s.supplier)}", f"Order: {s.packs} packs ({s.quantity} units)", f"Stock: {s.stock_qty}", f"On the way: {s.on_the_way_qty}", f"Expected sales: {s.expected_sales}", f"Min stock: {s.min_stock}"])
     else:
         lines.append("Restock status: no order needed")
     if failure_reason:
@@ -157,7 +163,7 @@ def _build_follow_up_prompt(inputs: store.TeamInputs, as_of: date, job: dict | N
     lines = [f"Date: {as_of.isoformat()}", f"Target customer_id: {customer_id}"]
     if buyer is not None:
         problem = calc.buyer_problem(buyer)
-        lines.extend([f"Buyer name: {buyer.name}", f"Quiet status: {calc.is_quiet_buyer(buyer)}"])
+        lines.extend([f"Buyer name: {sanitize_prompt_name(buyer.name)}", f"Quiet status: {calc.is_quiet_buyer(buyer)}"])
         if problem is not None:
             lines.append(f"Eligibility problem: {problem}")
     else:

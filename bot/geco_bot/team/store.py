@@ -1,6 +1,6 @@
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 import json
 
@@ -22,6 +22,9 @@ class TeamInputs:
     drafted_skus: set[str]
     sent_customer_ids: set[str]
     queued_customer_ids: set[str] = field(default_factory=set)
+    deliverable_customer_ids: set[str] | None = None
+    queued_restock_skus: set[str] = field(default_factory=set)
+    queued_follow_up_customer_ids: set[str] = field(default_factory=set)
 
 
 def load_products(db: Database, as_of: date) -> list[ProductStock]:
@@ -243,14 +246,47 @@ def load_queued_follow_up_customers(db: Database) -> set[str]:
         rows = conn.execute(
             "select distinct customer_id::text as customer_id"
             " from follow_ups"
-            " where sent_at is null"
+            " where sent_at is null and claimed_at is null"
         ).fetchall()
     return {row["customer_id"] for row in rows}
+
+
+def load_deliverable_customer_ids(db: Database) -> set[str]:
+    with db.pool.connection() as conn:
+        rows = conn.execute(
+            "select distinct customer_id::text as customer_id"
+            " from conversations"
+            " where telegram_chat_id > 0"
+        ).fetchall()
+    return {row["customer_id"] for row in rows}
+
+
+def load_active_job_targets(db: Database) -> tuple[set[str], set[str]]:
+    with db.pool.connection() as conn:
+        rows = conn.execute(
+            "select agent, task"
+            " from jobs"
+            " where status in ('queued', 'running')"
+            " and agent in ('restock', 'follow_up')"
+        ).fetchall()
+    restock_skus: set[str] = set()
+    follow_up_customer_ids: set[str] = set()
+    for row in rows:
+        task = row["task"]
+        if ":" not in task:
+            continue
+        target = task.split(":", 1)[1]
+        if row["agent"] == "restock":
+            restock_skus.add(target)
+        elif row["agent"] == "follow_up":
+            follow_up_customer_ids.add(target)
+    return restock_skus, follow_up_customer_ids
 
 
 def load_team_inputs(db: Database, as_of: date) -> TeamInputs:
     products = load_products(db, as_of)
     drafted_skus = {p.sku for p in products if p.has_waiting_draft}
+    queued_restock_skus, queued_follow_up_customer_ids = load_active_job_targets(db)
     return TeamInputs(
         products=products,
         events=load_events(db),
@@ -260,6 +296,9 @@ def load_team_inputs(db: Database, as_of: date) -> TeamInputs:
         drafted_skus=drafted_skus,
         sent_customer_ids=load_sent_follow_up_customers(db, as_of),
         queued_customer_ids=load_queued_follow_up_customers(db),
+        deliverable_customer_ids=load_deliverable_customer_ids(db),
+        queued_restock_skus=queued_restock_skus,
+        queued_follow_up_customer_ids=queued_follow_up_customer_ids,
     )
 
 
@@ -271,9 +310,20 @@ def load_goal(db: Database, goal_id: int) -> dict | None:
 def load_latest_question_plan(db: Database, before_goal_id: int | None = None) -> dict | None:
     with db.pool.connection() as conn:
         if before_goal_id is None:
-            row = conn.execute("select reply_view from goals where kind = 'question' and reply_view is not null order by id desc limit 1").fetchone()
+            row = conn.execute(
+                "select reply_view from goals "
+                "where kind = 'question' and reply_view is not null "
+                "and (reply_view->>'key' is null or reply_view->>'key' = 'prepare') "
+                "order by id desc limit 1"
+            ).fetchone()
         else:
-            row = conn.execute("select reply_view from goals where kind = 'question' and reply_view is not null and id < %s order by id desc limit 1", (before_goal_id,)).fetchone()
+            row = conn.execute(
+                "select reply_view from goals "
+                "where kind = 'question' and reply_view is not null "
+                "and (reply_view->>'key' is null or reply_view->>'key' = 'prepare') "
+                "and id < %s order by id desc limit 1",
+                (before_goal_id,),
+            ).fetchone()
     return row["reply_view"] if row else None
 
 
@@ -300,7 +350,10 @@ def claim_next_job(db: Database) -> dict | None:
 
 def finish_job(db: Database, job_id: int, status: str, result: dict) -> None:
     with db.pool.connection() as conn, conn.transaction():
-        conn.execute("update jobs set status = %s, result = %s::jsonb where id = %s", (status, json.dumps(result), job_id))
+        conn.execute(
+            "update jobs set status = %s, result = %s::jsonb where id = %s and status <> 'completed'",
+            (status, json.dumps(result), job_id),
+        )
 
 
 def record_agent_action(db: Database, agent: str, action: str, reason: str, result: str) -> int:
@@ -335,6 +388,39 @@ def load_follow_up(db: Database, follow_up_id: int) -> dict | None:
         return conn.execute("select id, customer_id::text as customer_id, order_id::text as order_id, offer_id, kind, claimed_at, sent_at, created_at from follow_ups where id = %s", (follow_up_id,)).fetchone()
 
 
+def load_job_supplier_order(db: Database, job_id: int) -> dict | None:
+    with db.pool.connection() as conn:
+        return conn.execute("select * from supplier_orders where job_id = %s order by id desc limit 1", (job_id,)).fetchone()
+
+
+def load_queued_follow_up_for_job(db: Database, customer_id: str, job_id: int) -> dict | None:
+    with db.pool.connection() as conn:
+        job_row = conn.execute(
+            "select g.created_at from jobs j join goals g on g.id = j.goal_id where j.id = %s",
+            (job_id,),
+        ).fetchone()
+        if job_row is None:
+            return None
+        goal_created_at = job_row["created_at"]
+        other_completed = conn.execute(
+            "select 1 from jobs j join goals g on g.id = j.goal_id"
+            " where j.task = %s and j.id <> %s and j.status = 'completed' and g.created_at >= (%s - interval '1 day')"
+            " limit 1",
+            (f"follow_up:{customer_id}", job_id, goal_created_at),
+        ).fetchone()
+        if other_completed is not None:
+            return None
+        return conn.execute(
+            "select id, customer_id::text as customer_id, offer_id, kind"
+            " from follow_ups"
+            " where customer_id = %s::uuid"
+            " and sent_at is null and claimed_at is null"
+            " and created_at >= %s"
+            " order by id desc limit 1",
+            (customer_id, goal_created_at),
+        ).fetchone()
+
+
 def load_goal_jobs(db: Database, goal_id: int) -> list[dict]:
     with db.pool.connection() as conn:
         return conn.execute("select * from jobs where goal_id = %s order by id", (goal_id,)).fetchall()
@@ -362,7 +448,94 @@ def mark_goal_finished(db: Database, goal_id: int) -> None:
         conn.execute("update goals set finished_at = coalesce(finished_at, now()) where id = %s", (goal_id,))
 
 
+def requeue_running_jobs(db: Database) -> int:
+    with db.pool.connection() as conn, conn.transaction():
+        cur = conn.execute("update jobs set status = 'queued' where status = 'running'")
+        return cur.rowcount
+
+
+def load_waiting_goals(db: Database) -> list[dict]:
+    with db.pool.connection() as conn:
+        return conn.execute(
+            "select * from goals"
+            " where kind in ('question', 'goal')"
+            " and picked_up_at is null"
+            " order by id"
+        ).fetchall()
+
+
+def has_opening_for_day(db: Database, as_of: date) -> bool:
+    with db.pool.connection() as conn:
+        row = conn.execute(
+            f"select exists (select 1 from goals where kind = 'opening' and (created_at at time zone '{MANILA_TZ}')::date = %s) as found",
+            (as_of,),
+        ).fetchone()
+    return bool(row["found"]) if row else False
+
+
+def create_opening_goal(
+    db: Database,
+    as_of: date,
+    reply: str,
+    jobs: list[dict],
+    created_at: datetime | None = None,
+) -> int | None:
+    with db.pool.connection() as conn, conn.transaction():
+        conn.execute("select pg_advisory_xact_lock(hashtext('goals:opening'))")
+        conn.execute("select pg_advisory_xact_lock_shared(hashtext('team_settings:agents_paused'))")
+        paused_row = conn.execute("select agents_paused from team_settings limit 1").fetchone()
+        if paused_row and paused_row["agents_paused"]:
+            return None
+        exists_row = conn.execute(
+            f"select exists (select 1 from goals where kind = 'opening' and (created_at at time zone '{MANILA_TZ}')::date = %s) as found",
+            (as_of,),
+        ).fetchone()
+        if exists_row and exists_row["found"]:
+            return None
+        row = conn.execute(
+            "insert into goals (kind, reply, answered_at, finished_at, created_at)"
+            " values ('opening', %s, now(), case when %s then now() else null end, coalesce(%s, now()))"
+            " returning id",
+            (reply, len(jobs) == 0, created_at),
+        ).fetchone()
+        goal_id = row["id"]
+        for job in jobs:
+            conn.execute(
+                "insert into jobs (goal_id, agent, task, reason) values (%s, %s, %s, %s)",
+                (goal_id, job["agent"][:40], job["task"][:60], job["reason"][:300]),
+            )
+    return goal_id
+
+
 def load_open_goal_ids(db: Database) -> list[int]:
     with db.pool.connection() as conn:
-        rows = conn.execute("select id from goals where kind = 'goal' and finished_at is null order by id").fetchall()
+        rows = conn.execute("select id from goals where kind in ('goal', 'opening') and finished_at is null order by id").fetchall()
     return [row["id"] for row in rows]
+
+
+def load_agents_paused(db: Database) -> bool:
+    with db.pool.connection() as conn:
+        row = conn.execute("select agents_paused from team_settings limit 1").fetchone()
+    return bool(row["agents_paused"]) if row else False
+
+
+def load_current_goal(db: Database) -> dict | None:
+    with db.pool.connection() as conn:
+        return conn.execute("select * from goals where kind = 'goal' and finished_at is null order by id desc limit 1").fetchone()
+
+
+def load_recent_chat_messages(db: Database, limit: int = 6) -> list[dict]:
+    with db.pool.connection() as conn:
+        rows = conn.execute(
+            "select g.id, g.goal_id, g.kind, g.staff_text, g.reply, g.created_at"
+            " from goals g"
+            " left join goals parent on parent.id = g.goal_id"
+            " where g.kind in ('question', 'goal')"
+            " and not (g.kind = 'goal' and g.finished_at is not null)"
+            " and (g.goal_id is null or parent.finished_at is null)"
+            " and (g.staff_text is not null or g.reply is not null)"
+            " order by g.id desc"
+            " limit %s",
+            (limit,),
+        ).fetchall()
+    return list(reversed(rows))

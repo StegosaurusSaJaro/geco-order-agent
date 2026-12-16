@@ -1,8 +1,13 @@
 from datetime import date, datetime
-from typing import Literal, TypedDict
+import logging
+import threading
+from typing import Literal, NotRequired, TypedDict
+from zoneinfo import ZoneInfo
 
 from geco_bot.db import Database
-from geco_bot.team import agents, calc, store
+from geco_bot.team import agents, answers, calc, context, store
+
+log = logging.getLogger(__name__)
 
 MAX_ITEM_LEN = 200
 MAX_TASK_LEN = 60
@@ -26,6 +31,7 @@ class ReplyView(TypedDict):
     items: list[PlanItemView]
     missed_work: list[dict[str, str]]
     refused_items: list[str]
+    key: NotRequired[str]
 
 
 def _default_as_of(as_of: date | None) -> date:
@@ -54,14 +60,20 @@ def _format_follow_up_reason(suggestion: calc.FollowUpSuggestion) -> str:
     return text[:MAX_REASON_LEN]
 
 
-def _build_plan(inputs: store.TeamInputs, as_of: date) -> tuple[ReplyView, int]:
-    orders = calc.order_suggestions(inputs.products, inputs.events, as_of)
+def _eligible_follow_ups(inputs: store.TeamInputs, as_of: date, *, require_deliverable: bool = False) -> list[calc.FollowUpSuggestion]:
     products_by_sku = {p.sku: p for p in inputs.products}
-    follow_ups = [
+    return [
         s
         for s in calc.follow_up_suggestions(inputs.buyers, inputs.offers, products_by_sku, inputs.tier_prices, inputs.events, as_of)
         if s.customer_id not in inputs.queued_customer_ids
+        and s.customer_id not in inputs.queued_follow_up_customer_ids
+        and (not require_deliverable or inputs.deliverable_customer_ids is None or s.customer_id in inputs.deliverable_customer_ids)
     ]
+
+
+def _build_plan(inputs: store.TeamInputs, as_of: date) -> tuple[ReplyView, int]:
+    orders = [s for s in calc.order_suggestions(inputs.products, inputs.events, as_of) if s.sku not in inputs.queued_restock_skus]
+    follow_ups = _eligible_follow_ups(inputs, as_of)
     missed = calc.missed_work(orders, follow_ups, inputs.drafted_skus, inputs.sent_customer_ids)
     all_items: list[PlanItemView] = []
     restock_item_by_sku: dict[str, str] = {}
@@ -99,18 +111,7 @@ def _validate_operations_output(output: object, fixed_plan: ReplyView) -> str | 
     return None
 
 
-def _select_operations_plan(db: Database, effective_date: date, fixed_plan: ReplyView, fixed_omitted: int, goal: dict | None = None) -> tuple[ReplyView, int]:
-    try:
-        output = agents.run_job(db, "operations", effective_date, job=goal)
-        reason = _validate_operations_output(output, fixed_plan)
-        if reason is not None:
-            output = agents.run_job(db, "operations", effective_date, job=goal, failure_reason=reason)
-            reason = _validate_operations_output(output, fixed_plan)
-            if reason is not None:
-                return fixed_plan, fixed_omitted
-    except Exception:
-        return fixed_plan, fixed_omitted
-
+def _apply_operations_items(output: agents.OperationsOutput, fixed_plan: ReplyView) -> ReplyView:
     fixed_by_task = {item["task"]: item for item in fixed_plan["items"]}
     selected_items: list[PlanItemView] = []
     for ai_item in output.items:
@@ -127,7 +128,7 @@ def _select_operations_plan(db: Database, effective_date: date, fixed_plan: Repl
                 waits_for=base_item["waits_for"],
             )
         )
-    return ReplyView(advice_only=True, items=selected_items, missed_work=fixed_plan["missed_work"], refused_items=[]), fixed_omitted
+    return ReplyView(advice_only=True, items=selected_items, missed_work=fixed_plan["missed_work"], refused_items=[])
 
 
 def handle_goal(db: Database, goal_id: int, as_of: date | None = None) -> dict:
@@ -139,16 +140,52 @@ def handle_goal(db: Database, goal_id: int, as_of: date | None = None) -> dict:
     kind = goal["kind"]
     if kind == "question":
         inputs = store.load_team_inputs(db, effective_date)
-        fixed_plan, fixed_omitted = _build_plan(inputs, effective_date)
-        plan_view, omitted = _select_operations_plan(db, effective_date, fixed_plan, fixed_omitted, goal=goal)
-        if plan_view["items"]:
-            reply = f"Advice only (no work started): {'; '.join(item['item'] for item in plan_view['items'])}"
-            if omitted:
-                reply += f" ({omitted} more left out; limit {MAX_PLAN_ITEMS})."
+        suggested_question = goal.get("suggested_question")
+        if suggested_question in answers.QUESTION_TO_KEY:
+            key = answers.QUESTION_TO_KEY[suggested_question]
+            if key == "prepare":
+                fixed_plan, fixed_omitted = _build_plan(inputs, effective_date)
+                reply, reply_view = answers.answer_question(db, key, effective_date, inputs=inputs, plan_view=fixed_plan, omitted=fixed_omitted)
+            elif key == "why_amount":
+                reply, reply_view = answers.answer_question(db, key, effective_date, inputs=inputs, staff_text=goal.get("staff_text") or "")
+            else:
+                reply, reply_view = answers.answer_question(db, key, effective_date, inputs=inputs)
         else:
-            reply = "Advice only (no work started): nothing needed right now."
-        store.save_goal_reply(db, goal_id, reply, plan_view, finished=True)
-        return {"goal_id": goal_id, "reply": reply, "reply_view": plan_view, "job_ids": []}
+            try:
+                decision = context.decide_chat(db, goal, effective_date)
+            except Exception:
+                reply, reply_view = answers.ai_failure_reply()
+            else:
+                if decision.answer == "prepare":
+                    fixed_plan, fixed_omitted = _build_plan(inputs, effective_date)
+                    output = agents.OperationsOutput(items=decision.items)
+                    reason = _validate_operations_output(output, fixed_plan)
+                    if reason is not None:
+                        try:
+                            retry_decision = context.decide_chat(db, goal, effective_date, failure_reason=reason)
+                        except Exception:
+                            plan_view = fixed_plan
+                        else:
+                            if retry_decision.answer == "prepare":
+                                retry_output = agents.OperationsOutput(items=retry_decision.items)
+                                plan_view = _apply_operations_items(retry_output, fixed_plan) if _validate_operations_output(retry_output, fixed_plan) is None else fixed_plan
+                            else:
+                                plan_view = fixed_plan
+                    else:
+                        plan_view = _apply_operations_items(output, fixed_plan)
+                    reply, reply_view = answers.answer_prepare(plan_view, fixed_omitted)
+                elif decision.answer == "why_amount":
+                    reply, reply_view = answers.answer_question(db, "why_amount", effective_date, inputs=inputs, sku=decision.sku, staff_text=goal.get("staff_text") or "")
+                elif decision.answer in ("running_low", "gone_quiet", "offer_recipients", "saved_offers", "progress"):
+                    reply, reply_view = answers.answer_question(db, decision.answer, effective_date, inputs=inputs)
+                elif decision.answer == "point_to_button":
+                    reply, reply_view = answers.point_to_button(decision.button)
+                elif decision.answer == "ask_what_meant":
+                    reply, reply_view = answers.ask_what_meant()
+                else:
+                    reply, reply_view = answers.cannot_help()
+        store.save_goal_reply(db, goal_id, reply, reply_view, finished=True)
+        return {"goal_id": goal_id, "reply": reply, "reply_view": reply_view, "job_ids": []}
     if kind == "goal":
         plan = store.load_latest_question_plan(db, before_goal_id=goal_id)
         if plan is None:
@@ -164,7 +201,15 @@ def handle_goal(db: Database, goal_id: int, as_of: date | None = None) -> dict:
             elif picked not in seen_items:
                 matched.append(plan_by_item[picked])
                 seen_items.add(picked)
-        ordered_matched = sorted(matched, key=lambda item: 0 if item["waits_for"] is None else 1)
+        queued_restock_skus, queued_follow_up_customer_ids = store.load_active_job_targets(db)
+        ordered_matched = [
+            item
+            for item in sorted(matched, key=lambda item: 0 if item["waits_for"] is None else 1)
+            if not (
+                (item["agent"] == "restock" and item["target"] in queued_restock_skus)
+                or (item["agent"] == "follow_up" and item["target"] in queued_follow_up_customer_ids)
+            )
+        ]
         job_ids_by_item: dict[str, int] = {}
         job_ids: list[int] = []
         created_items: list[PlanItemView] = []
@@ -203,6 +248,18 @@ def _validate_restock_output(output: object, sku: str, suggestion: calc.OrderSug
 
 def _run_restock_job(db: Database, job: dict, as_of: date) -> dict:
     sku = job["task"].split(":", 1)[1]
+    existing_order = store.load_job_supplier_order(db, job["id"])
+    if existing_order is not None:
+        result = {"status": "completed", "sku": sku, "order_id": existing_order["id"]}
+        store.finish_job(db, job["id"], "completed", result)
+        _record_action(db, job, "completed")
+        if not store.has_goal_turn(db, job["goal_id"], "supplier_order"):
+            order = store.load_supplier_order(db, existing_order["id"])
+            lines = order.get("lines", []) if order is not None else []
+            matching_line = next((line for line in lines if line["sku"] == sku), None)
+            packs = matching_line.get("drafted_packs", 0) if matching_line is not None else 0
+            store.add_goal_turn(db, job["goal_id"], "supplier_order", f"Drafted supplier order #{existing_order['id']} for {sku} ({packs} packs).")
+        return result
     inputs = store.load_team_inputs(db, as_of)
     suggestions = calc.order_suggestions(inputs.products, inputs.events, as_of)
     suggestion = next((s for s in suggestions if s.sku == sku), None)
@@ -229,7 +286,16 @@ def _run_restock_job(db: Database, job: dict, as_of: date) -> dict:
         or matching_line.get("drafted_packs", 0) * matching_line.get("pack_size", 0) != suggestion.quantity
     ):
         raise RuntimeError(f"Supplier order {order_id} verification failed for {suggestion.sku}")
-    result = {"status": "completed", "sku": suggestion.sku, "order_id": order_id, "packs": suggestion.packs, "quantity": suggestion.quantity}
+    result = {
+        "status": "completed",
+        "sku": suggestion.sku,
+        "order_id": order_id,
+        "packs": suggestion.packs,
+        "quantity": suggestion.quantity,
+        "expected_sales": str(suggestion.expected_sales),
+        "stock_qty": str(suggestion.stock_qty),
+        "on_the_way_qty": str(suggestion.on_the_way_qty),
+    }
     store.finish_job(db, job["id"], "completed", result)
     _record_action(db, job, "completed")
     if not store.has_goal_turn(db, job["goal_id"], "supplier_order"):
@@ -282,6 +348,18 @@ def _run_follow_up_job(db: Database, job: dict, as_of: date) -> dict:
     if buyer is None:
         raise RuntimeError(f"Buyer {customer_id} not found")
     if customer_id in inputs.queued_customer_ids:
+        existing_follow_up = store.load_queued_follow_up_for_job(db, customer_id, job["id"])
+        if existing_follow_up is not None:
+            result = {
+                "status": "completed",
+                "customer_id": customer_id,
+                "follow_up_id": existing_follow_up["id"],
+                "kind": existing_follow_up["kind"],
+                "offer_id": existing_follow_up["offer_id"],
+            }
+            store.finish_job(db, job["id"], "completed", result)
+            _record_action(db, job, "completed")
+            return result
         raise RuntimeError(f"Buyer {customer_id} already has a queued follow-up")
     if not calc.is_quiet_buyer(buyer) or calc.buyer_problem(buyer) is not None:
         raise RuntimeError(f"Buyer {customer_id} is not eligible for follow-up")
@@ -384,3 +462,118 @@ def sync_goal_turns(db: Database, goal_id: int) -> str | None:
     store.add_goal_turn(db, goal_id, "finished", "All jobs finished.", finished=True)
     store.mark_goal_finished(db, goal_id)
     return "finished"
+
+
+def _local_now(now: datetime | None, business_timezone: str) -> datetime:
+    tz = ZoneInfo(business_timezone)
+    if now is None:
+        return datetime.now(tz)
+    return now.replace(tzinfo=tz) if now.tzinfo is None else now.astimezone(tz)
+
+
+def create_opening_if_due(
+    db: Database,
+    now: datetime | None = None,
+    business_days: tuple[int, ...] = (0, 1, 2, 3, 4, 5),
+    business_start_hour: int = 8,
+    business_end_hour: int = 17,
+    business_timezone: str = "Asia/Manila",
+) -> int | None:
+    current = _local_now(now, business_timezone)
+    if current.weekday() not in business_days or not (business_start_hour <= current.hour < business_end_hour):
+        return None
+    if store.load_agents_paused(db):
+        return None
+    manila_now = current.astimezone(calc.MANILA_TZ)
+    as_of = manila_now.date()
+    if store.has_opening_for_day(db, as_of):
+        return None
+    inputs = store.load_team_inputs(db, as_of)
+    orders = [s for s in calc.order_suggestions(inputs.products, inputs.events, as_of) if s.sku not in inputs.queued_restock_skus]
+    follow_ups = _eligible_follow_ups(inputs, as_of, require_deliverable=True)
+    jobs = [
+        {
+            "agent": "restock",
+            "task": f"restock:{s.sku}"[:MAX_TASK_LEN],
+            "reason": _format_restock_reason(s),
+        }
+        for s in orders
+    ] + [
+        {
+            "agent": "follow_up",
+            "task": f"follow_up:{s.customer_id}"[:MAX_TASK_LEN],
+            "reason": _format_follow_up_reason(s),
+        }
+        for s in follow_ups
+    ]
+    parts = []
+    if orders:
+        parts.append(f"Restock: {', '.join(s.name for s in orders)}.")
+    if follow_ups:
+        parts.append(f"Follow-up will contact: {', '.join(s.name for s in follow_ups)}.")
+    reply = f"Good morning. {' '.join(parts)}" if parts else "Good morning. Nothing needs doing today."
+    return store.create_opening_goal(db, as_of, reply, jobs, created_at=manila_now)
+
+
+def _sync_open_goals(db: Database) -> None:
+    for goal_id in store.load_open_goal_ids(db):
+        sync_goal_turns(db, goal_id)
+
+
+def run_team_pass(
+    db: Database,
+    now: datetime | None = None,
+    business_days: tuple[int, ...] = (0, 1, 2, 3, 4, 5),
+    business_start_hour: int = 8,
+    business_end_hour: int = 17,
+    business_timezone: str = "Asia/Manila",
+    *,
+    stop_event: threading.Event | None = None,
+) -> dict:
+    current = _local_now(now, business_timezone)
+    as_of = current.astimezone(calc.MANILA_TZ).date()
+    paused = store.load_agents_paused(db)
+    answered: list[int] = []
+    for goal in store.load_waiting_goals(db):
+        if paused and goal["kind"] != "question":
+            continue
+        try:
+            handle_goal(db, goal["id"], as_of=as_of)
+            answered.append(goal["id"])
+        except Exception:
+            log.exception("Failed to handle waiting goal %s", goal["id"])
+            try:
+                store.mark_goal_picked_up(db, goal["id"])
+                existing_jobs = store.load_goal_jobs(db, goal["id"]) if goal["kind"] == "goal" else []
+                if existing_jobs:
+                    store.save_goal_reply(
+                        db,
+                        goal["id"],
+                        f"Work started ({len(existing_jobs)} job(s) queued).",
+                        ReplyView(advice_only=False, items=[], missed_work=[], refused_items=[]),
+                        finished=False,
+                    )
+                else:
+                    store.save_goal_reply(
+                        db,
+                        goal["id"],
+                        "Sorry, I could not answer that. Please ask again.",
+                        answers.empty_advice_view(),
+                        finished=True,
+                    )
+            except Exception:
+                log.exception("Failed to save fallback reply for goal %s", goal["id"])
+    if store.load_agents_paused(db) or (stop_event is not None and stop_event.is_set()):
+        _sync_open_goals(db)
+        return {"answered": answered, "opening_id": None, "job": None}
+    opening_id = create_opening_if_due(
+        db,
+        now=current,
+        business_days=business_days,
+        business_start_hour=business_start_hour,
+        business_end_hour=business_end_hour,
+        business_timezone=business_timezone,
+    )
+    job = None if (stop_event is not None and stop_event.is_set()) else run_next_job(db, as_of=as_of)
+    _sync_open_goals(db)
+    return {"answered": answered, "opening_id": opening_id, "job": job}

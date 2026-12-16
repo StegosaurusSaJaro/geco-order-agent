@@ -1,7 +1,9 @@
 import asyncio
 import contextlib
+import functools
 import io
 import logging
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -19,12 +21,13 @@ from telegram import (
 from telegram.error import TelegramError
 from telegram.ext import Application, CallbackQueryHandler, ContextTypes, MessageHandler, filters
 
-from geco_bot import answers, curator, learning, onboarding, orders
+from geco_bot import answers, curator, followups, learning, onboarding, orders
 from geco_bot.config import Settings, load_settings
 from geco_bot.db import Customer, Database
 from geco_bot.reader import Reader, check_lines
 from geco_bot.receipt import build_receipt_pdf, order_ref
 from geco_bot.screen import FLAGGED_REPLY, load_rules, screen
+from geco_bot.team import runner as team_runner, store as team_store
 
 log = logging.getLogger(__name__)
 
@@ -241,15 +244,24 @@ class OrderBot:
         return processed
 
     def _render_draft(
-        self, customer, draft: dict, heading: str = orders.DRAFT_HEADING
+        self, customer, draft: dict | None, heading: str = orders.DRAFT_HEADING
     ) -> tuple[str, str | None, str | None]:
-        products = self.db.price_and_stock(customer.tier_id, [line["sku"] for line in draft["lines"]])
-        lines, unpriced, total = orders.price_lines(draft["lines"], products)
-        if unpriced:
-            return join(orders.dropped_text(unpriced), RESEND_ORDER_REPLY), None, None
+        if not draft:
+            return ALREADY_HANDLED, None, None
+        repriced = self.db.reprice_draft(draft["id"], customer.id, customer.tier_id)
+        if repriced is None:
+            return ALREADY_HANDLED, None, None
+        lines = repriced["lines"]
+        products = repriced["products"]
+        total = repriced["total"]
+        removed = repriced["removed"]
+        if not lines:
+            return join(orders.no_longer_sold_text(removed), RESEND_ORDER_REPLY), None, None
         body = orders.draft_text(
             lines, products, total, [], heading=heading, not_included=self.db.listed_words(draft["id"])
         )
+        if removed:
+            body = join(body, orders.no_longer_sold_text(removed))
         return body, draft["id"], orders.draft_token(lines)
 
     def compose(
@@ -265,7 +277,9 @@ class OrderBot:
     ) -> Reply:
         if reading is None:
             return Reply(READ_FAILED)
-        facts = orders.reply_facts(self.db.price_and_stock(customer.tier_id, orders.placeholder_skus(reading.reply)))
+        facts = orders.reply_facts(
+            self.db.price_and_stock(customer.tier_id, orders.placeholder_skus(reading.reply), customer_id=customer.id)
+        )
         said = orders.fill_placeholders(reading.reply, facts).replace(learning.NUL, "").strip()
         outcome = answers.resolve_answer(
             self.db,
@@ -314,8 +328,6 @@ class OrderBot:
             and has_draft
         ):
             body, order_id, token = self._render_draft(customer, draft, heading=OPEN_DRAFT_REMINDER)
-            if order_id is None:
-                body = join(f"{OPEN_DRAFT_REMINDER}:", body)
             return Reply(join(said, body), order_id, draft_token=token, follow_ups=extra_follow_ups)
         if reading.intent != "order" and not reading.edit_draft and not question_with_lines:
             return Reply(said)
@@ -327,7 +339,7 @@ class OrderBot:
             kept = []
         refused_note = orders.refused_text(refused, self.reader.catalog_by_sku)
         po_number = learning.clean_text(reading.po_number) or None
-        products = self.db.price_and_stock(customer.tier_id, [line["sku"] for line in kept])
+        products = self.db.price_and_stock(customer.tier_id, [line["sku"] for line in kept], customer_id=customer.id)
         lines, unpriced, total = orders.price_lines(kept, products)
         dropped += unpriced
         if not lines:
@@ -423,6 +435,11 @@ class OrderBot:
             self.db.restart_signup(signup["id"])
         return Reply(outcome.reply_text, reply_markup=_markup_for(outcome))
 
+    async def on_followup_stop(self, follow_up_id: int, chat_id: int) -> Reply | None:
+        if self.db.stop_follow_ups(follow_up_id, chat_id):
+            return Reply(followups.STOP_REPLY_TEXT)
+        return None
+
     def on_unknown_file(self, user_id: int, chat_id: int) -> Reply:
         if chat_id < 0:
             return Reply(onboarding.GROUP_SIGNUP_REPLY)
@@ -456,7 +473,10 @@ class OrderBot:
                 current_draft = self.db.open_draft(customer.id, conversation_id)
                 if current_draft and current_draft.get("lines"):
                     body, fresh_order_id, fresh_token = self._render_draft(customer, current_draft)
-                    text = join(STALE_DRAFT_REPLY, body)
+                    if fresh_order_id is None:
+                        text = body
+                    else:
+                        text = join(STALE_DRAFT_REPLY, body)
                 else:
                     fresh_order_id, fresh_token = None, None
                     text = ALREADY_HANDLED
@@ -503,7 +523,7 @@ class OrderBot:
         if customer is None or choice is None or not learning.readable_log_id(log_id):
             return None
         conversation_id = self.db.conversation_id(customer.id, chat_id)
-        outcome, product = self.db.add_chosen_word(int(log_id), customer, conversation_id, choice)
+        outcome, product, removed = self.db.add_chosen_word(int(log_id), customer, conversation_id, choice)
         if outcome is None:
             return None
         pressed_id = self.db.save_message(conversation_id, "in", "customer", "button", learning.WORD_CALLBACK)
@@ -511,7 +531,11 @@ class OrderBot:
         if outcome in ("added", "started"):
             draft = self.db.open_draft(customer.id, conversation_id)
             body, order_id, token = self._render_draft(customer, draft)
-            text = join(learning.NEW_DRAFT_NOTE if outcome == "started" else "", body)
+            text = join(
+                learning.NEW_DRAFT_NOTE if outcome == "started" else "",
+                body,
+                orders.no_longer_sold_text(removed),
+            )
         elif outcome == "ask_amount":
             text = learning.amount_question(product)
         elif outcome == "unavailable":
@@ -845,7 +869,60 @@ async def process_answers(
     return sent
 
 
-def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0) -> Application:
+async def process_follow_ups(app: Application, db: Database, now_settings=None, now: datetime | None = None) -> int:
+    sent = 0
+    failed: list[str] = []
+    tz_name = now_settings.business_timezone if now_settings is not None else Settings.business_timezone
+    try:
+        while (item := db.claim_due_follow_up(now_settings, now=now)) is not None:
+            if item["kind"] == "reminder":
+                text = followups.reminder_text()
+            elif item["kind"] == "offer":
+                ctx = (
+                    db.offer_for_follow_up(item["offer_id"], item["tier_id"], item["customer_id"], now=now)
+                    if item.get("offer_id") is not None
+                    else None
+                )
+                text = followups.offer_text(ctx, tz_name=tz_name) if ctx is not None else None
+                if text is None:
+                    log.info("Follow-up %s offer is no longer valid; skipping", item["id"])
+                    continue
+            else:
+                log.warning("Unknown follow-up kind %r for %s; skipping", item.get("kind"), item.get("id"))
+                continue
+            if not item.get("telegram_chat_id") or item["telegram_chat_id"] <= 0:
+                log.info("Follow-up %s has no deliverable chat (%r); skipping", item["id"], item.get("telegram_chat_id"))
+                continue
+            try:
+                await app.bot.send_message(
+                    chat_id=item["telegram_chat_id"],
+                    text=text,
+                    reply_markup=followups.stop_markup(item["id"]),
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                if db.record_follow_up_send_failure(item["id"]):
+                    log.exception("Failed to send follow-up %s; will retry once", item["id"])
+                    failed.append(item["id"])
+                else:
+                    log.exception("Failed to send follow-up %s a second time; not retrying", item["id"])
+                continue
+            db.clear_follow_up_send_failure(item["id"])
+            db.mark_follow_up_sent(item["id"])
+            sent += 1
+            if item.get("conversation_id"):
+                try:
+                    db.save_message(item["conversation_id"], "out", "bot", "text", text)
+                except Exception:
+                    log.exception("Failed to save follow-up message for %s", item["id"])
+    finally:
+        for failed_id in failed:
+            db.clear_follow_up_claimed(failed_id)
+    return sent
+
+
+def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0, team_seconds: float = 5.0) -> Application:
     async def text_handler(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         msg = update.effective_message
         user = update.effective_user
@@ -928,6 +1005,23 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0) -> Applicati
             await query.edit_message_reply_markup(reply_markup=None)
         await query.message.reply_text(reply.text, reply_markup=reply.reply_markup)
 
+    async def followup_handler(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
+        query = update.callback_query
+        user = update.effective_user
+        if query is None or query.message is None or user is None or not query.data:
+            return
+        with contextlib.suppress(TelegramError):
+            await query.answer()
+        parts = query.data.split(":")
+        if len(parts) != 3 or not parts[2].isdigit():
+            return
+        reply = await bot.on_followup_stop(int(parts[2]), query.message.chat_id)
+        if reply is None:
+            return
+        with contextlib.suppress(TelegramError):
+            await query.edit_message_reply_markup(reply_markup=None)
+        await query.message.reply_text(reply.text)
+
     async def file_handler(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         msg = update.effective_message
         user = update.effective_user
@@ -998,20 +1092,92 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0) -> Applicati
             except Exception:
                 log.exception("Answer poll failed")
             try:
+                await process_follow_ups(application, bot.db, bot)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("Follow-up poll failed")
+            try:
                 bot.db.delete_stale_words(learning.WORD_LOG_RETENTION_DAYS)
             except Exception:
                 log.exception("Word log clean-up failed")
             await asyncio.sleep(poll_seconds)
 
+    stop_event = threading.Event()
+    active_pass: asyncio.Future | None = None
+
+    async def team_loop(application: Application):
+        nonlocal active_pass
+        try:
+            await asyncio.to_thread(team_store.requeue_running_jobs, bot.db)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("Team requeue failed")
+        while not stop_event.is_set():
+            try:
+                now = bot.now_fn() if bot.now_fn is not None else None
+                loop = asyncio.get_running_loop()
+                active_pass = loop.run_in_executor(
+                    None,
+                    functools.partial(
+                        team_runner.run_team_pass,
+                        bot.db,
+                        now,
+                        bot.business_days,
+                        bot.business_start_hour,
+                        bot.business_end_hour,
+                        bot.business_timezone,
+                        stop_event=stop_event,
+                    ),
+                )
+                await asyncio.shield(active_pass)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("Team pass failed")
+            finally:
+                if active_pass is not None and active_pass.done():
+                    active_pass = None
+            if stop_event.is_set():
+                break
+            await asyncio.sleep(team_seconds)
+
     async def post_init(application: Application):
+        stop_event.clear()
         application.bot_data["receipt_task"] = asyncio.create_task(poll_loop(application))
+        application.bot_data["team_task"] = asyncio.create_task(team_loop(application))
+
+    async def _stop_task(task: asyncio.Task | None) -> None:
+        if task is None:
+            return
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
 
     async def post_shutdown(application: Application):
-        task = application.bot_data.pop("receipt_task", None)
-        if task is not None:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+        stop_event.set()
+        receipt_task = application.bot_data.pop("receipt_task", None)
+        team_task = application.bot_data.pop("team_task", None)
+        try:
+            await _stop_task(receipt_task)
+        finally:
+            try:
+                await _stop_task(team_task)
+            finally:
+                wait_finished = True
+                try:
+                    if active_pass is not None and not active_pass.done():
+                        await asyncio.wait_for(asyncio.shield(active_pass), timeout=30.0)
+                except (asyncio.TimeoutError, Exception):
+                    wait_finished = False
+                    log.exception("Team pass shutdown wait failed")
+                finally:
+                    if wait_finished:
+                        try:
+                            await asyncio.to_thread(team_store.requeue_running_jobs, bot.db)
+                        except Exception:
+                            log.exception("Team shutdown requeue failed")
 
     not_edited = ~filters.UpdateType.EDITED
     app = Application.builder().token(token).post_init(post_init).post_shutdown(post_shutdown).build()
@@ -1021,6 +1187,7 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0) -> Applicati
     app.add_handler(CallbackQueryHandler(signup_handler, pattern=r"^signup:(submit|restart)$"))
     app.add_handler(CallbackQueryHandler(button_handler, pattern=f"^{learning.WORD_CALLBACK}:"))
     app.add_handler(CallbackQueryHandler(button_handler, pattern=f"^{answers.FACT_CALLBACK}:"))
+    app.add_handler(CallbackQueryHandler(followup_handler, pattern=rf"^{followups.STOP_CALLBACK}:\d+$"))
     app.add_handler(MessageHandler((filters.Document.ALL | filters.PHOTO) & not_edited, file_handler))
     return app
 
@@ -1048,6 +1215,7 @@ def main():
             business_timezone=settings.business_timezone,
         ),
         poll_seconds=settings.poll_seconds,
+        team_seconds=settings.team_seconds,
     ).run_polling()
 
 
