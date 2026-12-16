@@ -1,8 +1,10 @@
 'use client';
 
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useTransition } from 'react';
+import { useRouter } from 'next/navigation';
 import { Bot } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
 import { formatDateTime } from '@/lib/format';
 import { PlanCard, type ReplyView } from './PlanCard';
 import { JobList, type JobRow } from './JobList';
@@ -27,6 +29,8 @@ type ChatThreadProps = {
   goals: GoalRow[];
   jobsByGoal: Record<number, JobRow[]>;
   ordersByGoal?: Record<number, SupplierOrderView[]>;
+  hasOlder?: boolean;
+  olderHref?: string;
 };
 
 const NEAR_BOTTOM_PX = 80;
@@ -47,6 +51,12 @@ function isPlanStarted(goals: GoalRow[], index: number): boolean {
 }
 
 function renderStatusBadge(goal: GoalRow, jobCount: number) {
+  if (goal.kind === 'finished') {
+    return <Badge variant="outline">Finished</Badge>;
+  }
+  if (goal.kind === 'opening') {
+    return jobCount > 0 ? <Badge variant="outline">Work started</Badge> : null;
+  }
   if (!goal.reply && !goal.reply_view && jobCount === 0) {
     return <Badge variant="outline">Working</Badge>;
   }
@@ -62,7 +72,9 @@ function renderStatusBadge(goal: GoalRow, jobCount: number) {
   return null;
 }
 
-export function ChatThread({ goals, jobsByGoal, ordersByGoal = {} }: ChatThreadProps) {
+export function ChatThread({ goals, jobsByGoal, ordersByGoal = {}, hasOlder = false, olderHref }: ChatThreadProps) {
+  const router = useRouter();
+  const [loadingOlder, startOlderTransition] = useTransition();
   const scrollRef = useRef<HTMLDivElement>(null);
   const mountedRef = useRef(false);
   const nearBottomRef = useRef(true);
@@ -105,6 +117,19 @@ export function ChatThread({ goals, jobsByGoal, ordersByGoal = {} }: ChatThreadP
 
   return (
     <div ref={scrollRef} onScroll={handleScroll} className="flex-1 overflow-y-auto overflow-x-hidden p-4 space-y-6">
+      {hasOlder && olderHref && (
+        <div className="flex justify-center">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={loadingOlder}
+            onClick={() => startOlderTransition(() => router.replace(olderHref, { scroll: false }))}
+          >
+            {loadingOlder ? 'Loading…' : 'Show older'}
+          </Button>
+        </div>
+      )}
       {goals.map((goal, index) => {
         const jobs = jobsByGoal[goal.id] ?? [];
         const orders =
@@ -112,6 +137,9 @@ export function ChatThread({ goals, jobsByGoal, ordersByGoal = {} }: ChatThreadP
             ? (ordersByGoal[goal.goal_id] ?? [])
             : [];
         const badge = renderStatusBadge(goal, jobs.length);
+        const showPlanCard =
+          Boolean(goal.reply || goal.reply_view) ||
+          (goal.kind !== 'opening' && goal.kind !== 'finished');
         return (
           <div key={goal.id} className="space-y-3 min-w-0">
             {goal.staff_text && (
@@ -131,14 +159,16 @@ export function ChatThread({ goals, jobsByGoal, ordersByGoal = {} }: ChatThreadP
                   <span className="text-xs text-muted-foreground tabular-nums">{formatDateTime(goal.created_at)}</span>
                   {badge}
                 </div>
-                <PlanCard
-                  goalId={goal.id}
-                  kind={goal.kind}
-                  staffText={goal.staff_text}
-                  reply={goal.reply}
-                  replyView={goal.reply_view}
-                  alreadyStarted={isPlanStarted(goals, index)}
-                />
+                {showPlanCard && (
+                  <PlanCard
+                    goalId={goal.id}
+                    kind={goal.kind}
+                    staffText={goal.staff_text}
+                    reply={goal.reply}
+                    replyView={goal.reply_view}
+                    alreadyStarted={isPlanStarted(goals, index)}
+                  />
+                )}
                 <JobList jobs={jobs} />
                 {orders.map((order) => (
                   <SupplierOrderCard key={order.id} order={order} />

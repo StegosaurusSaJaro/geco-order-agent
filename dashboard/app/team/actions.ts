@@ -15,6 +15,20 @@ export async function askTeamAction(text: string): Promise<TeamActionResult> {
   return { ok: true, goalId: Number(data) };
 }
 
+export async function askSuggestedQuestionAction(question: string): Promise<TeamActionResult> {
+  const trimmed = question.trim();
+  if (!trimmed) return { ok: false, error: 'Write a message first.' };
+  const { supabase } = await requireUser();
+  const { data, error } = await supabase.rpc('create_goal', {
+    p_kind: 'question',
+    p_staff_text: trimmed,
+    p_suggested_question: trimmed,
+  });
+  revalidatePath('/team');
+  if (error) return { ok: false, error: error.message };
+  return { ok: true, goalId: Number(data) };
+}
+
 export async function startGoalAction(text: string, pickedItems: string[]): Promise<TeamActionResult> {
   const trimmed = text.trim();
   const items = pickedItems.map((item) => item.trim()).filter(Boolean);
