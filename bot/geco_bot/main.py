@@ -9,6 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 
 import httpx
 from telegram import (
@@ -19,7 +20,7 @@ from telegram import (
     ReplyKeyboardRemove,
     Update,
 )
-from telegram.error import TelegramError, TimedOut
+from telegram.error import BadRequest, Forbidden, TelegramError, TimedOut
 from telegram.ext import Application, CallbackQueryHandler, ContextTypes, MessageHandler, filters
 
 from geco_bot import answers, curator, followups, learning, onboarding, orders
@@ -28,7 +29,7 @@ from geco_bot.db import Customer, Database
 from geco_bot.reader import Reader, check_lines
 from geco_bot.receipt import build_receipt_pdf, order_ref
 from geco_bot.screen import FLAGGED_REPLY, load_rules, screen
-from geco_bot.team import runner as team_runner, store as team_store
+from geco_bot.team import calc as team_calc, runner as team_runner, store as team_store
 
 log = logging.getLogger(__name__)
 
@@ -966,6 +967,182 @@ async def process_follow_ups(app: Application, db: Database, now_settings=None, 
     return sent
 
 
+SEND_NOW_STUCK_MINUTES = 10
+SEND_NOW_EXPIRE_MINUTES = 15
+
+
+def _send_now_offer_problem(
+    buyer: team_calc.BuyerRecord,
+    offer: team_calc.OfferRule,
+    product: team_calc.ProductStock | None,
+    tier_price: Decimal | None,
+    events: list[team_calc.EventWindow] | tuple[team_calc.EventWindow, ...],
+    as_of,
+    resolved_now: datetime,
+) -> str | None:
+    if not offer.active:
+        return "offer is inactive"
+    if offer.starts_at > resolved_now or offer.ends_at < resolved_now:
+        return "offer is not valid now"
+    if offer.sku not in buyer.bought_skus:
+        return "buyer does not buy this product"
+    if buyer.completed_orders < offer.min_completed_orders:
+        return "buyer has too few completed orders"
+    if product is None or product.cost is None or tier_price is None:
+        return "missing product cost or tier price"
+    floor = team_calc.price_floor(product.cost)
+    discounted = team_calc.discounted_price(tier_price, offer.discount_pct)
+    if discounted < floor:
+        return "price would be below cost plus 5%"
+    exp = team_calc.expected_sales(product, events, as_of)
+    if product.stock_qty + product.on_the_way_qty < exp and (
+        product.supplier_days is None or product.supplier_days > team_calc.DAYS_IN_WEEK
+    ):
+        return "product will run out before new stock arrives"
+    return None
+
+
+def _send_now_refusal(item: dict) -> str | None:
+    if item["follow_ups_stopped_at"] is not None:
+        return "This Buyer tapped Stop. The bot won't message them."
+    if item.get("telegram_user_id") is None or not item.get("telegram_chat_id") or item["telegram_chat_id"] <= 0:
+        return "This Buyer has no chat the bot can reach yet."
+    return None
+
+
+def _start_send_now_pass(db: Database) -> None:
+    db.expire_stale_send_now(SEND_NOW_EXPIRE_MINUTES)
+    db.release_stuck_sending_send_now(SEND_NOW_STUCK_MINUTES)
+
+
+def _render_send_now_message(
+    db: Database,
+    inputs: team_store.TeamInputs,
+    customer_id: str,
+    tz_name: str,
+    now: datetime | None,
+) -> tuple[str, int | None, str]:
+    resolved_now = now or datetime.now(ZoneInfo(tz_name))
+    as_of = resolved_now.astimezone(ZoneInfo(tz_name)).date()
+    buyer = next((b for b in inputs.buyers if b.customer_id == customer_id), None)
+    if buyer is not None:
+        products_by_sku = {p.sku: p for p in inputs.products}
+        passing = [
+            o
+            for o in inputs.offers
+            if _send_now_offer_problem(
+                buyer,
+                o,
+                products_by_sku.get(o.sku),
+                inputs.tier_prices.get((buyer.tier_id, o.sku)),
+                inputs.events,
+                as_of,
+                resolved_now,
+            )
+            is None
+        ]
+        passing.sort(key=lambda o: (o.discount_pct, -o.id), reverse=True)
+        for o in passing:
+            ctx = db.offer_for_follow_up(o.id, buyer.tier_id, customer_id, now=now)
+            text = followups.offer_text(ctx, tz_name=tz_name) if ctx is not None else None
+            if text is not None:
+                return ("offer", o.id, text)
+    return ("reminder", None, followups.reminder_text())
+
+
+async def process_send_now(
+    app: Application, db: Database, now_settings=None, now: datetime | None = None
+) -> int:
+    sent = 0
+    tz_name = now_settings.business_timezone if now_settings is not None else Settings.business_timezone
+    resolved_now = now or datetime.now(ZoneInfo(tz_name))
+    as_of = resolved_now.astimezone(ZoneInfo(tz_name)).date()
+    inputs: team_store.TeamInputs | None = None
+
+    await asyncio.to_thread(_start_send_now_pass, db)
+    preparing = await asyncio.to_thread(db.list_preparing_send_now)
+    for item in preparing:
+        refusal = _send_now_refusal(item)
+        if refusal is not None:
+            await asyncio.to_thread(db.mark_send_now_refused, item["id"], refusal)
+            continue
+        if inputs is None:
+            inputs = await asyncio.to_thread(team_store.load_team_inputs, db, as_of)
+        kind, offer_id, text = await asyncio.to_thread(
+            _render_send_now_message, db, inputs, item["customer_id"], tz_name, now
+        )
+        await asyncio.to_thread(db.mark_send_now_ready, item["id"], kind, offer_id, text)
+
+    while (item := await asyncio.to_thread(db.claim_confirmed_send_now)) is not None:
+        follow_up_id: int | None = None
+        send_attempted = False
+        try:
+            refusal = _send_now_refusal(item)
+            if refusal is not None:
+                await asyncio.to_thread(db.mark_send_now_refused, item["id"], refusal)
+                continue
+            if inputs is None:
+                inputs = await asyncio.to_thread(team_store.load_team_inputs, db, as_of)
+            kind, offer_id, rendered = await asyncio.to_thread(
+                _render_send_now_message, db, inputs, item["customer_id"], tz_name, now
+            )
+            if rendered != item["text"]:
+                await asyncio.to_thread(
+                    db.mark_send_now_refused, item["id"], "The offer changed. Open the preview again."
+                )
+                continue
+            follow_up_id = await asyncio.to_thread(
+                db.insert_sent_follow_up, item["customer_id"], item["offer_id"], item["kind"], now=now
+            )
+            send_attempted = True
+            try:
+                await app.bot.send_message(
+                    chat_id=item["telegram_chat_id"],
+                    text=item["text"],
+                    reply_markup=followups.stop_markup(follow_up_id),
+                )
+            except (BadRequest, Forbidden):
+                log.exception("Telegram rejected send-now %s", item["id"])
+                await asyncio.to_thread(
+                    db.mark_send_now_failed,
+                    item["id"],
+                    follow_up_id,
+                    "Telegram did not accept the message.",
+                    delete_follow_up=True,
+                )
+                continue
+            if item.get("conversation_id"):
+                try:
+                    await asyncio.to_thread(
+                        db.save_message, item["conversation_id"], "out", "bot", "text", item["text"]
+                    )
+                except Exception:
+                    log.exception("Failed to save send-now message for %s", item["id"])
+            await asyncio.to_thread(db.mark_send_now_sent, item["id"], follow_up_id)
+            sent += 1
+        except asyncio.CancelledError:
+            await asyncio.to_thread(
+                db.mark_send_now_failed,
+                item["id"],
+                follow_up_id,
+                "Telegram did not confirm the message. Check the chat before sending again.",
+                delete_follow_up=not send_attempted,
+            )
+            raise
+        except Exception:
+            log.exception("Failed to send send-now %s", item["id"])
+            await asyncio.to_thread(
+                db.mark_send_now_failed,
+                item["id"],
+                follow_up_id,
+                "Telegram did not confirm the message. Check the chat before sending again."
+                if send_attempted
+                else "Telegram did not accept the message.",
+                delete_follow_up=not send_attempted,
+            )
+    return sent
+
+
 def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0, team_seconds: float = 5.0) -> Application:
     async def text_handler(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         msg = update.effective_message
@@ -1141,6 +1318,12 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0, team_seconds
                 raise
             except Exception:
                 log.exception("Follow-up poll failed")
+            try:
+                await process_send_now(application, bot.db, bot)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("Send-now poll failed")
             try:
                 bot.db.delete_stale_words(learning.WORD_LOG_RETENTION_DAYS)
             except Exception:
