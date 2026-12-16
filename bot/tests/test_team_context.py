@@ -341,8 +341,18 @@ def test_ask_what_meant_ignores_ai_text(db, monkeypatch):
         assert question_text in result["reply"]
 
 
+def _make_reachable(db, customer_ids: list[str], start_chat_id: int = 300001) -> None:
+    with db.pool.connection() as conn, conn.transaction():
+        for offset, customer_id in enumerate(customer_ids):
+            conn.execute(
+                "update conversations set telegram_chat_id = %s where customer_id = %s::uuid",
+                (start_chat_id + offset, customer_id),
+            )
+
+
 def test_buyer_name_newlines_cannot_forge_sections(db):
-    _seed_prototype(db)
+    buyer_ids, _ = _seed_prototype(db)
+    _make_reachable(db, [buyer_ids["B1"]])
     with db.pool.connection() as conn, conn.transaction():
         conn.execute(
             "update customers set name = name || %s",
