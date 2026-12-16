@@ -15,6 +15,7 @@ from geco_bot.receipt import order_ref
 
 RECENT_MESSAGE_COUNT = 6
 LINE_VERSION = 1
+UC31_STOP_ORDERS = 2
 _EXCLUDED_FLAGGED_SQL = (
     " and not exists (select 1 from screening_log s"
     " where s.message_id = messages.id and s.status in ('held', 'dismissed'))"
@@ -233,9 +234,17 @@ class Database:
                 "select la.word, la.sku"
                 " from learned_aliases la"
                 " join products p on p.sku = la.sku"
-                " where p.active and (la.customer_id = %s or la.customer_id is null)"
+                " where p.active"
+                " and (la.customer_id = %s or (la.customer_id is null and la.stopped_at is null))"
+                " and ("
+                "     select count(distinct wc.order_id)"
+                "     from word_corrections wc"
+                "     where wc.word = lower(btrim(la.word))"
+                "       and wc.customer_id = %s"
+                "       and wc.created_at > la.taught_at"
+                " ) < %s"
                 " order by (la.customer_id is null) desc, la.created_at, la.id",
-                (customer_id,),
+                (customer_id, customer_id, UC31_STOP_ORDERS),
             ).fetchall()
         return {normalize_word(r["word"]): r["sku"] for r in rows}
 
@@ -615,6 +624,27 @@ class Database:
                     " values (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
                     (order_id, LINE_VERSION, line_no, line["sku"], line["quantity"], line["unit_code"],
                      line["unit_price"], line["line_total"], line.get("offer_id")),
+                )
+            saved_skus = {row["sku"] for row in saved}
+            new_skus = {line["sku"] for line in lines}
+            removed = []
+            seen_removed = set()
+            for row in saved:
+                sku = row["sku"]
+                if sku not in new_skus and sku not in seen_removed:
+                    removed.append(sku)
+                    seen_removed.add(sku)
+            added = []
+            seen_added = set()
+            for line in lines:
+                sku = line["sku"]
+                if sku not in saved_skus and sku not in seen_added:
+                    added.append(sku)
+                    seen_added.add(sku)
+            if removed and added:
+                conn.execute(
+                    "select record_word_corrections(%s, %s, %s::text[], %s::text[])",
+                    (order_id, customer_id, removed, added),
                 )
         return "updated"
 
