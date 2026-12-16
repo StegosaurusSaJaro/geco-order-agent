@@ -176,3 +176,37 @@ def test_why_amount_longer_name_wins():
 
     ambiguous_reply, _ = answers.answer_why_amount(inputs, date(2026, 12, 13), staff_text="Why this many Oat Milk and Oat Milk Barista?")
     assert "?" in ambiguous_reply or "which" in ambiguous_reply.lower()
+
+
+def _make_reachable(db, customer_ids: list[str], start_chat_id: int = 300001) -> None:
+    with db.pool.connection() as conn, conn.transaction():
+        for offset, customer_id in enumerate(customer_ids):
+            conn.execute(
+                "update conversations set telegram_chat_id = %s where customer_id = %s::uuid",
+                (start_chat_id + offset, customer_id),
+            )
+
+
+def test_default_plan_skips_unreachable_buyers(db):
+    buyer_ids, _ = _seed_prototype(db)
+    _make_reachable(db, [buyer_ids["B1"]])
+
+    inputs = store.load_team_inputs(db, AS_OF)
+    plan_view, _ = answers._build_default_plan(inputs, AS_OF)
+    follow_up_targets = {item["target"] for item in plan_view["items"] if item["agent"] == "follow_up"}
+    missed_follow_up_targets = {m["target"] for m in plan_view["missed_work"] if m["kind"] == "follow_up"}
+
+    assert follow_up_targets == {buyer_ids["B1"]}
+    assert missed_follow_up_targets == {buyer_ids["B1"]}
+
+
+def test_offer_recipients_skips_unreachable_buyers(db):
+    buyer_ids, _ = _seed_prototype(db)
+    _make_reachable(db, [buyer_ids["B1"]])
+
+    inputs = store.load_team_inputs(db, AS_OF)
+    reply, _ = answers.answer_offer_recipients(inputs, AS_OF)
+
+    assert "Corner Cafe" in reply
+    for unreachable_name in ("Sunrise Bakery", "Tea House", "Night Diner"):
+        assert unreachable_name not in reply

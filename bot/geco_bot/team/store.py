@@ -5,7 +5,7 @@ from decimal import Decimal
 import json
 
 from geco_bot.db import Database
-from geco_bot.team.calc import BuyerRecord, EventWindow, MIN_ORDERS_FOR_GAP, OfferRule, ProductStock
+from geco_bot.team.calc import BuyerRecord, EventWindow, FollowUpSuggestion, MIN_ORDERS_FOR_GAP, OfferRule, ProductStock, follow_up_suggestions
 
 MANILA_TZ = "Asia/Manila"
 SALES_WINDOW_DAYS = 28
@@ -25,6 +25,17 @@ class TeamInputs:
     deliverable_customer_ids: set[str] | None = None
     queued_restock_skus: set[str] = field(default_factory=set)
     queued_follow_up_customer_ids: set[str] = field(default_factory=set)
+
+
+def eligible_follow_ups(inputs: TeamInputs, as_of: date, *, require_deliverable: bool = False) -> list[FollowUpSuggestion]:
+    products_by_sku = {p.sku: p for p in inputs.products}
+    return [
+        s
+        for s in follow_up_suggestions(inputs.buyers, inputs.offers, products_by_sku, inputs.tier_prices, inputs.events, as_of)
+        if s.customer_id not in inputs.queued_customer_ids
+        and s.customer_id not in inputs.queued_follow_up_customer_ids
+        and (not require_deliverable or inputs.deliverable_customer_ids is None or s.customer_id in inputs.deliverable_customer_ids)
+    ]
 
 
 def load_products(db: Database, as_of: date) -> list[ProductStock]:
