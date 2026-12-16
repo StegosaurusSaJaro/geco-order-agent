@@ -945,3 +945,33 @@ def test_no_double_curation(db):
     run(run_test())
     assert calls == 1
     assert scalar(db, "select count(*) from knowledge_entries where source = %s", f"staff_answer:{qid}") == 1
+
+
+def test_related_entries_linked_from_shown_matches_only(db):
+    with db.pool.connection() as conn:
+        shown = conn.execute(
+            """
+            insert into knowledge_entries
+              (title, topic, answer, wordings, audience, source, status, check_again_on)
+            values
+              ('Delivery days', 'delivery', 'We deliver Monday to Saturday.', 'Delivery days deliver', 'buyers', 'staff', 'approved', '2027-12-31')
+            returning id
+            """
+        ).fetchone()["id"]
+    _, qid = insert_answered_question(db, "What time do you deliver?", "Deliveries run 7am to 5pm.")
+
+    async def related_ai(prompt: str, model: str) -> dict:
+        return {
+            "topic": "delivery",
+            "wordings": ["Delivery hours"],
+            "conflicts_with": [],
+            "related_ids": [shown, 999999],
+            "one_buyer": False,
+            "food_safety": False,
+        }
+
+    assert run(_process_and_wait(fake_app(), db, ai_fn=related_ai)) == 1
+    new_id = scalar(db, "select id from knowledge_entries where source = %s", f"staff_answer:{qid}")
+    with db.pool.connection() as conn:
+        links = conn.execute("select from_id, to_id, kind from knowledge_links").fetchall()
+    assert [dict(link) for link in links] == [{"from_id": new_id, "to_id": shown, "kind": "related_to"}]

@@ -23,8 +23,10 @@ import {
 
 const QUESTION_RESULT_EVENT = 'question-action-result';
 
+export type LinkedEntry = { id: number; title: string };
+
 export type SavedItem =
-  | { key: string; kind: 'entry'; entryId: number; title: string; summary: string; status: 'unconfirmed' | 'approved'; canUndo: boolean }
+  | { key: string; kind: 'entry'; entryId: number; title: string; summary: string; status: 'unconfirmed' | 'approved'; canUndo: boolean; related: LinkedEntry[] }
   | { key: string; kind: 'fact'; sku: string; fact: string; title: string; summary: string; value: 'yes' | 'no'; confirmed: boolean; canUndo: boolean };
 
 function ActionButton({
@@ -89,6 +91,25 @@ export function ConfirmButton({ target, label }: { target: ConfirmTarget; label:
   );
 }
 
+export function RelatedEntries({ entries }: { entries: LinkedEntry[] }) {
+  if (entries.length === 0) {
+    return null;
+  }
+  return (
+    <p className="mt-1 text-xs text-muted-foreground break-words">
+      Related:{' '}
+      {entries.map((entry, index) => (
+        <span key={entry.id}>
+          {index > 0 ? ', ' : null}
+          <a href={`#entry-${entry.id}`} className="underline underline-offset-2">
+            {entry.title}
+          </a>
+        </span>
+      ))}
+    </p>
+  );
+}
+
 export function SavedList({ items }: { items: SavedItem[] }) {
   return (
     <Card className="py-0 gap-0 overflow-hidden">
@@ -123,6 +144,7 @@ export function SavedList({ items }: { items: SavedItem[] }) {
                   <TableCell className="px-2 py-3 whitespace-normal wrap-anywhere sm:px-4">
                     <div className="font-medium">{item.title}</div>
                     <div className="mt-0.5 text-xs text-muted-foreground">{item.summary}</div>
+                    {item.kind === 'entry' ? <RelatedEntries entries={item.related} /> : null}
                   </TableCell>
                   <TableCell className="px-2 py-3 whitespace-normal wrap-anywhere sm:px-4">
                     <Badge variant="outline" className="gap-1.5 font-medium">

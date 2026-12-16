@@ -9,7 +9,7 @@ import { formatWaitingAge } from '@/lib/orders';
 import { getSupabaseConfig, requireUser } from '@/lib/supabase';
 import { cn } from '@/lib/utils';
 import { QuestionForm, QuestionOutcome, type ProductFact, type QuestionKind } from './QuestionForm';
-import { ConfirmButton, SavedList, type SavedItem } from './SavedList';
+import { ConfirmButton, RelatedEntries, SavedList, type SavedItem } from './SavedList';
 
 export const dynamic = 'force-dynamic';
 
@@ -55,12 +55,13 @@ type KnowledgeEntryRow = {
 
 type RecentEntryRow = Omit<KnowledgeEntryRow, 'topic'>;
 
-type ConflictLinkRow = {
+type LinkRow = {
   from_id: number;
   to_id: number;
+  kind: 'conflicts_with' | 'derived_from' | 'related_to';
 };
 
-type ConflictEntryRow = {
+type LinkedEntryRow = {
   id: number;
   title: string;
   answer: string;
@@ -175,30 +176,44 @@ export default async function QuestionsPage() {
   }
   const confirmCount = unconfirmedFacts.length + unconfirmedEntries.length;
 
-  const unconfirmedIds = unconfirmedEntries.map((row) => row.id);
-  const conflictLinksRes = unconfirmedIds.length
+  const linkedIds = [...new Set([...unconfirmedEntries, ...recentEntries].map((row) => row.id))];
+  const idList = linkedIds.join(',');
+  const linksRes = linkedIds.length
     ? await supabase
         .from('knowledge_links')
-        .select('from_id, to_id')
-        .eq('kind', 'conflicts_with')
-        .in('from_id', unconfirmedIds)
+        .select('from_id, to_id, kind')
+        .or(`from_id.in.(${idList}),to_id.in.(${idList})`)
     : { data: [], error: null };
-  const conflictLinks = (conflictLinksRes.data ?? []) as ConflictLinkRow[];
-  const conflictIds = [...new Set(conflictLinks.map((link) => link.to_id))];
-  const conflictEntriesRes = conflictIds.length
-    ? await supabase.from('knowledge_entries').select('id, title, answer').in('id', conflictIds)
+  const links = (linksRes.data ?? []) as LinkRow[];
+  const otherIds = [...new Set(links.flatMap((link) => [link.from_id, link.to_id]))];
+  const linkedEntriesRes = otherIds.length
+    ? await supabase
+        .from('knowledge_entries')
+        .select('id, title, answer')
+        .neq('status', 'undone')
+        .in('id', otherIds)
     : { data: [], error: null };
-  const conflictEntryById = new Map(
-    ((conflictEntriesRes.data ?? []) as ConflictEntryRow[]).map((row) => [row.id, row])
+  const linkedEntryById = new Map(
+    ((linkedEntriesRes.data ?? []) as LinkedEntryRow[]).map((row) => [row.id, row])
   );
-  const conflictsByEntry = new Map<number, ConflictEntryRow[]>();
-  for (const link of conflictLinks) {
-    const other = conflictEntryById.get(link.to_id);
-    if (other) {
-      conflictsByEntry.set(link.from_id, [...(conflictsByEntry.get(link.from_id) ?? []), other]);
+  const conflictsByEntry = new Map<number, LinkedEntryRow[]>();
+  const relatedByEntry = new Map<number, LinkedEntryRow[]>();
+  const addLinked = (target: Map<number, LinkedEntryRow[]>, entryId: number, otherId: number) => {
+    const other = linkedEntryById.get(otherId);
+    const current = target.get(entryId) ?? [];
+    if (other && !current.some((row) => row.id === otherId)) {
+      target.set(entryId, [...current, other]);
+    }
+  };
+  for (const link of links) {
+    if (link.kind === 'conflicts_with') {
+      addLinked(conflictsByEntry, link.from_id, link.to_id);
+    } else if (link.kind === 'related_to') {
+      addLinked(relatedByEntry, link.from_id, link.to_id);
+      addLinked(relatedByEntry, link.to_id, link.from_id);
     }
   }
-  const pageError = queryError ?? conflictLinksRes.error ?? conflictEntriesRes.error;
+  const pageError = queryError ?? linksRes.error ?? linkedEntriesRes.error;
 
   const savedItems: SavedItem[] = [
     ...recentEntries.map((row): { savedAt: number; item: SavedItem } => ({
@@ -211,6 +226,7 @@ export default async function QuestionsPage() {
         summary: row.answer,
         status: row.status,
         canUndo: true,
+        related: relatedByEntry.get(row.id) ?? [],
       },
     })),
     ...facts.map((row): { savedAt: number; item: SavedItem } => {
@@ -382,6 +398,7 @@ export default async function QuestionsPage() {
                         <span className="text-muted-foreground">“{other.answer}”</span>
                       </p>
                     ))}
+                    <RelatedEntries entries={relatedByEntry.get(row.id) ?? []} />
                   </div>
                   <ConfirmButton target={{ kind: 'entry', entryId: row.id }} label={row.title} />
                 </li>

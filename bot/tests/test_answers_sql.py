@@ -257,3 +257,11 @@ def test_staff_read_links_but_only_the_bot_writes_them(db):
         as_role(db, "authenticated", "insert into knowledge_links (from_id, to_id, kind) values (%s, %s, 'conflicts_with')", first, second)
     with pytest.raises(psycopg.errors.InsufficientPrivilege):
         as_role(db, "anon", "select * from knowledge_links")
+
+
+def test_undo_removes_links_to_and_from_the_entry(db):
+    kept, undone, other = add_entry(db, "Delivery days"), add_entry(db, "Saturday delivery"), add_entry(db, "Pickup")
+    for from_id, to_id, kind in [(undone, kept, "conflicts_with"), (other, undone, "related_to"), (other, kept, "related_to")]:
+        scalar(db, "insert into knowledge_links (from_id, to_id, kind) values (%s, %s, %s) returning from_id", from_id, to_id, kind)
+    assert as_staff(db, "select undo_save(%s)", undone) == "undone"
+    assert as_role(db, "service_role", "select from_id, to_id from knowledge_links") == [(other, kept)]

@@ -28,6 +28,7 @@ DEFAULT_TOPIC = "general"
 Topic = Literal["delivery", "pickup", "payment", "ordering", "returns", "food_safety", "general"]
 TOPICS = get_args(Topic)
 CONFLICT_LINK = "conflicts_with"
+RELATED_LINK = "related_to"
 
 FOOD_SAFETY_WORDS = frozenset(
     {
@@ -93,7 +94,8 @@ _CURATOR_INSTRUCTION = (
     "2. wordings: up to 5 alternative ways a buyer might ask this question (no prices, stock counts, or discounts).\n"
     "3. conflicts_with: list of integer IDs from the provided existing entries that contradict this new answer (empty list if none).\n"
     "4. one_buyer: true if the answer applies only to one specific buyer or order, false if it is a general policy.\n"
-    "5. food_safety: true if the question or answer involves allergens, dietary restrictions, shelf life, expiration, or food safety."
+    "5. food_safety: true if the question or answer involves allergens, dietary restrictions, shelf life, expiration, or food safety.\n"
+    "6. related_ids: list of integer IDs from the provided existing entries about a closely related subject that do not contradict this new answer (empty list if none)."
 )
 
 
@@ -106,6 +108,7 @@ class CuratorOutput(BaseModel):
     topic: Topic
     wordings: list[str]
     conflicts_with: list[int] = Field(default_factory=list)
+    related_ids: list[int] = Field(default_factory=list)
     one_buyer: bool
     food_safety: bool
 
@@ -214,6 +217,7 @@ async def curate_answer(
     ai_wordings: list[str] = []
     ai_food_safety = False
     conflict_ids: list[int] = []
+    related_ids: list[int] = []
 
     try:
         output = await asyncio.wait_for(_call_ai(), timeout=CURATION_TIMEOUT_SECONDS)
@@ -229,6 +233,11 @@ async def curate_answer(
         topic = output.topic
         match_ids = [entry["id"] for entry in matches]
         conflict_ids = [entry_id for entry_id in match_ids if entry_id in set(output.conflicts_with)]
+        related_ids = [
+            entry_id
+            for entry_id in match_ids
+            if entry_id in set(output.related_ids) and entry_id not in conflict_ids
+        ]
 
     q_wording = item["question"].replace("\x00", "").strip()[:MAX_WORDING_LENGTH]
     seen: set[str] = {q_wording.casefold()} if q_wording else set()
@@ -275,5 +284,6 @@ async def curate_answer(
         status=status,
         check_again_on=check_again_on,
         approved_by=None,
-        links=[(entry_id, CONFLICT_LINK) for entry_id in conflict_ids],
+        links=[(entry_id, CONFLICT_LINK) for entry_id in conflict_ids]
+        + [(entry_id, RELATED_LINK) for entry_id in related_ids],
     )
