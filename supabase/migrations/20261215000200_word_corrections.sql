@@ -84,7 +84,11 @@ begin
 
     if found and v_shared.stopped_at is null then
       select count(distinct customer_id) into v_account_count
-      from public.word_corrections
+      from (
+        select customer_id, word, created_at
+        from public.word_corrections
+        where removed_sku = v_shared.sku
+      ) wc
       where word = v_word
         and created_at > v_shared.taught_at;
 
@@ -195,10 +199,18 @@ begin
   on conflict (lower(btrim(word)), customer_id) where customer_id is not null
   do update set sku = excluded.sku, source = 'buyer', taught_at = now();
 
-  select count(distinct customer_id), count(distinct sku)
+  select count(distinct la.customer_id), count(distinct la.sku)
   into v_account_count, v_sku_count
-  from public.learned_aliases
-  where lower(btrim(word)) = v_word and customer_id is not null;
+  from public.learned_aliases la
+  where lower(btrim(la.word)) = v_word
+    and la.customer_id is not null
+    and (
+      select count(distinct wc.order_id)
+      from public.word_corrections wc
+      where wc.word = v_word
+        and wc.customer_id = la.customer_id
+        and wc.created_at > la.taught_at
+    ) < 2;
 
   if v_sku_count = 1 and v_account_count >= 2 then
     insert into public.learned_aliases (word, sku, customer_id, source)

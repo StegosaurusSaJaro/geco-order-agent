@@ -76,6 +76,7 @@ type LearnedRow = {
   word: string;
   sku: string;
   customer_id: string | null;
+  stopped_at: string | null;
   customers: CustomerJoin | CustomerJoin[] | null;
 };
 
@@ -163,6 +164,9 @@ function learnedNote(
 ): string | null {
   if (aliases.length === 0) return null;
   const shared = aliases.filter((alias) => alias.customer_id === null);
+  if (shared.some((alias) => alias.stopped_at !== null)) {
+    return 'Stopped for every Account after corrections. Approve it to share it again.';
+  }
   const relevant = shared.length > 0 ? shared : aliases;
   const names = [
     ...new Set(relevant.map((alias) => products.get(alias.sku)?.name ?? alias.sku)),
@@ -217,7 +221,7 @@ export default async function WordsPage() {
         readAll<LearnedRow>(() =>
           supabase
             .from('learned_aliases')
-            .select('word, sku, customer_id, customers(name)', { count: 'exact' })
+            .select('word, sku, customer_id, stopped_at, customers(name)', { count: 'exact' })
             .in(
               'word',
               checkedWords.slice(
@@ -323,7 +327,11 @@ export default async function WordsPage() {
                           {word}
                         </span>
                         <Badge variant="outline">{KIND_LABELS[kind]}</Badge>
-                        {learned ? <Badge variant="secondary">Already learned</Badge> : null}
+                        {learned ? (
+                          <Badge variant="secondary">
+                            {learned.startsWith('Stopped') ? 'Stopped' : 'Already learned'}
+                          </Badge>
+                        ) : null}
                         <span className="text-xs text-muted-foreground tabular-nums">
                           {askedBy(group)}
                         </span>

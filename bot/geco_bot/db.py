@@ -241,10 +241,18 @@ class Database:
                 "     from word_corrections wc"
                 "     where wc.word = lower(btrim(la.word))"
                 "       and wc.customer_id = %s"
-                "       and wc.created_at > la.taught_at"
+                "       and wc.created_at > coalesce("
+                "           ("
+                "               select own.taught_at"
+                "               from learned_aliases own"
+                "               where lower(btrim(own.word)) = lower(btrim(la.word))"
+                "                 and own.customer_id = %s"
+                "           ),"
+                "           la.taught_at"
+                "       )"
                 " ) < %s"
                 " order by (la.customer_id is null) desc, la.created_at, la.id",
-                (customer_id, customer_id, UC31_STOP_ORDERS),
+                (customer_id, customer_id, customer_id, UC31_STOP_ORDERS),
             ).fetchall()
         return {normalize_word(r["word"]): r["sku"] for r in rows}
 

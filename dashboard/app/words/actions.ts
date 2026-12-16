@@ -28,6 +28,7 @@ type CheckedWordRow = {
 type LearnedAccountRow = {
   word: string;
   customer_id: string | null;
+  stopped_at: string | null;
 };
 
 const ID_CHUNK_SIZE = 100;
@@ -104,7 +105,7 @@ async function dismissedMessage(supabase: Supabase, ids: number[]): Promise<stri
   const words = [...new Set(rows.map((row) => wordKey(row.word)))];
   const { data, error } = await supabase
     .from('learned_aliases')
-    .select('word, customer_id')
+    .select('word, customer_id, stopped_at')
     .in('word', words);
   if (error) return unchecked;
 
@@ -113,7 +114,14 @@ async function dismissedMessage(supabase: Supabase, ids: number[]): Promise<stri
   );
   if (learned.length === 0) return OUTCOME_MESSAGES.dismissed;
 
-  const accounts = new Set(learned.map((alias) => alias.customer_id));
+  const active = learned.filter(
+    (alias) => !(alias.customer_id === null && alias.stopped_at !== null)
+  );
+  if (active.length === 0) {
+    return 'Closed for review only. The bot already stopped using this word for every Account.';
+  }
+
+  const accounts = new Set(active.map((alias) => alias.customer_id));
   const who = accounts.has(null)
     ? 'every Account'
     : accounts.size === 1
