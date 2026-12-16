@@ -265,3 +265,32 @@ def test_undo_removes_links_to_and_from_the_entry(db):
         scalar(db, "insert into knowledge_links (from_id, to_id, kind) values (%s, %s, %s) returning from_id", from_id, to_id, kind)
     assert as_staff(db, "select undo_save(%s)", undone) == "undone"
     assert as_role(db, "service_role", "select from_id, to_id from knowledge_links") == [(other, kept)]
+
+
+def test_staff_add_an_entry_for_the_curator(db):
+    assert as_staff(db, "select add_staff_entry(%s, %s)", " How can I pay? ", " GCash or cash on delivery. ") == "added"
+    row = as_role(
+        db,
+        "service_role",
+        "select conversation_id, kind, question, answer, answered_by::text, answer_sent_at is not null, curated_at from open_questions",
+    )
+    assert row == [(None, "policy", "How can I pay?", "GCash or cash on delivery.", STAFF_ID, True, None)]
+
+
+@pytest.mark.parametrize("question,answer", [("", "Yes."), ("How can I pay?", "  ")])
+def test_staff_entry_needs_question_and_answer(db, question, answer):
+    with pytest.raises(psycopg.errors.InvalidParameterValue):
+        as_staff(db, "select add_staff_entry(%s, %s)", question, answer)
+
+
+def test_staff_entry_needs_sign_in_and_staff(db):
+    with pytest.raises(psycopg.errors.InsufficientPrivilege, match="sign-in required"):
+        as_role(db, "authenticated", "select add_staff_entry('q', 'a')", staff_id="")
+    for role in ("anon", "service_role"):
+        with pytest.raises(psycopg.errors.InsufficientPrivilege, match="permission denied"):
+            as_role(db, role, "select add_staff_entry('q', 'a')")
+
+
+def test_only_staff_entries_skip_a_conversation(db):
+    with pytest.raises(psycopg.errors.CheckViolation):
+        scalar(db, "insert into open_questions (question, kind, food_safety) values ('q', 'policy', false) returning id")

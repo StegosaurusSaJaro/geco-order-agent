@@ -9,7 +9,13 @@ import { formatWaitingAge } from '@/lib/orders';
 import { getSupabaseConfig, requireUser } from '@/lib/supabase';
 import { cn } from '@/lib/utils';
 import { QuestionForm, QuestionOutcome, type ProductFact, type QuestionKind } from './QuestionForm';
-import { ConfirmButton, RelatedEntries, SavedList, type SavedItem } from './SavedList';
+import {
+  ConfirmButton,
+  RelatedEntries,
+  SavedList,
+  StaffEntryForm,
+  type SavedItem,
+} from './SavedList';
 
 export const dynamic = 'force-dynamic';
 
@@ -406,6 +412,8 @@ export default async function QuestionsPage() {
             </ul>
           )}
         </Card>
+
+        <StaffEntryForm />
 
         <SavedList items={savedItems} />
       </AppShell>

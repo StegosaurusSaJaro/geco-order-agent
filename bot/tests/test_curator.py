@@ -975,3 +975,94 @@ def test_related_entries_linked_from_shown_matches_only(db):
     with db.pool.connection() as conn:
         links = conn.execute("select from_id, to_id, kind from knowledge_links").fetchall()
     assert [dict(link) for link in links] == [{"from_id": new_id, "to_id": shown, "kind": "related_to"}]
+
+
+def add_staff_entry(db, question_text, answer_text, staff_id="00000000-0000-4000-8000-000000000001"):
+    with db.pool.connection() as conn, conn.transaction():
+        conn.execute("set local role authenticated")
+        conn.execute("select set_config('request.jwt.claim.sub', %s, true)", (staff_id,))
+        conn.execute("select add_staff_entry(%s, %s)", (question_text, answer_text))
+    return scalar(db, "select max(id) from open_questions where conversation_id is null")
+
+
+def payment_ai(prompt: str, model: str) -> dict:
+    return {
+        "topic": "payment",
+        "wordings": ["Payment options"],
+        "conflicts_with": [],
+        "one_buyer": False,
+        "food_safety": False,
+    }
+
+
+def test_staff_added_entry_is_curated_and_waits_for_staff(db):
+    qid = add_staff_entry(db, " How can I pay? ", "GCash, Maya or cash on delivery.")
+    app = fake_app()
+
+    assert run(_process_and_wait(app, db, ai_fn=payment_ai)) == 0
+    assert app.bot.calls == []
+    with db.pool.connection() as conn:
+        row = conn.execute(
+            "select title, topic, status, approved_by from knowledge_entries where source = %s",
+            (f"staff_answer:{qid}",),
+        ).fetchone()
+    assert dict(row) == {"title": "How can I pay?", "topic": "payment", "status": "unconfirmed", "approved_by": None}
+    assert run(_process_and_wait(app, db, ai_fn=payment_ai)) == 0
+    assert scalar(db, "select count(*) from knowledge_entries where source = %s", f"staff_answer:{qid}") == 1
+
+
+def test_staff_added_entry_is_screened(db):
+    qid = add_staff_entry(db, "How much is delivery?", "Delivery is ₱150 per drop.")
+
+    assert run(_process_and_wait(fake_app(), db, ai_fn=payment_ai)) == 0
+    assert scalar(db, "select count(*) from knowledge_entries where source = %s", f"staff_answer:{qid}") == 0
+
+
+def test_staff_added_entry_does_not_hold_up_buyer_answers(db):
+    add_staff_entry(db, "How can I pay?", "GCash, Maya or cash on delivery.")
+    _, buyer_qid = insert_answered_question(db, "When is cutoff?", "Orders before 4:00 PM ship next day.")
+    app = fake_app()
+
+    assert run(_process_and_wait(app, db, ai_fn=payment_ai)) == 1
+    assert [call["chat_id"] for call in app.bot.calls] == [CHAT]
+    assert scalar(db, "select answer_sent_at is not null from open_questions where id = %s", buyer_qid)
+
+
+def test_staff_added_entry_retried_after_ai_failure(db):
+    qid = add_staff_entry(db, "How can I pay?", "GCash, Maya or cash on delivery.")
+    app = fake_app()
+
+    async def broken_ai(prompt: str, model: str) -> dict:
+        raise RuntimeError("quota")
+
+    run(_process_and_wait(app, db, ai_fn=broken_ai))
+    assert scalar(db, "select count(*) from knowledge_entries where source = %s", f"staff_answer:{qid}") == 0
+    run(_process_and_wait(app, db, ai_fn=payment_ai))
+    assert scalar(db, "select count(*) from knowledge_entries where source = %s", f"staff_answer:{qid}") == 0
+
+    with db.pool.connection() as conn:
+        conn.execute(
+            "update open_questions set curation_claimed_at = now() - make_interval(secs => %s) where id = %s",
+            (main.STAFF_ENTRY_RETRY_SECONDS + 1, qid),
+        )
+    run(_process_and_wait(app, db, ai_fn=payment_ai))
+    assert scalar(db, "select topic from knowledge_entries where source = %s", f"staff_answer:{qid}") == "payment"
+    assert scalar(db, "select curated_at is not null from open_questions where id = %s", qid)
+
+
+def test_staff_added_entry_kept_when_model_says_one_buyer(db):
+    qid = add_staff_entry(db, "Do you deliver to Jaro?", "Yes, Jaro is in our delivery area.")
+
+    async def one_buyer_ai(prompt: str, model: str) -> dict:
+        return {"topic": "delivery", "wordings": [], "conflicts_with": [], "one_buyer": True, "food_safety": False}
+
+    run(_process_and_wait(fake_app(), db, ai_fn=one_buyer_ai))
+    assert scalar(db, "select status from knowledge_entries where source = %s", f"staff_answer:{qid}") == "unconfirmed"
+
+
+def test_staff_entries_are_never_waiting_to_be_sent(db):
+    add_staff_entry(db, "How can I pay?", "GCash, Maya or cash on delivery.")
+    sample = (Path(__file__).resolve().parents[2] / "supabase/capstone_sample.sql").read_text(encoding="utf-8")
+    with db.pool.connection() as conn:
+        conn.execute(sample)
+    assert scalar(db, "select count(*) from open_questions where answer is not null and answer_sent_at is null") == 0

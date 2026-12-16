@@ -195,6 +195,7 @@ async def curate_answer(
     *,
     model: str = "gemini-3.5-flash-lite",
     ai_fn=None,
+    staff_added: bool = False,
 ) -> int | None:
     if item.get("kind") != "policy":
         return None
@@ -224,9 +225,10 @@ async def curate_answer(
     except asyncio.CancelledError:
         raise
     except Exception:
-        pass
+        if staff_added:
+            raise
     else:
-        if output.one_buyer:
+        if output.one_buyer and not staff_added:
             return None
         ai_wordings = output.wordings
         ai_food_safety = output.food_safety

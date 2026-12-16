@@ -52,6 +52,8 @@ STALE_DRAFT_REPLY = "This draft has changed. Here is the latest one:"
 STALE_EDIT_NOT_SAVED = "Your last change was not saved. Send it again if you still need it."
 REFUSED_EDIT_UNCHANGED = "Your draft is unchanged. To change anything else, send that part again."
 CURATION_SHUTDOWN_TIMEOUT_SECONDS = curator.CURATION_TIMEOUT_SECONDS + 5
+STAFF_ENTRIES_PER_PASS = 5
+STAFF_ENTRY_RETRY_SECONDS = 300
 UNSENT_TIMEOUTS = (httpx.ConnectTimeout, httpx.PoolTimeout)
 
 
@@ -825,9 +827,12 @@ async def _run_curation(
     model: str,
     ai_fn,
     curating_ids: set[int] | None = None,
+    staff_added: bool = False,
 ) -> None:
     try:
-        await curator.curate_answer(db, item, model=model, ai_fn=ai_fn)
+        await curator.curate_answer(db, item, model=model, ai_fn=ai_fn, staff_added=staff_added)
+        if staff_added:
+            db.mark_staff_entry_curated(item["id"])
     except asyncio.CancelledError:
         raise
     except Exception:
@@ -835,6 +840,29 @@ async def _run_curation(
     finally:
         if curating_ids is not None:
             curating_ids.discard(item["id"])
+
+
+def _schedule_curation(
+    app: Application, db: Database, item: dict, *, model: str, ai_fn, staff_added: bool = False
+) -> None:
+    bot_data = getattr(app, "bot_data", None)
+    if isinstance(bot_data, dict):
+        pending = bot_data.setdefault("pending_curations", set())
+        curating_ids = bot_data.setdefault("curating_question_ids", set())
+    else:
+        pending = None
+        curating_ids = None
+    question_id = item["id"]
+    if curating_ids is not None and question_id in curating_ids:
+        return
+    if curating_ids is not None:
+        curating_ids.add(question_id)
+    task = asyncio.create_task(
+        _run_curation(db, item, model=model, ai_fn=ai_fn, curating_ids=curating_ids, staff_added=staff_added)
+    )
+    if pending is not None:
+        pending.add(task)
+        task.add_done_callback(pending.discard)
 
 
 def _may_have_reached_buyer(exc: Exception) -> bool:
@@ -887,24 +915,12 @@ async def process_answers(
             except Exception:
                 log.exception("Failed to save answer message for question %s", item["id"])
             if item.get("kind") == "policy":
-                bot_data = getattr(app, "bot_data", None)
-                if isinstance(bot_data, dict):
-                    pending = bot_data.setdefault("pending_curations", set())
-                    curating_ids = bot_data.setdefault("curating_question_ids", set())
-                else:
-                    pending = None
-                    curating_ids = None
-                question_id = item["id"]
-                if curating_ids is not None and question_id in curating_ids:
-                    continue
-                if curating_ids is not None:
-                    curating_ids.add(question_id)
-                task = asyncio.create_task(
-                    _run_curation(db, item, model=model, ai_fn=ai_fn, curating_ids=curating_ids)
-                )
-                if pending is not None:
-                    pending.add(task)
-                    task.add_done_callback(pending.discard)
+                _schedule_curation(app, db, item, model=model, ai_fn=ai_fn)
+        for _ in range(STAFF_ENTRIES_PER_PASS):
+            item = db.claim_staff_entry(STAFF_ENTRY_RETRY_SECONDS)
+            if item is None:
+                break
+            _schedule_curation(app, db, item, model=model, ai_fn=ai_fn, staff_added=True)
     finally:
         for failed_id in failed:
             db.clear_answer_sent(failed_id)
