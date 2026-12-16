@@ -1,9 +1,11 @@
 import threading
 from decimal import Decimal
 
+import pytest
 from conftest import scalar
 from geco_bot import orders
 from geco_bot.learning import NO_MATCH, resolve_output
+from psycopg import errors
 
 STAFF_ID = "40000000-0000-4000-8000-000000000001"
 CUSTOMER_1 = "10000000-0000-4000-8000-000000000001"
@@ -467,3 +469,90 @@ def test_old_corrections_do_not_count_after_reshare(db):
         )
         is None
     )
+
+
+CUSTOMER_4 = "10000000-0000-4000-8000-000000000004"
+
+
+def _assert_word_accounts_matches(db, word: str) -> None:
+    with db.pool.connection() as conn, conn.transaction():
+        customer_ids = [
+            r["id"]
+            for r in conn.execute("select id::text as id from customers order by id").fetchall()
+        ]
+        conn.execute("set local role authenticated")
+        rows = conn.execute(
+            "select word, customer_id::text as customer_id, sku from public.word_accounts(%s)",
+            ([word],),
+        ).fetchall()
+    from_sql = {r["customer_id"]: r["sku"] for r in rows}
+    assert all(r["word"] == word for r in rows)
+    for cid in customer_ids:
+        assert from_sql.get(cid) == db.known_words(cid).get(word)
+
+
+def test_word_accounts_matches_known_words(db):
+    assert _teach(db, CUSTOMER_1, "d1", SKU_OAT) == "taught"
+    _assert_word_accounts_matches(db, "d1")
+    _swap_order(db, CUSTOMER_1, -4001, [_line(SKU_OAT)], [_line(SKU_ALMOND)])
+    _assert_word_accounts_matches(db, "d1")
+    _swap_order(db, CUSTOMER_1, -4002, [_line(SKU_OAT)], [_line(SKU_SOY)])
+    _assert_word_accounts_matches(db, "d1")
+
+    assert _teach(db, CUSTOMER_1, "d2", SKU_OAT) == "taught"
+    _assert_word_accounts_matches(db, "d2")
+    assert _teach(db, CUSTOMER_2, "d2", SKU_OAT) == "shared"
+    _assert_word_accounts_matches(db, "d2")
+    _swap_order(db, CUSTOMER_1, -4011, [_line(SKU_OAT)], [_line(SKU_ALMOND)])
+    _assert_word_accounts_matches(db, "d2")
+    _swap_order(db, CUSTOMER_1, -4012, [_line(SKU_OAT)], [_line(SKU_SOY)])
+    _assert_word_accounts_matches(db, "d2")
+    _swap_order(db, CUSTOMER_2, -4013, [_line(SKU_OAT)], [_line(SKU_ALMOND)])
+    _assert_word_accounts_matches(db, "d2")
+    _swap_order(db, CUSTOMER_2, -4014, [_line(SKU_OAT)], [_line(SKU_SOY)])
+    _assert_word_accounts_matches(db, "d2")
+
+    assert _teach(db, CUSTOMER_1, "d3", SKU_OAT) == "taught"
+    _assert_word_accounts_matches(db, "d3")
+    assert _teach(db, CUSTOMER_2, "d3", SKU_OAT) == "shared"
+    _assert_word_accounts_matches(db, "d3")
+    _swap_order(db, CUSTOMER_1, -4021, [_line(SKU_OAT)], [_line(SKU_ALMOND)])
+    _assert_word_accounts_matches(db, "d3")
+    _swap_order(db, CUSTOMER_2, -4022, [_line(SKU_OAT)], [_line(SKU_SOY)])
+    _assert_word_accounts_matches(db, "d3")
+
+    assert _teach(db, CUSTOMER_1, "a1", SKU_OAT) == "taught"
+    _assert_word_accounts_matches(db, "a1")
+    assert _teach(db, CUSTOMER_2, "a1", SKU_OAT) == "shared"
+    _assert_word_accounts_matches(db, "a1")
+    _swap_order(db, CUSTOMER_3, -4031, [_line(SKU_OAT)], [_line(SKU_ALMOND)])
+    _assert_word_accounts_matches(db, "a1")
+    _swap_order(db, CUSTOMER_3, -4032, [_line(SKU_OAT)], [_line(SKU_SOY)])
+    _assert_word_accounts_matches(db, "a1")
+    assert _review_approve(db, _insert_word_log(db, CUSTOMER_3, "a1", [SKU_OAT]), SKU_OAT) == "approved"
+    _assert_word_accounts_matches(db, "a1")
+
+    assert _teach(db, CUSTOMER_1, "a2", SKU_OAT) == "taught"
+    _assert_word_accounts_matches(db, "a2")
+    assert _teach(db, CUSTOMER_2, "a2", SKU_OAT) == "shared"
+    _assert_word_accounts_matches(db, "a2")
+    _swap_order(db, CUSTOMER_1, -4041, [_line(SKU_OAT)], [_line(SKU_ALMOND)])
+    _assert_word_accounts_matches(db, "a2")
+    _swap_order(db, CUSTOMER_1, -4042, [_line(SKU_OAT)], [_line(SKU_SOY)])
+    _assert_word_accounts_matches(db, "a2")
+    assert _review_approve(db, _insert_word_log(db, CUSTOMER_4, "a2", [SKU_OAT]), SKU_OAT) == "approved"
+    _assert_word_accounts_matches(db, "a2")
+    assert _teach(db, CUSTOMER_1, "a2", SKU_OAT) == "taught"
+    _assert_word_accounts_matches(db, "a2")
+
+
+def test_word_accounts_grants(db):
+    with db.pool.connection() as conn:
+        with conn.transaction():
+            conn.execute("set local role anon")
+            with pytest.raises(errors.InsufficientPrivilege):
+                conn.execute("select * from public.word_accounts(array['oatie'])")
+
+        with conn.transaction():
+            conn.execute("set local role authenticated")
+            conn.execute("select * from public.word_accounts(array['oatie'])").fetchall()

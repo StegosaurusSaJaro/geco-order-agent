@@ -77,7 +77,12 @@ type LearnedRow = {
   sku: string;
   customer_id: string | null;
   stopped_at: string | null;
-  customers: CustomerJoin | CustomerJoin[] | null;
+};
+
+type WordAccountRow = {
+  word: string;
+  customer_id: string;
+  sku: string;
 };
 
 type PageResult = {
@@ -159,26 +164,45 @@ function askedBy(group: WordLogRow[]): string {
 }
 
 function learnedNote(
+  group: WordLogRow[],
   aliases: LearnedRow[],
-  products: Map<string, ProductRow>
+  used: WordAccountRow[],
+  products: Map<string, ProductRow>,
+  customerNames: Map<string, string>
 ): string | null {
-  if (aliases.length === 0) return null;
+  if (aliases.length === 0 && used.length === 0) return null;
   const shared = aliases.filter((alias) => alias.customer_id === null);
-  if (shared.some((alias) => alias.stopped_at !== null)) {
-    return 'Stopped for every Account after corrections. Approve it to share it again.';
+  const sharedStopped = shared.some((alias) => alias.stopped_at !== null);
+  if (used.length === 0) {
+    return sharedStopped
+      ? 'Stopped for every Account after corrections. Approve it to share it again.'
+      : 'The bot stopped using this word after corrections.';
   }
-  const relevant = shared.length > 0 ? shared : aliases;
+  const sharedActive = shared.some((alias) => alias.stopped_at === null);
+  const usedIds = new Set(used.map((row) => row.customer_id));
   const names = [
-    ...new Set(relevant.map((alias) => products.get(alias.sku)?.name ?? alias.sku)),
+    ...new Set(
+      (sharedActive ? shared : used).map((row) => products.get(row.sku)?.name ?? row.sku)
+    ),
   ].join(', ');
-  const accounts = new Set(relevant.map((alias) => alias.customer_id)).size;
-  const who =
-    shared.length > 0
-      ? 'every Account'
-      : accounts === 1
-        ? (one(relevant[0].customers)?.name ?? '1 Account')
-        : `${accounts} Accounts`;
-  return `Already learned for ${who} as ${names}.`;
+  const who = sharedActive
+    ? 'every Account'
+    : usedIds.size === 1
+      ? (customerNames.get(used[0].customer_id) ?? '1 Account')
+      : `${usedIds.size} Accounts`;
+  let note = `Already learned for ${who} as ${names}.`;
+  if (!sharedActive && sharedStopped) {
+    note += ' Stopped as a shared word after corrections.';
+  }
+  const askingIds = new Set(group.map((row) => row.customer_id));
+  if (askingIds.size === 1 && !usedIds.has(group[0].customer_id)) {
+    const askingName =
+      one(group[0].customers)?.name ??
+      customerNames.get(group[0].customer_id) ??
+      '1 Account';
+    note += ` Stopped for ${askingName} after corrections.`;
+  }
+  return note;
 }
 
 export default async function WordsPage() {
@@ -214,53 +238,91 @@ export default async function WordsPage() {
   const checkedWords = [
     ...new Set([...unresolvedRows, ...rejectedRows].map((row) => normalizedWord(row.word))),
   ];
-  const learnedResults = await Promise.all(
-    Array.from(
-      { length: Math.ceil(checkedWords.length / WORD_CHUNK_SIZE) },
-      (_, chunk) =>
-        readAll<LearnedRow>(() =>
-          supabase
-            .from('learned_aliases')
-            .select('word, sku, customer_id, stopped_at, customers(name)', { count: 'exact' })
-            .in(
-              'word',
-              checkedWords.slice(
-                chunk * WORD_CHUNK_SIZE,
-                (chunk + 1) * WORD_CHUNK_SIZE
+  const [learnedResults, wordAccountResults] = await Promise.all([
+    Promise.all(
+      Array.from(
+        { length: Math.ceil(checkedWords.length / WORD_CHUNK_SIZE) },
+        (_, chunk) =>
+          readAll<LearnedRow>(() =>
+            supabase
+              .from('learned_aliases')
+              .select('word, sku, customer_id, stopped_at', { count: 'exact' })
+              .in(
+                'word',
+                checkedWords.slice(
+                  chunk * WORD_CHUNK_SIZE,
+                  (chunk + 1) * WORD_CHUNK_SIZE
+                )
               )
+              .order('id', { ascending: true })
+          )
+      )
+    ),
+    Promise.all(
+      Array.from(
+        { length: Math.ceil(checkedWords.length / WORD_CHUNK_SIZE) },
+        (_, chunk) =>
+          readAll<WordAccountRow>(() =>
+            supabase.rpc(
+              'word_accounts',
+              {
+                p_words: checkedWords.slice(
+                  chunk * WORD_CHUNK_SIZE,
+                  (chunk + 1) * WORD_CHUNK_SIZE
+                ),
+              },
+              { count: 'exact' }
             )
-            .order('id', { ascending: true })
-        )
-    )
-  );
+          )
+      )
+    ),
+  ]);
   const learnedRows = learnedResults.flatMap((result) => result.rows);
+  const wordAccountRows = wordAccountResults.flatMap((result) => result.rows);
+  const accountIds = [...new Set(wordAccountRows.map((row) => row.customer_id))];
   const skus = [
     ...new Set([
       ...[...unresolvedRows, ...recentRows].flatMap((row) =>
         row.chosen_sku ? [row.chosen_sku, ...row.offered_skus] : row.offered_skus
       ),
       ...learnedRows.map((alias) => alias.sku),
+      ...wordAccountRows.map((row) => row.sku),
     ]),
   ];
-  const productsRes = await supabase
-    .from('products')
-    .select('sku, name, active')
-    .in('sku', skus);
+  const [productsRes, customersRes] = await Promise.all([
+    supabase.from('products').select('sku, name, active').in('sku', skus),
+    accountIds.length > 0
+      ? supabase.from('customers').select('id, name').in('id', accountIds)
+      : Promise.resolve({ data: [], error: null }),
+  ]);
 
   const queryError =
     unresolvedRes.error ??
     recentRes.error ??
     learnedResults.find((result) => result.error)?.error ??
-    productsRes.error;
+    wordAccountResults.find((result) => result.error)?.error ??
+    productsRes.error ??
+    customersRes.error;
   const products = new Map(
     ((productsRes.data ?? []) as unknown as ProductRow[]).map((row) => [row.sku, row])
   );
+  const customerNames = new Map(
+    ((customersRes.data ?? []) as unknown as { id: string; name: string }[]).map((row) => [
+      row.id,
+      row.name,
+    ])
+  );
   const unresolved = groupRows(unresolvedRows, wordKey).sort((a, b) => b.length - a.length);
-  const learnedNoteFor = (word: string) =>
-    learnedNote(
-      learnedRows.filter((alias) => normalizedWord(alias.word) === normalizedWord(word)),
-      products
+  const learnedNoteFor = (group: WordLogRow[]) => {
+    const key = normalizedWord(group[0].word);
+    return learnedNote(
+      group,
+      learnedRows.filter((alias) => normalizedWord(alias.word) === key),
+      wordAccountRows.filter((row) => normalizedWord(row.word) === key),
+      products,
+      customerNames
     );
+  };
 
   return (
     <>
@@ -314,7 +376,7 @@ export default async function WordsPage() {
                   .map(({ sku, name }) => ({ sku, name }));
                 const canApprove = kind === 'did_you_mean' && options.length > 0;
                 const names = options.map((product) => product.name).join(', ');
-                const learned = learnedNoteFor(word);
+                const learned = learnedNoteFor(group);
 
                 return (
                   <li
@@ -410,7 +472,7 @@ export default async function WordsPage() {
                   const outcome = isApproved
                     ? 'Approved'
                     : PAST_DISMISS_LABELS[row.question_kind];
-                  const learned = isApproved ? null : learnedNoteFor(row.word);
+                  const learned = isApproved ? null : learnedNoteFor([row]);
 
                   return (
                     <TableRow key={row.id} className="hover:bg-sidebar/70">

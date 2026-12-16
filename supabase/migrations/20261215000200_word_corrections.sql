@@ -318,3 +318,57 @@ $$;
 
 revoke all on function public.review_word(bigint, text, text) from public, anon, service_role;
 grant execute on function public.review_word(bigint, text, text) to authenticated;
+
+create or replace function public.known_words_for(p_customer_id uuid)
+returns table (word text, sku text)
+language sql
+stable
+security invoker
+set search_path = public
+as $$
+  select distinct on (lower(btrim(la.word)))
+    lower(btrim(la.word)) as word,
+    la.sku
+  from public.learned_aliases la
+  join public.products p on p.sku = la.sku
+  where p.active
+    and (la.customer_id = p_customer_id or (la.customer_id is null and la.stopped_at is null))
+    and (
+      select count(distinct wc.order_id)
+      from public.word_corrections wc
+      where wc.word = lower(btrim(la.word))
+        and wc.customer_id = p_customer_id
+        and wc.created_at > coalesce(
+          (
+            select own.taught_at
+            from public.learned_aliases own
+            where lower(btrim(own.word)) = lower(btrim(la.word))
+              and own.customer_id = p_customer_id
+          ),
+          la.taught_at
+        )
+    ) < 2
+  order by lower(btrim(la.word)), (la.customer_id is null) asc, la.created_at desc, la.id desc;
+$$;
+
+revoke all on function public.known_words_for(uuid) from public, anon, authenticated;
+grant execute on function public.known_words_for(uuid) to service_role, authenticated;
+
+create or replace function public.word_accounts(p_words text[])
+returns table (word text, customer_id uuid, sku text)
+language sql
+stable
+security invoker
+set search_path = public
+as $$
+  select kw.word, c.id as customer_id, kw.sku
+  from public.customers c
+  cross join lateral public.known_words_for(c.id) kw
+  where kw.word = any(
+    select lower(btrim(w))
+    from unnest(coalesce(p_words, '{}'::text[])) as w
+  );
+$$;
+
+revoke all on function public.word_accounts(text[]) from public, anon;
+grant execute on function public.word_accounts(text[]) to authenticated, service_role;

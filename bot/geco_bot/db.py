@@ -231,28 +231,8 @@ class Database:
     def known_words(self, customer_id: str) -> dict[str, str]:
         with self.pool.connection() as conn:
             rows = conn.execute(
-                "select la.word, la.sku"
-                " from learned_aliases la"
-                " join products p on p.sku = la.sku"
-                " where p.active"
-                " and (la.customer_id = %s or (la.customer_id is null and la.stopped_at is null))"
-                " and ("
-                "     select count(distinct wc.order_id)"
-                "     from word_corrections wc"
-                "     where wc.word = lower(btrim(la.word))"
-                "       and wc.customer_id = %s"
-                "       and wc.created_at > coalesce("
-                "           ("
-                "               select own.taught_at"
-                "               from learned_aliases own"
-                "               where lower(btrim(own.word)) = lower(btrim(la.word))"
-                "                 and own.customer_id = %s"
-                "           ),"
-                "           la.taught_at"
-                "       )"
-                " ) < %s"
-                " order by (la.customer_id is null) desc, la.created_at, la.id",
-                (customer_id, customer_id, customer_id, UC31_STOP_ORDERS),
+                "select word, sku from public.known_words_for(%s)",
+                (customer_id,),
             ).fetchall()
         return {normalize_word(r["word"]): r["sku"] for r in rows}
 

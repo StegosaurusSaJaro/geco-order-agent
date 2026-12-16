@@ -25,10 +25,10 @@ type CheckedWordRow = {
   chosen_sku: string | null;
 };
 
-type LearnedAccountRow = {
+type WordAccountRow = {
   word: string;
-  customer_id: string | null;
-  stopped_at: string | null;
+  customer_id: string;
+  sku: string;
 };
 
 const ID_CHUNK_SIZE = 100;
@@ -103,26 +103,36 @@ async function dismissedMessage(supabase: Supabase, ids: number[]): Promise<stri
   if (!rows) return unchecked;
 
   const words = [...new Set(rows.map((row) => wordKey(row.word)))];
-  const { data, error } = await supabase
-    .from('learned_aliases')
-    .select('word, customer_id, stopped_at')
-    .in('word', words);
-  if (error) return unchecked;
+  const [aliasesRes, accountsRes] = await Promise.all([
+    supabase
+      .from('learned_aliases')
+      .select('word, customer_id, stopped_at')
+      .in('word', words),
+    supabase.rpc('word_accounts', { p_words: words }),
+  ]);
+  if (aliasesRes.error || accountsRes.error) return unchecked;
 
-  const learned = ((data ?? []) as unknown as LearnedAccountRow[]).filter((alias) =>
-    words.includes(wordKey(alias.word))
+  const learned = ((aliasesRes.data ?? []) as unknown as {
+    word: string;
+    customer_id: string | null;
+    stopped_at: string | null;
+  }[]).filter((alias) => words.includes(wordKey(alias.word)));
+  const accountRows = ((accountsRes.data ?? []) as unknown as WordAccountRow[]).filter(
+    (row) => words.includes(wordKey(row.word))
   );
-  if (learned.length === 0) return OUTCOME_MESSAGES.dismissed;
-
-  const active = learned.filter(
-    (alias) => !(alias.customer_id === null && alias.stopped_at !== null)
-  );
-  if (active.length === 0) {
-    return 'Closed for review only. The bot already stopped using this word for every Account.';
+  if (learned.length === 0 && accountRows.length === 0) {
+    return OUTCOME_MESSAGES.dismissed;
   }
 
-  const accounts = new Set(active.map((alias) => alias.customer_id));
-  const who = accounts.has(null)
+  const accounts = new Set(accountRows.map((row) => row.customer_id));
+  if (accounts.size === 0) {
+    return 'Closed for review only. The bot is not using this word for any Account.';
+  }
+
+  const sharedActive = learned.some(
+    (alias) => alias.customer_id === null && alias.stopped_at === null
+  );
+  const who = sharedActive
     ? 'every Account'
     : accounts.size === 1
       ? '1 Account'
