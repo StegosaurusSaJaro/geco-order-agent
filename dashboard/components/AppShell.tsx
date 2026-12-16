@@ -68,8 +68,8 @@ const SECTIONS: Section[] = [
     label: 'Inbox',
     icon: Inbox,
     pages: [
-      { key: 'questions', label: 'Questions', href: '/questions', hidden: true },
-      { key: 'words', label: 'Words', href: '/words', hidden: true },
+      { key: 'questions', label: 'Questions', href: '/questions' },
+      { key: 'words', label: 'Words', href: '/words' },
       { key: 'flagged', label: 'Flagged', href: '/flagged' },
       { key: 'signups', label: 'Sign-ups', href: '/signups' },
     ],
@@ -85,8 +85,8 @@ const SECTIONS: Section[] = [
     label: 'Team',
     icon: Users,
     pages: [
-      { key: 'team', label: 'Chat', href: '/team', hidden: true },
-      { key: 'activity', label: 'Activity', href: '/activity', hidden: true },
+      { key: 'team', label: 'Chat', href: '/team' },
+      { key: 'activity', label: 'Activity', href: '/activity' },
     ],
   },
   {
@@ -100,7 +100,7 @@ const SECTIONS: Section[] = [
         href: '/supplier-orders',
         hidden: true,
       },
-      { key: 'offers', label: 'Offers', href: '/offers', hidden: true },
+      { key: 'offers', label: 'Offers', href: '/offers' },
     ],
   },
   {
