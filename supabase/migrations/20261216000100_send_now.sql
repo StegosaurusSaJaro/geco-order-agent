@@ -42,7 +42,7 @@ begin
   select id into v_id from public.send_now_requests where customer_id = p_customer_id and status in ('preparing', 'ready', 'confirmed', 'sending') limit 1;
   if found then return v_id; end if;
 
-  select id into v_id from public.send_now_requests where customer_id = p_customer_id and status = 'sent' and sent_at > now() - interval '5 minutes' order by sent_at desc, id desc limit 1;
+  select id into v_id from public.send_now_requests where customer_id = p_customer_id and (status = 'sent' or (status = 'failed' and follow_up_id is not null)) and coalesce(sent_at, confirmed_at, created_at) > now() - interval '5 minutes' order by coalesce(sent_at, confirmed_at, created_at) desc, id desc limit 1;
   if found then return v_id; end if;
 
   insert into public.send_now_requests (customer_id, requested_by, status) values (p_customer_id, v_staff_id, 'preparing')

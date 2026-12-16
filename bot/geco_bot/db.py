@@ -1187,12 +1187,29 @@ class Database:
     def list_preparing_send_now(self) -> list[dict]:
         with self.pool.connection() as conn:
             return conn.execute(
-                "select r.id, r.customer_id::text, c.follow_ups_stopped_at, c.tier_id,"
+                "select r.id, r.customer_id::text, c.follow_ups_stopped_at, c.tier_id, c.telegram_user_id,"
                 " conv.id::text as conversation_id, conv.telegram_chat_id"
                 " from send_now_requests r join customers c on c.id = r.customer_id"
                 + self._SEND_NOW_CONV
                 + " where r.status = 'preparing' order by r.created_at, r.id",
             ).fetchall()
+
+    def expire_stale_send_now(self, expire_minutes: int) -> None:
+        with self.pool.connection() as conn:
+            conn.execute(
+                "update send_now_requests set status = 'refused', refusal = %s"
+                " where (status = 'ready' and coalesce(prepared_at, created_at) < now() - make_interval(mins => %s))"
+                " or (status = 'confirmed' and coalesce(confirmed_at, prepared_at, created_at) < now() - make_interval(mins => %s))",
+                ("This preview expired. Tap Send follow-up now again.", expire_minutes, expire_minutes),
+            )
+
+    def release_stuck_sending_send_now(self, stuck_minutes: int) -> None:
+        with self.pool.connection() as conn:
+            conn.execute(
+                "update send_now_requests set status = 'failed', refusal = %s"
+                " where status = 'sending' and coalesce(confirmed_at, created_at) < now() - make_interval(mins => %s)",
+                ("The bot stopped while sending. Check the chat before sending again.", stuck_minutes),
+            )
 
     def mark_send_now_ready(self, req_id: int, kind: str, offer_id: int | None, text: str) -> None:
         with self.pool.connection() as conn:
@@ -1218,7 +1235,8 @@ class Database:
                 " order by r2.confirmed_at, r2.id limit 1 for update of r2 skip locked)"
                 " and c.id = r.customer_id"
                 " returning r.id, r.customer_id::text, r.kind, r.offer_id, r.text,"
-                " c.tier_id, c.follow_ups_stopped_at, conv.id::text as conversation_id, conv.telegram_chat_id",
+                " c.tier_id, c.follow_ups_stopped_at, c.telegram_user_id,"
+                " conv.id::text as conversation_id, conv.telegram_chat_id",
             ).fetchone()
 
     def insert_sent_follow_up(self, customer_id: str, offer_id: int | None, kind: str, now: datetime | None = None) -> int:
@@ -1234,12 +1252,18 @@ class Database:
         with self.pool.connection() as conn:
             conn.execute("update send_now_requests set status = 'sent', follow_up_id = %s, sent_at = now() where id = %s", (follow_up_id, req_id))
 
-    def mark_send_now_failed(self, req_id: int, follow_up_id: int | None, refusal: str) -> None:
+    def mark_send_now_failed(
+        self, req_id: int, follow_up_id: int | None, refusal: str, delete_follow_up: bool = True
+    ) -> None:
         with self.pool.connection() as conn:
             with conn.transaction():
-                if follow_up_id is not None:
+                if delete_follow_up and follow_up_id is not None:
                     conn.execute("delete from follow_ups where id = %s", (follow_up_id,))
-                conn.execute("update send_now_requests set status = 'failed', refusal = %s, follow_up_id = null where id = %s", (refusal, req_id))
+                kept_id = None if delete_follow_up else follow_up_id
+                conn.execute(
+                    "update send_now_requests set status = 'failed', refusal = %s, follow_up_id = %s where id = %s",
+                    (refusal, kept_id, req_id),
+                )
 
 class StockShort(Exception):
     pass

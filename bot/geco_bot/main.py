@@ -19,7 +19,7 @@ from telegram import (
     ReplyKeyboardRemove,
     Update,
 )
-from telegram.error import TelegramError
+from telegram.error import BadRequest, Forbidden, TelegramError
 from telegram.ext import Application, CallbackQueryHandler, ContextTypes, MessageHandler, filters
 
 from geco_bot import answers, curator, followups, learning, onboarding, orders
@@ -955,25 +955,77 @@ async def process_follow_ups(app: Application, db: Database, now_settings=None, 
     return sent
 
 
+SEND_NOW_STUCK_MINUTES = 10
+SEND_NOW_EXPIRE_MINUTES = 15
+
+
+def _send_now_offer_problem(
+    buyer: team_calc.BuyerRecord,
+    offer: team_calc.OfferRule,
+    product: team_calc.ProductStock | None,
+    tier_price: Decimal | None,
+    events: list[team_calc.EventWindow] | tuple[team_calc.EventWindow, ...],
+    as_of,
+    resolved_now: datetime,
+) -> str | None:
+    if not offer.active:
+        return "offer is inactive"
+    if offer.starts_at > resolved_now or offer.ends_at < resolved_now:
+        return "offer is not valid now"
+    if offer.sku not in buyer.bought_skus:
+        return "buyer does not buy this product"
+    if buyer.completed_orders < offer.min_completed_orders:
+        return "buyer has too few completed orders"
+    if product is None or product.cost is None or tier_price is None:
+        return "missing product cost or tier price"
+    floor = team_calc.price_floor(product.cost)
+    discounted = team_calc.discounted_price(tier_price, offer.discount_pct)
+    if discounted < floor:
+        return "price would be below cost plus 5%"
+    exp = team_calc.expected_sales(product, events, as_of)
+    if product.stock_qty + product.on_the_way_qty < exp and (
+        product.supplier_days is None or product.supplier_days > team_calc.DAYS_IN_WEEK
+    ):
+        return "product will run out before new stock arrives"
+    return None
+
+
+def _send_now_refusal(item: dict) -> str | None:
+    if item["follow_ups_stopped_at"] is not None:
+        return "This Buyer tapped Stop. The bot won't message them."
+    if item.get("telegram_user_id") is None or not item.get("telegram_chat_id") or item["telegram_chat_id"] <= 0:
+        return "This Buyer has no chat the bot can reach yet."
+    return None
+
+
+def _start_send_now_pass(db: Database) -> None:
+    db.expire_stale_send_now(SEND_NOW_EXPIRE_MINUTES)
+    db.release_stuck_sending_send_now(SEND_NOW_STUCK_MINUTES)
+
+
 def _render_send_now_message(
-    db: Database, customer_id: str, tz_name: str, now: datetime | None
+    db: Database,
+    inputs: team_store.TeamInputs,
+    customer_id: str,
+    tz_name: str,
+    now: datetime | None,
 ) -> tuple[str, int | None, str]:
     resolved_now = now or datetime.now(ZoneInfo(tz_name))
     as_of = resolved_now.astimezone(ZoneInfo(tz_name)).date()
-    inputs = team_store.load_team_inputs(db, as_of)
     buyer = next((b for b in inputs.buyers if b.customer_id == customer_id), None)
     if buyer is not None:
         products_by_sku = {p.sku: p for p in inputs.products}
         passing = [
             o
             for o in inputs.offers
-            if team_calc.offer_problem(
+            if _send_now_offer_problem(
                 buyer,
                 o,
                 products_by_sku.get(o.sku),
                 inputs.tier_prices.get((buyer.tier_id, o.sku)),
                 inputs.events,
                 as_of,
+                resolved_now,
             )
             is None
         ]
@@ -991,46 +1043,91 @@ async def process_send_now(
 ) -> int:
     sent = 0
     tz_name = now_settings.business_timezone if now_settings is not None else Settings.business_timezone
-    for item in db.list_preparing_send_now():
-        if item["follow_ups_stopped_at"] is not None:
-            db.mark_send_now_refused(item["id"], "This Buyer tapped Stop. The bot won't message them.")
-        elif not item.get("telegram_chat_id") or item["telegram_chat_id"] <= 0:
-            db.mark_send_now_refused(item["id"], "This Buyer has no chat the bot can reach yet.")
-        else:
-            kind, offer_id, text = _render_send_now_message(db, item["customer_id"], tz_name, now)
-            db.mark_send_now_ready(item["id"], kind, offer_id, text)
-    while (item := db.claim_confirmed_send_now()) is not None:
-        if item["follow_ups_stopped_at"] is not None:
-            db.mark_send_now_refused(item["id"], "This Buyer tapped Stop. The bot won't message them.")
+    resolved_now = now or datetime.now(ZoneInfo(tz_name))
+    as_of = resolved_now.astimezone(ZoneInfo(tz_name)).date()
+    inputs: team_store.TeamInputs | None = None
+
+    await asyncio.to_thread(_start_send_now_pass, db)
+    preparing = await asyncio.to_thread(db.list_preparing_send_now)
+    for item in preparing:
+        refusal = _send_now_refusal(item)
+        if refusal is not None:
+            await asyncio.to_thread(db.mark_send_now_refused, item["id"], refusal)
             continue
-        if not item.get("telegram_chat_id") or item["telegram_chat_id"] <= 0:
-            db.mark_send_now_refused(item["id"], "This Buyer has no chat the bot can reach yet.")
-            continue
-        kind, offer_id, rendered = _render_send_now_message(db, item["customer_id"], tz_name, now)
-        if rendered != item["text"]:
-            db.mark_send_now_refused(item["id"], "The offer changed. Open the preview again.")
-            continue
-        follow_up_id = db.insert_sent_follow_up(item["customer_id"], item["offer_id"], item["kind"], now=now)
+        if inputs is None:
+            inputs = await asyncio.to_thread(team_store.load_team_inputs, db, as_of)
+        kind, offer_id, text = await asyncio.to_thread(
+            _render_send_now_message, db, inputs, item["customer_id"], tz_name, now
+        )
+        await asyncio.to_thread(db.mark_send_now_ready, item["id"], kind, offer_id, text)
+
+    while (item := await asyncio.to_thread(db.claim_confirmed_send_now)) is not None:
+        follow_up_id: int | None = None
+        send_attempted = False
         try:
-            await app.bot.send_message(
-                chat_id=item["telegram_chat_id"],
-                text=item["text"],
-                reply_markup=followups.stop_markup(follow_up_id),
+            refusal = _send_now_refusal(item)
+            if refusal is not None:
+                await asyncio.to_thread(db.mark_send_now_refused, item["id"], refusal)
+                continue
+            if inputs is None:
+                inputs = await asyncio.to_thread(team_store.load_team_inputs, db, as_of)
+            kind, offer_id, rendered = await asyncio.to_thread(
+                _render_send_now_message, db, inputs, item["customer_id"], tz_name, now
             )
+            if rendered != item["text"]:
+                await asyncio.to_thread(
+                    db.mark_send_now_refused, item["id"], "The offer changed. Open the preview again."
+                )
+                continue
+            follow_up_id = await asyncio.to_thread(
+                db.insert_sent_follow_up, item["customer_id"], item["offer_id"], item["kind"], now=now
+            )
+            send_attempted = True
+            try:
+                await app.bot.send_message(
+                    chat_id=item["telegram_chat_id"],
+                    text=item["text"],
+                    reply_markup=followups.stop_markup(follow_up_id),
+                )
+            except (BadRequest, Forbidden):
+                log.exception("Telegram rejected send-now %s", item["id"])
+                await asyncio.to_thread(
+                    db.mark_send_now_failed,
+                    item["id"],
+                    follow_up_id,
+                    "Telegram did not accept the message.",
+                    delete_follow_up=True,
+                )
+                continue
+            if item.get("conversation_id"):
+                try:
+                    await asyncio.to_thread(
+                        db.save_message, item["conversation_id"], "out", "bot", "text", item["text"]
+                    )
+                except Exception:
+                    log.exception("Failed to save send-now message for %s", item["id"])
+            await asyncio.to_thread(db.mark_send_now_sent, item["id"], follow_up_id)
+            sent += 1
         except asyncio.CancelledError:
-            db.mark_send_now_failed(item["id"], follow_up_id, "Telegram did not accept the message.")
+            await asyncio.to_thread(
+                db.mark_send_now_failed,
+                item["id"],
+                follow_up_id,
+                "Telegram did not confirm the message. Check the chat before sending again.",
+                delete_follow_up=not send_attempted,
+            )
             raise
         except Exception:
             log.exception("Failed to send send-now %s", item["id"])
-            db.mark_send_now_failed(item["id"], follow_up_id, "Telegram did not accept the message.")
-            continue
-        if item.get("conversation_id"):
-            try:
-                db.save_message(item["conversation_id"], "out", "bot", "text", item["text"])
-            except Exception:
-                log.exception("Failed to save send-now message for %s", item["id"])
-        db.mark_send_now_sent(item["id"], follow_up_id)
-        sent += 1
+            await asyncio.to_thread(
+                db.mark_send_now_failed,
+                item["id"],
+                follow_up_id,
+                "Telegram did not confirm the message. Check the chat before sending again."
+                if send_attempted
+                else "Telegram did not accept the message.",
+                delete_follow_up=not send_attempted,
+            )
     return sent
 
 
