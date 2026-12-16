@@ -6,7 +6,9 @@ import { getSupabaseConfig, requireUser } from '@/lib/supabase';
 import { ChatBox } from './ChatBox';
 import { ChatThread, type GoalRow } from './ChatThread';
 import type { JobRow } from './JobList';
+import { SuggestedQuestions } from './SuggestedQuestions';
 import type { SupplierOrderView } from './SupplierOrderCard';
+import { TeamPanel, type AgentActionRow } from './TeamPanel';
 
 type SupplierOrderRow = {
   id: number;
@@ -36,16 +38,46 @@ function toFiniteOrNull(value: unknown): number | null {
   return Number.isFinite(num) ? num : null;
 }
 
+const TURN_PAGE_SIZE = 30;
+const GOAL_COLUMNS =
+  'id, kind, staff_text, suggested_question, picked_items, reply, reply_view, goal_id, created_at, picked_up_at, answered_at, finished_at';
+
+function fetchLatestAgentAction(
+  supabase: Awaited<ReturnType<typeof requireUser>>['supabase'],
+  agents: string[],
+) {
+  const base = supabase
+    .from('agent_actions')
+    .select('id, agent, action, reason, result, created_at');
+  const filtered = agents.length === 1 ? base.eq('agent', agents[0]) : base.in('agent', agents);
+  return filtered
+    .order('created_at', { ascending: false })
+    .order('id', { ascending: false })
+    .limit(1);
+}
+
 export const dynamic = 'force-dynamic';
 
-export default async function TeamPage() {
+type TeamPageProps = {
+  searchParams?: Promise<{ turns?: string }>;
+};
+
+export default async function TeamPage({ searchParams }: TeamPageProps) {
   const { supabase, user } = await requireUser();
-  const [goalsRes, jobsRes, ordersRes, linesRes, productsRes] = await Promise.all([
+  const resolvedParams = searchParams ? await searchParams : {};
+  const parsedTurns = Number(resolvedParams.turns);
+  const turnLimit = Number.isFinite(parsedTurns) && parsedTurns >= TURN_PAGE_SIZE
+    ? Math.floor(parsedTurns)
+    : TURN_PAGE_SIZE;
+
+  const [goalsRes, jobsRes, ordersRes, linesRes, productsRes, restockActionRes, followUpActionRes, curatorActionRes, settingsRes] = await Promise.all([
     supabase
       .from('goals')
-      .select('id, kind, staff_text, suggested_question, picked_items, reply, reply_view, goal_id, created_at, picked_up_at, answered_at, finished_at')
-      .order('created_at', { ascending: true })
-      .order('id', { ascending: true }),
+      .select(GOAL_COLUMNS)
+      .is('goal_id', null)
+      .order('created_at', { ascending: false })
+      .order('id', { ascending: false })
+      .limit(turnLimit + 1),
     supabase
       .from('jobs')
       .select('id, goal_id, agent, task, reason, waits_for, status, result')
@@ -62,10 +94,46 @@ export default async function TeamPage() {
       .from('products')
       .select('sku, name, cost')
       .order('sku', { ascending: true }),
+    fetchLatestAgentAction(supabase, ['restock']),
+    fetchLatestAgentAction(supabase, ['follow_up']),
+    fetchLatestAgentAction(supabase, ['curator', 'learning_curator']),
+    supabase
+      .from('team_settings')
+      .select('agents_paused')
+      .limit(1),
   ]);
 
-  const goals = (goalsRes.data ?? []) as GoalRow[];
+  const rawTopGoals = ((goalsRes.data ?? []) as GoalRow[]).filter((goal) => goal.goal_id === null);
+  const hasOlder = rawTopGoals.length > turnLimit;
+  const topGoals = hasOlder ? rawTopGoals.slice(0, turnLimit) : rawTopGoals;
+  const topGoalIds = topGoals.map((goal) => goal.id);
+  const childGoalsRes = topGoalIds.length > 0
+    ? await supabase
+        .from('goals')
+        .select(GOAL_COLUMNS)
+        .in('goal_id', topGoalIds)
+        .order('created_at', { ascending: true })
+        .order('id', { ascending: true })
+    : { data: [] as GoalRow[], error: null };
+  const topGoalIdSet = new Set(topGoalIds);
+  const childGoals = ((childGoalsRes.data ?? []) as GoalRow[]).filter(
+    (goal) => goal.goal_id !== null && topGoalIdSet.has(goal.goal_id),
+  );
+  const goals = [...topGoals, ...childGoals].sort((a, b) => {
+    if (a.created_at !== b.created_at) return a.created_at < b.created_at ? -1 : 1;
+    return a.id - b.id;
+  });
+  const olderHref = `/team?turns=${turnLimit + TURN_PAGE_SIZE}`;
   const jobs = (jobsRes.data ?? []) as JobRow[];
+  const orders = (ordersRes.data ?? []) as SupplierOrderRow[];
+  const agentActions = [
+    ...((restockActionRes.data ?? []) as AgentActionRow[]),
+    ...((followUpActionRes.data ?? []) as AgentActionRow[]),
+    ...((curatorActionRes.data ?? []) as AgentActionRow[]),
+  ];
+  const agentsPaused = Boolean((settingsRes.data as Array<{ agents_paused?: boolean }> | null)?.[0]?.agents_paused);
+  const hasWaitingSupplierOrder = orders.some((order) => order.status === 'waiting');
+  const hasUnfinishedJobs = jobs.some((job) => job.status === 'queued' || job.status === 'running');
   const jobsByGoal: Record<number, JobRow[]> = {};
   const jobById = new Map<number, JobRow>();
   for (const job of jobs) {
@@ -111,7 +179,17 @@ export default async function TeamPage() {
   }
 
   const queryError =
-    goalsRes.error?.message ?? jobsRes.error?.message ?? ordersRes.error?.message ?? linesRes.error?.message ?? productsRes.error?.message ?? null;
+    goalsRes.error?.message ??
+    childGoalsRes.error?.message ??
+    jobsRes.error?.message ??
+    ordersRes.error?.message ??
+    linesRes.error?.message ??
+    productsRes.error?.message ??
+    restockActionRes.error?.message ??
+    followUpActionRes.error?.message ??
+    curatorActionRes.error?.message ??
+    settingsRes.error?.message ??
+    null;
 
   return (
     <AppShell email={user.email} active="team" breadcrumb={[{ label: 'Team' }]}>
@@ -123,6 +201,7 @@ export default async function TeamPage() {
           { table: 'jobs', event: '*' },
           { table: 'supplier_orders', event: '*' },
           { table: 'agent_actions', event: '*' },
+          { table: 'team_settings', event: '*' },
         ]}
       />
       <div className="mb-4">
@@ -137,9 +216,27 @@ export default async function TeamPage() {
           <AlertDescription>{queryError}</AlertDescription>
         </Alert>
       )}
-      <div className="flex min-h-[420px] h-[calc(100dvh-13rem)] flex-col overflow-hidden rounded-xl border border-border bg-card">
-        <ChatThread goals={goals} jobsByGoal={jobsByGoal} ordersByGoal={ordersByGoal} />
-        <ChatBox />
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,1fr)_248px] lg:items-start">
+        <div className="flex min-h-[420px] h-[calc(100dvh-13rem)] min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-card">
+          <ChatThread
+            goals={goals}
+            jobsByGoal={jobsByGoal}
+            ordersByGoal={ordersByGoal}
+            hasOlder={hasOlder}
+            olderHref={olderHref}
+          />
+          <SuggestedQuestions
+            hasWaitingSupplierOrder={hasWaitingSupplierOrder}
+            hasUnfinishedJobs={hasUnfinishedJobs}
+          />
+          <ChatBox />
+        </div>
+        <TeamPanel
+          jobs={jobs}
+          agentActions={agentActions}
+          hasWaitingSupplierOrder={hasWaitingSupplierOrder}
+          agentsPaused={agentsPaused}
+        />
       </div>
     </AppShell>
   );
