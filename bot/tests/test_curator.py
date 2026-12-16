@@ -1,5 +1,7 @@
 import asyncio
 from datetime import datetime, timedelta
+from pathlib import Path
+import re
 import time
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -326,6 +328,10 @@ def test_conflict_saved_unconfirmed(db):
     sent = run(_process_and_wait(fake_app(), db, ai_fn=conflict_ai))
     assert sent == 1
     assert scalar(db, "select status from knowledge_entries where source = %s", f"staff_answer:{qid}") == "unconfirmed"
+    new_id = scalar(db, "select id from knowledge_entries where source = %s", f"staff_answer:{qid}")
+    with db.pool.connection() as conn:
+        links = conn.execute("select from_id, to_id, kind from knowledge_links").fetchall()
+    assert [dict(link) for link in links] == [{"from_id": new_id, "to_id": existing, "kind": "conflicts_with"}]
 
     _, qid_invented = insert_answered_question(
         db,
@@ -345,6 +351,38 @@ def test_conflict_saved_unconfirmed(db):
     sent2 = run(_process_and_wait(fake_app(), db, ai_fn=invented_ai))
     assert sent2 == 1
     assert scalar(db, "select status from knowledge_entries where source = %s", f"staff_answer:{qid_invented}") == "unconfirmed"
+    invented_id = scalar(db, "select id from knowledge_entries where source = %s", f"staff_answer:{qid_invented}")
+    assert scalar(db, "select count(*) from knowledge_links where from_id = %s", invented_id) == 0
+
+
+def test_conflict_with_entry_not_shown_to_model_ignored(db):
+    with db.pool.connection() as conn:
+        hidden = conn.execute(
+            """
+            insert into knowledge_entries
+              (title, topic, answer, wordings, audience, source, status, check_again_on)
+            values
+              ('Return window', 'returns', 'Returns within 7 days.', 'return exchange', 'buyers', 'staff', 'approved', '2027-12-31')
+            returning id
+            """
+        ).fetchone()["id"]
+    _, qid = insert_answered_question(db, "Do you deliver on Sundays?", "No Sunday deliveries.")
+    prompts = []
+
+    async def hidden_ai(prompt: str, model: str) -> dict:
+        prompts.append(prompt)
+        return {
+            "topic": "delivery",
+            "wordings": ["Sunday delivery"],
+            "conflicts_with": [hidden],
+            "one_buyer": False,
+            "food_safety": False,
+        }
+
+    assert run(_process_and_wait(fake_app(), db, ai_fn=hidden_ai)) == 1
+    assert f"id={hidden}" not in prompts[0]
+    new_id = scalar(db, "select id from knowledge_entries where source = %s", f"staff_answer:{qid}")
+    assert scalar(db, "select count(*) from knowledge_links where from_id = %s", new_id) == 0
 
 
 def test_wordings_screened(db):
@@ -673,7 +711,37 @@ def test_ai_topic_sanitized_and_fallback(db):
     assert run(_process_and_wait(fake_app(), db, ai_fn=bad_ai)) == 1
     assert scalar(db, "select topic from knowledge_entries where source = %s", f"staff_answer:{qid_nul}") == "delivery"
     assert scalar(db, "select topic from knowledge_entries where source = %s", f"staff_answer:{qid_bad}") == "general"
-    assert curator._sanitize_topic("Delivery / Shipping Policy Over 30 Chars!") == "delivery  shipping policy over"
+    assert curator._sanitize_topic("Delivery / Shipping Policy Over 30 Chars!") == "general"
+    assert curator._sanitize_topic(" Food Safety ") == "food_safety"
+
+
+def test_off_list_topic_saved_as_general(db):
+    _, qid = insert_answered_question(db, "How can I pay?", "GCash, Maya or cash on delivery.")
+
+    async def off_list_ai(prompt: str, model: str) -> dict:
+        return {
+            "topic": "payments",
+            "wordings": ["Payment options"],
+            "conflicts_with": [],
+            "one_buyer": False,
+            "food_safety": False,
+        }
+
+    assert run(_process_and_wait(fake_app(), db, ai_fn=off_list_ai)) == 1
+    row_topic = scalar(db, "select topic from knowledge_entries where source = %s", f"staff_answer:{qid}")
+    wordings = scalar(db, "select wordings from knowledge_entries where source = %s", f"staff_answer:{qid}")
+    assert row_topic == "general"
+    assert "Payment options" in wordings.splitlines()
+    assert curator.CuratorOutput.model_validate(
+        {"topic": "billing", "wordings": [], "one_buyer": False, "food_safety": False}
+    ).topic == "general"
+
+
+def test_sample_topics_on_fixed_list():
+    sample = (Path(__file__).resolve().parents[2] / "supabase/capstone_sample.sql").read_text()
+    block = sample[sample.index("insert into public.knowledge_entries") : sample.index("as v(title, topic")]
+    topics = set(re.findall(r"^\s+\('(?:[^']|'')*', '([^']*)'", block, re.M))
+    assert topics and topics <= set(curator.TOPICS)
 
 
 def test_every_save_waits_for_staff(db):

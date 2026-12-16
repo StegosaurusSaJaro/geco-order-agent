@@ -247,3 +247,13 @@ def test_two_staff_answer_at_once(db):
 
     assert results == ["answered", "handled"]
     assert scalar(db, "select answer from open_questions where id = %s", question) == "First"
+
+
+def test_staff_read_links_but_only_the_bot_writes_them(db):
+    first, second = add_entry(db, "Delivery days"), add_entry(db, "Saturday delivery")
+    as_role(db, "service_role", "insert into knowledge_links (from_id, to_id, kind) values (%s, %s, 'conflicts_with') returning from_id", second, first)
+    assert as_role(db, "authenticated", "select to_id from knowledge_links where from_id = %s", second) == [(first,)]
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        as_role(db, "authenticated", "insert into knowledge_links (from_id, to_id, kind) values (%s, %s, 'conflicts_with')", first, second)
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        as_role(db, "anon", "select * from knowledge_links")

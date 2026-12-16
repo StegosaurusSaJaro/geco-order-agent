@@ -115,7 +115,11 @@ export function SavedList({ items }: { items: SavedItem[] }) {
               const confirmed = item.kind === 'entry' ? item.status === 'approved' : item.confirmed;
 
               return (
-                <TableRow key={item.key} className="hover:bg-sidebar/70">
+                <TableRow
+                  key={item.key}
+                  id={item.kind === 'entry' && item.status === 'approved' ? `entry-${item.entryId}` : undefined}
+                  className="hover:bg-sidebar/70"
+                >
                   <TableCell className="px-2 py-3 whitespace-normal wrap-anywhere sm:px-4">
                     <div className="font-medium">{item.title}</div>
                     <div className="mt-0.5 text-xs text-muted-foreground">{item.summary}</div>

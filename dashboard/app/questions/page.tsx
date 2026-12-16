@@ -55,6 +55,17 @@ type KnowledgeEntryRow = {
 
 type RecentEntryRow = Omit<KnowledgeEntryRow, 'topic'>;
 
+type ConflictLinkRow = {
+  from_id: number;
+  to_id: number;
+};
+
+type ConflictEntryRow = {
+  id: number;
+  title: string;
+  answer: string;
+};
+
 type AnsweredFactRow = {
   sku: string;
   fact: ProductFact;
@@ -164,6 +175,31 @@ export default async function QuestionsPage() {
   }
   const confirmCount = unconfirmedFacts.length + unconfirmedEntries.length;
 
+  const unconfirmedIds = unconfirmedEntries.map((row) => row.id);
+  const conflictLinksRes = unconfirmedIds.length
+    ? await supabase
+        .from('knowledge_links')
+        .select('from_id, to_id')
+        .eq('kind', 'conflicts_with')
+        .in('from_id', unconfirmedIds)
+    : { data: [], error: null };
+  const conflictLinks = (conflictLinksRes.data ?? []) as ConflictLinkRow[];
+  const conflictIds = [...new Set(conflictLinks.map((link) => link.to_id))];
+  const conflictEntriesRes = conflictIds.length
+    ? await supabase.from('knowledge_entries').select('id, title, answer').in('id', conflictIds)
+    : { data: [], error: null };
+  const conflictEntryById = new Map(
+    ((conflictEntriesRes.data ?? []) as ConflictEntryRow[]).map((row) => [row.id, row])
+  );
+  const conflictsByEntry = new Map<number, ConflictEntryRow[]>();
+  for (const link of conflictLinks) {
+    const other = conflictEntryById.get(link.to_id);
+    if (other) {
+      conflictsByEntry.set(link.from_id, [...(conflictsByEntry.get(link.from_id) ?? []), other]);
+    }
+  }
+  const pageError = queryError ?? conflictLinksRes.error ?? conflictEntriesRes.error;
+
   const savedItems: SavedItem[] = [
     ...recentEntries.map((row): { savedAt: number; item: SavedItem } => ({
       savedAt: Date.parse(row.created_at),
@@ -220,10 +256,10 @@ export default async function QuestionsPage() {
           </p>
         </div>
 
-        {queryError ? (
+        {pageError ? (
           <Alert variant="destructive">
             <AlertCircle className="size-4" />
-            <AlertDescription>Failed to load questions: {queryError.message}</AlertDescription>
+            <AlertDescription>Failed to load questions: {pageError.message}</AlertDescription>
           </Alert>
         ) : null}
 
@@ -328,6 +364,7 @@ export default async function QuestionsPage() {
               {unconfirmedEntries.map((row) => (
                 <li
                   key={`confirm-entry-${row.id}`}
+                  id={`entry-${row.id}`}
                   className="flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-start sm:justify-between sm:gap-4"
                 >
                   <div className="min-w-0 break-words">
@@ -336,6 +373,15 @@ export default async function QuestionsPage() {
                       <Badge variant="outline">{row.topic}</Badge>
                     </div>
                     <p className="mt-1 text-sm break-words">“{row.answer}”</p>
+                    {(conflictsByEntry.get(row.id) ?? []).map((other) => (
+                      <p key={other.id} className="mt-1 text-xs text-destructive break-words">
+                        Conflicts with:{' '}
+                        <a href={`#entry-${other.id}`} className="font-medium underline underline-offset-2">
+                          {other.title}
+                        </a>{' '}
+                        <span className="text-muted-foreground">“{other.answer}”</span>
+                      </p>
+                    ))}
                   </div>
                   <ConfirmButton target={{ kind: 'entry', entryId: row.id }} label={row.title} />
                 </li>

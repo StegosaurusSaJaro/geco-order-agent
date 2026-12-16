@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -1028,6 +1029,7 @@ class Database:
         status: str,
         approved_by: str | None,
         check_again_on: date,
+        links: Sequence[tuple[int, str]] = (),
     ) -> int:
         with self.pool.connection() as conn:
             row = conn.execute(
@@ -1037,6 +1039,12 @@ class Database:
                 " returning id",
                 (title, topic, answer, wordings, audience, source, status, approved_by, check_again_on),
             ).fetchone()
+            for to_id, kind in links:
+                conn.execute(
+                    "insert into knowledge_links (from_id, to_id, kind) values (%s, %s, %s)"
+                    " on conflict do nothing",
+                    (row["id"], to_id, kind),
+                )
         return row["id"]
 
     def claim_due_follow_up(self, now_settings=None, now: datetime | None = None) -> dict | None:
