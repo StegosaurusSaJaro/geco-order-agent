@@ -1,5 +1,6 @@
 'use server';
 
+import { revalidatePath } from 'next/cache';
 import type { ChatLinkedOrder, ChatMessage } from '@/components/ChatLog';
 import { one } from '@/lib/format';
 import { requireUser } from '@/lib/supabase';
@@ -78,4 +79,38 @@ export async function loadOlderMessages(
   }));
 
   return { messages, hasMore, error: null };
+}
+
+export async function requestSendNowAction(
+  customerId: string,
+  conversationId: string
+): Promise<{ id: number | null; error: string | null }> {
+  const { supabase } = await requireUser();
+  const { data, error } = await supabase.rpc('request_send_now', {
+    p_customer_id: customerId,
+  });
+
+  if (error) {
+    return { id: null, error: error.message };
+  }
+
+  revalidatePath(`/conversations/${conversationId}`);
+  return { id: data as number, error: null };
+}
+
+export async function confirmSendNowAction(
+  requestId: number,
+  conversationId: string
+): Promise<{ status: string | null; error: string | null }> {
+  const { supabase } = await requireUser();
+  const { data, error } = await supabase.rpc('confirm_send_now', {
+    p_id: requestId,
+  });
+
+  if (error) {
+    return { status: null, error: error.message };
+  }
+
+  revalidatePath(`/conversations/${conversationId}`);
+  return { status: data as string, error: null };
 }
