@@ -1028,6 +1028,30 @@ def test_staff_added_entry_does_not_hold_up_buyer_answers(db):
     assert scalar(db, "select answer_sent_at is not null from open_questions where id = %s", buyer_qid)
 
 
+def test_sample_policies_are_filed_by_the_curator(db):
+    sample = (Path(__file__).resolve().parents[2] / "supabase/capstone_sample.sql").read_text(encoding="utf-8")
+    with db.pool.connection() as conn:
+        conn.execute(sample)
+    seeded = scalar(db, "select count(*) from open_questions where conversation_id is null")
+
+    async def general_ai(prompt: str, model: str) -> dict:
+        return {"topic": "general", "wordings": [], "conflicts_with": [], "one_buyer": False, "food_safety": False}
+
+    app = fake_app()
+    assert run(_process_and_wait(app, db, ai_fn=general_ai)) == 0
+    assert scalar(db, "select count(*) from knowledge_entries where source like 'staff_answer:%%'") == main.STAFF_ENTRIES_PER_PASS
+    while scalar(db, "select count(*) from open_questions where conversation_id is null and curated_at is null"):
+        run(_process_and_wait(app, db, ai_fn=general_ai))
+    assert seeded > 0
+    assert scalar(db, "select count(*) from knowledge_entries where source like 'staff_answer:%%' and status = 'unconfirmed'") == seeded
+    cold_chain_check = scalar(
+        db, "select check_again_on from knowledge_entries where title = 'Cold chain and refrigerated transport'"
+    )
+    assert cold_chain_check == datetime.now(ZoneInfo(curator.TIMEZONE)).date() + timedelta(
+        days=curator.FOOD_SAFETY_CHECK_AGAIN_DAYS
+    )
+
+
 def test_staff_added_entry_retried_after_ai_failure(db):
     qid = add_staff_entry(db, "How can I pay?", "GCash, Maya or cash on delivery.")
     app = fake_app()
@@ -1066,3 +1090,13 @@ def test_staff_entries_are_never_waiting_to_be_sent(db):
     with db.pool.connection() as conn:
         conn.execute(sample)
     assert scalar(db, "select count(*) from open_questions where answer is not null and answer_sent_at is null") == 0
+
+
+def test_sample_skips_policies_already_seeded_directly(db):
+    with db.pool.connection() as conn:
+        conn.execute(
+            "insert into knowledge_entries (title, topic, answer, audience, source, status, check_again_on)"
+            " values ('Tiered pricing and volume discounts', 'pricing', 'Tier prices apply.', 'buyers', 'sales_faq', 'approved', '2027-12-31')"
+        )
+        conn.execute((Path(__file__).resolve().parents[2] / "supabase/capstone_sample.sql").read_text(encoding="utf-8"))
+    assert scalar(db, "select count(*) from open_questions where conversation_id is null") == 0
