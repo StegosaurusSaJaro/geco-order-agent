@@ -294,3 +294,34 @@ def test_staff_entry_needs_sign_in_and_staff(db):
 def test_only_staff_entries_skip_a_conversation(db):
     with pytest.raises(psycopg.errors.CheckViolation):
         scalar(db, "insert into open_questions (question, kind, food_safety) values ('q', 'policy', false) returning id")
+
+
+def log_rows(db, entry_id):
+    return as_role(db, "service_role", "select action, actor from knowledge_log where entry_id = %s order by id", entry_id)
+
+
+def test_every_save_confirm_undo_and_replace_is_logged(db):
+    curated = as_role(
+        db,
+        "service_role",
+        "insert into knowledge_entries (title, topic, answer, audience, source, status, check_again_on)"
+        " values ('Pickup', 'pickup', 'Pick up at the hub.', 'buyers', 'staff_answer:1', 'unconfirmed', '2027-12-31') returning id",
+    )[0][0]
+    older = add_entry(db, "Pickup hours")
+    assert as_staff(db, "select confirm_answer(%s)", curated) == "confirmed"
+    scalar(db, "update knowledge_entries set replaced_by = %s where id = %s returning id", curated, older)
+    assert as_staff(db, "select undo_save(%s)", curated) == "undone"
+
+    assert log_rows(db, curated) == [("save", "curator"), ("confirm", STAFF_ID), ("undo", STAFF_ID)]
+    assert log_rows(db, older) == [("save", "system"), ("replace", "system"), ("replace", STAFF_ID)]
+    details = as_role(db, "service_role", "select details from knowledge_log where entry_id = %s and action = 'replace' order by id", older)
+    assert [row[0] for row in details] == [{"replaced_by": curated, "previous": None}, {"replaced_by": None, "previous": curated}]
+
+
+def test_staff_read_the_log_but_cannot_write_it(db):
+    entry = add_entry(db, "Delivery days")
+    assert as_role(db, "authenticated", "select action from knowledge_log where entry_id = %s", entry) == [("save",)]
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        as_role(db, "authenticated", "insert into knowledge_log (entry_id, action, actor) values (%s, 'confirm', 'x')", entry)
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        as_role(db, "anon", "select * from knowledge_log")
