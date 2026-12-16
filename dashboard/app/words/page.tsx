@@ -75,8 +75,11 @@ type ProductRow = ProductOption & {
 type LearnedRow = {
   word: string;
   sku: string;
-  customer_id: string | null;
-  stopped_at: string | null;
+};
+
+type LearnedNote = {
+  text: string;
+  inUse: boolean;
 };
 
 type WordAccountRow = {
@@ -164,45 +167,33 @@ function askedBy(group: WordLogRow[]): string {
 }
 
 function learnedNote(
-  group: WordLogRow[],
   aliases: LearnedRow[],
   used: WordAccountRow[],
   products: Map<string, ProductRow>,
-  customerNames: Map<string, string>
-): string | null {
+  customerNames: Map<string, string>,
+  totalAccounts: number | null
+): LearnedNote | null {
   if (aliases.length === 0 && used.length === 0) return null;
-  const shared = aliases.filter((alias) => alias.customer_id === null);
-  const sharedStopped = shared.some((alias) => alias.stopped_at !== null);
   if (used.length === 0) {
-    return sharedStopped
-      ? 'Stopped for every Account after corrections. Approve it to share it again.'
-      : 'The bot stopped using this word after corrections.';
+    return {
+      text: 'The bot is not using this word for any Account.',
+      inUse: false,
+    };
   }
-  const sharedActive = shared.some((alias) => alias.stopped_at === null);
   const usedIds = new Set(used.map((row) => row.customer_id));
   const names = [
-    ...new Set(
-      (sharedActive ? shared : used).map((row) => products.get(row.sku)?.name ?? row.sku)
-    ),
+    ...new Set(used.map((row) => products.get(row.sku)?.name ?? row.sku)),
   ].join(', ');
-  const who = sharedActive
-    ? 'every Account'
-    : usedIds.size === 1
+  const who =
+    usedIds.size === 1
       ? (customerNames.get(used[0].customer_id) ?? '1 Account')
-      : `${usedIds.size} Accounts`;
-  let note = `Already learned for ${who} as ${names}.`;
-  if (!sharedActive && sharedStopped) {
-    note += ' Stopped as a shared word after corrections.';
-  }
-  const askingIds = new Set(group.map((row) => row.customer_id));
-  if (askingIds.size === 1 && !usedIds.has(group[0].customer_id)) {
-    const askingName =
-      one(group[0].customers)?.name ??
-      customerNames.get(group[0].customer_id) ??
-      '1 Account';
-    note += ` Stopped for ${askingName} after corrections.`;
-  }
-  return note;
+      : totalAccounts !== null && usedIds.size === totalAccounts
+        ? 'every Account'
+        : `${usedIds.size} Accounts`;
+  return {
+    text: `The bot uses this word for ${who} as ${names}.`,
+    inUse: true,
+  };
 }
 
 export default async function WordsPage() {
@@ -246,7 +237,7 @@ export default async function WordsPage() {
           readAll<LearnedRow>(() =>
             supabase
               .from('learned_aliases')
-              .select('word, sku, customer_id, stopped_at', { count: 'exact' })
+              .select('word, sku', { count: 'exact' })
               .in(
                 'word',
                 checkedWords.slice(
@@ -289,11 +280,12 @@ export default async function WordsPage() {
       ...wordAccountRows.map((row) => row.sku),
     ]),
   ];
-  const [productsRes, customersRes] = await Promise.all([
+  const [productsRes, customersRes, customersCountRes] = await Promise.all([
     supabase.from('products').select('sku, name, active').in('sku', skus),
     accountIds.length > 0
       ? supabase.from('customers').select('id, name').in('id', accountIds)
       : Promise.resolve({ data: [], error: null }),
+    supabase.from('customers').select('id', { count: 'exact', head: true }),
   ]);
 
   const queryError =
@@ -302,7 +294,9 @@ export default async function WordsPage() {
     learnedResults.find((result) => result.error)?.error ??
     wordAccountResults.find((result) => result.error)?.error ??
     productsRes.error ??
-    customersRes.error;
+    customersRes.error ??
+    customersCountRes.error;
+  const totalAccounts = customersCountRes.error ? null : customersCountRes.count;
   const products = new Map(
     ((productsRes.data ?? []) as unknown as ProductRow[]).map((row) => [row.sku, row])
   );
@@ -316,11 +310,11 @@ export default async function WordsPage() {
   const learnedNoteFor = (group: WordLogRow[]) => {
     const key = normalizedWord(group[0].word);
     return learnedNote(
-      group,
       learnedRows.filter((alias) => normalizedWord(alias.word) === key),
       wordAccountRows.filter((row) => normalizedWord(row.word) === key),
       products,
-      customerNames
+      customerNames,
+      totalAccounts
     );
   };
 
@@ -391,7 +385,7 @@ export default async function WordsPage() {
                         <Badge variant="outline">{KIND_LABELS[kind]}</Badge>
                         {learned ? (
                           <Badge variant="secondary">
-                            {learned.startsWith('Stopped') ? 'Stopped' : 'Already learned'}
+                            {learned.inUse ? 'In use' : 'Not in use'}
                           </Badge>
                         ) : null}
                         <span className="text-xs text-muted-foreground tabular-nums">
@@ -412,7 +406,7 @@ export default async function WordsPage() {
                       </p>
                       {learned ? (
                         <p className="mt-0.5 text-xs">
-                          {learned} {DISMISS_LABELS[kind]} does not remove it.
+                          {learned.text} {DISMISS_LABELS[kind]} does not remove it.
                         </p>
                       ) : null}
                     </div>
@@ -480,7 +474,7 @@ export default async function WordsPage() {
                         {row.word}
                         {learned ? (
                           <p className="mt-0.5 text-xs font-normal">
-                            {learned} {DISMISS_LABELS[row.question_kind]} did not remove it.
+                            {learned.text} {DISMISS_LABELS[row.question_kind]} did not remove it.
                           </p>
                         ) : null}
                       </TableCell>

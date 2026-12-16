@@ -103,20 +103,16 @@ async function dismissedMessage(supabase: Supabase, ids: number[]): Promise<stri
   if (!rows) return unchecked;
 
   const words = [...new Set(rows.map((row) => wordKey(row.word)))];
-  const [aliasesRes, accountsRes] = await Promise.all([
-    supabase
-      .from('learned_aliases')
-      .select('word, customer_id, stopped_at')
-      .in('word', words),
+  const [aliasesRes, accountsRes, customersCountRes] = await Promise.all([
+    supabase.from('learned_aliases').select('word').in('word', words),
     supabase.rpc('word_accounts', { p_words: words }),
+    supabase.from('customers').select('id', { count: 'exact', head: true }),
   ]);
-  if (aliasesRes.error || accountsRes.error) return unchecked;
+  if (aliasesRes.error || accountsRes.error || customersCountRes.error) return unchecked;
 
-  const learned = ((aliasesRes.data ?? []) as unknown as {
-    word: string;
-    customer_id: string | null;
-    stopped_at: string | null;
-  }[]).filter((alias) => words.includes(wordKey(alias.word)));
+  const learned = ((aliasesRes.data ?? []) as unknown as { word: string }[]).filter(
+    (alias) => words.includes(wordKey(alias.word))
+  );
   const accountRows = ((accountsRes.data ?? []) as unknown as WordAccountRow[]).filter(
     (row) => words.includes(wordKey(row.word))
   );
@@ -129,15 +125,14 @@ async function dismissedMessage(supabase: Supabase, ids: number[]): Promise<stri
     return 'Closed for review only. The bot is not using this word for any Account.';
   }
 
-  const sharedActive = learned.some(
-    (alias) => alias.customer_id === null && alias.stopped_at === null
-  );
-  const who = sharedActive
-    ? 'every Account'
-    : accounts.size === 1
+  const totalAccounts = customersCountRes.count;
+  const who =
+    accounts.size === 1
       ? '1 Account'
-      : `${accounts.size} Accounts`;
-  return `Closed for review only. Nothing learned was removed: the bot still knows this word for ${who}.`;
+      : totalAccounts !== null && accounts.size === totalAccounts
+        ? 'every Account'
+        : `${accounts.size} Accounts`;
+  return `Closed for review only. Nothing learned was removed: the bot still uses this word for ${who}.`;
 }
 
 async function reviewWordLogs(
