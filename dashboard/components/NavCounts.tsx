@@ -19,22 +19,82 @@ const PLACEMENT_CLASSES: Record<NavCountPlacement, string> = {
   tab: cn(PILL_CLASSES, 'bg-sidebar-accent text-foreground'),
 };
 
+const UNRESOLVED_WORD_STATUSES = ['pending', 'taught'];
+const WORD_PAGE_SIZE = 1000;
+
+type SupabaseServerClient = Awaited<
+  ReturnType<typeof createSupabaseServerClient>
+>;
+
+async function countUnresolvedWords(
+  supabase: SupabaseServerClient
+): Promise<number> {
+  const groups = new Set<string>();
+  let fetched = 0;
+  for (;;) {
+    const { data, count, error } = await supabase
+      .from('word_log')
+      .select('word, question_kind', { count: 'exact' })
+      .in('status', UNRESOLVED_WORD_STATUSES)
+      .order('id', { ascending: true })
+      .range(fetched, fetched + WORD_PAGE_SIZE - 1);
+    if (error) {
+      return 0;
+    }
+    for (const row of data) {
+      groups.add(
+        JSON.stringify([row.word.trim().toLowerCase(), row.question_kind])
+      );
+    }
+    fetched += data.length;
+    if (data.length === 0 || fetched >= (count ?? 0)) {
+      return groups.size;
+    }
+  }
+}
+
 const getWaitingCounts = cache(
   async (): Promise<Partial<Record<PageKey, number>>> => {
     const supabase = await createSupabaseServerClient();
     const exactCountOnly = { count: 'exact', head: true } as const;
-    const [flagged, signups] = await Promise.all([
-      supabase
-        .from('screening_log')
-        .select('id', exactCountOnly)
-        .eq('status', 'held'),
-      supabase
-        .from('signups')
-        .select('id', exactCountOnly)
-        .eq('status', 'pending'),
-    ]);
+    const [openQuestions, unconfirmedAnswers, words, flagged, signups, team] =
+      await Promise.all([
+        supabase
+          .from('open_questions')
+          .select('id', exactCountOnly)
+          .is('answered_at', null),
+        supabase
+          .from('knowledge_entries')
+          .select('id', exactCountOnly)
+          .eq('status', 'unconfirmed')
+          .is('replaced_by', null),
+        countUnresolvedWords(supabase),
+        supabase
+          .from('screening_log')
+          .select('id', exactCountOnly)
+          .eq('status', 'held'),
+        supabase
+          .from('signups')
+          .select('id', exactCountOnly)
+          .eq('status', 'pending'),
+        supabase
+          .from('supplier_orders')
+          .select('id', exactCountOnly)
+          .eq('status', 'waiting'),
+      ]);
 
-    return { flagged: flagged.count ?? 0, signups: signups.count ?? 0 };
+    const questions =
+      openQuestions.error || unconfirmedAnswers.error
+        ? 0
+        : (openQuestions.count ?? 0) + (unconfirmedAnswers.count ?? 0);
+
+    return {
+      questions,
+      words,
+      flagged: flagged.count ?? 0,
+      signups: signups.count ?? 0,
+      team: team.count ?? 0,
+    };
   }
 );
 
