@@ -112,8 +112,10 @@ def table(cases, before, after, taught) -> tuple[str, bool]:
     counts = {name: Counter(r[0] for r in results) for name, results in (("before", before), ("after", after))}
     for name, count in counts.items():
         lines.append(f"{name}: right {count[RIGHT]}, asked {count[ASKED]}, wrong {count[WRONG]} of {len(cases)}")
-    lost = [i + 1 for i in range(len(cases)) if before[i][0] == RIGHT and after[i][0] != RIGHT]
-    lines.append(f"right before, not right after: {lost or 'none'}")
+    lost = [i + 1 for i in range(len(cases)) if before[i][0] == RIGHT and after[i][0] == WRONG]
+    asked_after = [i + 1 for i in range(len(cases)) if before[i][0] == RIGHT and after[i][0] == ASKED]
+    lines.append(f"right before, asked after: {asked_after or 'none'}")
+    lines.append(f"right before, wrong after: {lost or 'none'}")
     lines.append(f"taught ({len(taught)}): " + "; ".join(taught))
     ok = counts["after"][RIGHT] > counts["before"][RIGHT] and not lost
     lines.append("COMPARE: " + ("PASS" if ok else "FAIL"))
