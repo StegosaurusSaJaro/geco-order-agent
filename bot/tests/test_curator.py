@@ -974,6 +974,36 @@ def test_related_entries_linked_from_shown_matches_only(db):
     assert [dict(link) for link in links] == [{"from_id": new_id, "to_id": shown, "kind": "related_to"}]
 
 
+def test_conflict_entry_not_also_saved_as_related(db):
+    with db.pool.connection() as conn:
+        existing = conn.execute(
+            """
+            insert into knowledge_entries
+              (title, topic, answer, wordings, audience, source, status, check_again_on)
+            values
+              ('Delivery days', 'delivery', 'We deliver Monday to Saturday.', 'Delivery days deliver', 'buyers', 'staff', 'approved', '2027-12-31')
+            returning id
+            """
+        ).fetchone()["id"]
+    _, qid = insert_answered_question(db, "What days do you deliver?", "We deliver Monday to Friday only.")
+
+    async def both_ai(prompt: str, model: str) -> dict:
+        return {
+            "topic": "delivery",
+            "wordings": ["Delivery days"],
+            "conflicts_with": [existing],
+            "related_ids": [existing],
+            "one_buyer": False,
+            "food_safety": False,
+        }
+
+    assert run(_process_and_wait(fake_app(), db, ai_fn=both_ai)) == 1
+    new_id = scalar(db, "select id from knowledge_entries where source = %s", f"staff_answer:{qid}")
+    with db.pool.connection() as conn:
+        links = conn.execute("select from_id, to_id, kind from knowledge_links").fetchall()
+    assert [dict(link) for link in links] == [{"from_id": new_id, "to_id": existing, "kind": "conflicts_with"}]
+
+
 def add_staff_entry(db, question_text, answer_text, staff_id="00000000-0000-4000-8000-000000000001"):
     with db.pool.connection() as conn, conn.transaction():
         conn.execute("set local role authenticated")

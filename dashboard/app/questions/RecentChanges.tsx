@@ -11,7 +11,7 @@ export type Change = {
   title: string;
 };
 
-const ACTION_LABELS: Record<ChangeAction, string> = {
+export const ACTION_LABELS: Record<ChangeAction, string> = {
   save: 'Saved',
   confirm: 'Confirmed',
   undo: 'Undone',
@@ -21,7 +21,7 @@ const ACTION_LABELS: Record<ChangeAction, string> = {
 const CURATOR_ACTOR = 'curator';
 const SYSTEM_ACTOR = 'system';
 
-function actorLabel(actor: string) {
+export function actorLabel(actor: string) {
   if (actor === CURATOR_ACTOR) return 'Curator';
   if (actor === SYSTEM_ACTOR) return 'System';
   return 'Staff';

@@ -16,13 +16,11 @@ import {
   StaffEntryForm,
   type SavedItem,
 } from './SavedList';
-import { RecentChanges, type Change, type ChangeAction } from './RecentChanges';
 
 export const dynamic = 'force-dynamic';
 
 const PAGE_SIZE = 1000;
 const RECENT_SAVES_LIMIT = 10;
-const RECENT_CHANGES_LIMIT = 10;
 
 const FACT_LABELS: Record<ProductFact, string> = {
   gluten_free: 'Gluten-free',
@@ -75,15 +73,6 @@ type LinkedEntryRow = {
   answer: string;
 };
 
-type ChangeRow = {
-  id: number;
-  entry_id: number;
-  action: ChangeAction;
-  actor: string;
-  at: string;
-  knowledge_entries: { title: string } | { title: string }[] | null;
-};
-
 type AnsweredFactRow = {
   sku: string;
   fact: ProductFact;
@@ -131,7 +120,6 @@ export default async function QuestionsPage() {
     unconfirmedEntriesRes,
     recentEntriesRes,
     answeredFactsRes,
-    changesRes,
   ] = await Promise.all([
     readAll<OpenQuestionRow>(() =>
       supabase
@@ -170,12 +158,6 @@ export default async function QuestionsPage() {
       .not('sku', 'is', null)
       .not('fact', 'is', null)
       .order('answered_at', { ascending: false }),
-    supabase
-      .from('knowledge_log')
-      .select('id, entry_id, action, actor, at, knowledge_entries(title)')
-      .order('at', { ascending: false })
-      .order('id', { ascending: false })
-      .limit(RECENT_CHANGES_LIMIT),
   ]);
 
   const queryError =
@@ -183,8 +165,7 @@ export default async function QuestionsPage() {
     factsRes.error ??
     unconfirmedEntriesRes.error ??
     recentEntriesRes.error ??
-    answeredFactsRes.error ??
-    changesRes.error;
+    answeredFactsRes.error;
 
   const openRows = openRes.rows;
   const facts = (factsRes.data ?? []) as unknown as ProductFactRow[];
@@ -200,15 +181,6 @@ export default async function QuestionsPage() {
     }
   }
   const confirmCount = unconfirmedFacts.length + unconfirmedEntries.length;
-  const changes = ((changesRes.data ?? []) as unknown as ChangeRow[]).map(
-    (row): Change => ({
-      id: row.id,
-      action: row.action,
-      actor: row.actor,
-      at: row.at,
-      title: one(row.knowledge_entries)?.title ?? `Entry ${row.entry_id}`,
-    })
-  );
 
   const linkedIds = [...new Set([...unconfirmedEntries, ...recentEntries].map((row) => row.id))];
   const idList = linkedIds.join(',');
@@ -444,8 +416,6 @@ export default async function QuestionsPage() {
         <StaffEntryForm />
 
         <SavedList items={savedItems} />
-
-        <RecentChanges changes={changes} />
       </AppShell>
     </>
   );
