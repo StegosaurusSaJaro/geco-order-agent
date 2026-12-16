@@ -77,33 +77,6 @@ _STOCK_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
-_SAFE_NUMBER_PATTERNS = (
-    _MIN_ORDER_PATTERN,
-    re.compile(
-        r"\b\d{1,2}(?::\d{2})?\s*(?:to|-|–)\s*\d{1,2}(?::\d{2})?\s*(?:am|pm|a\.m\.|p\.m\.)\b",
-        re.IGNORECASE,
-    ),
-    re.compile(r"\b\d{1,2}(?::\d{2})?\s*(?:am|pm|a\.m\.|p\.m\.)\b", re.IGNORECASE),
-    re.compile(r"\b(?:[01]?\d|2[0-3]):[0-5]\d\b"),
-    re.compile(r"\b\d{4}-\d{1,2}-\d{1,2}\b"),
-    re.compile(r"\b\d{1,2}/\d{1,2}(?:/\d{2,4})?\b"),
-    re.compile(
-        r"\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
-        r"\s+\d{1,2}(?:st|nd|rd|th)?(?:\s*,?\s*\d{4})?\b",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        r"\b\d{1,2}(?:st|nd|rd|th)?\s+(?:of\s+)?"
-        r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
-        r"(?:\s*,?\s*\d{4})?\b",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        r"\b\d+(?:\s*(?:to|-|–)\s*\d+)?\s*(?:business\s+|working\s+)?(?:days?|weekdays?)\b",
-        re.IGNORECASE,
-    ),
-)
-
 _APP_NAME = "geco-bot"
 _MAX_LLM_CALLS = 1
 _RETRY = types.HttpRetryOptions(attempts=4, initial_delay=2, exp_base=2, http_status_codes=[429, 503])
@@ -136,13 +109,6 @@ def screen_answer(text: str) -> str | None:
     if _STOCK_PATTERN.search(stock_text):
         return "contains stock count"
     return None
-
-
-def _has_unclassified_number(text: str) -> bool:
-    stripped = text
-    for pattern in _SAFE_NUMBER_PATTERNS:
-        stripped = pattern.sub(" ", stripped)
-    return bool(re.search(r"\d", stripped))
 
 
 def _sanitize_topic(raw: str | None) -> str:
@@ -235,9 +201,7 @@ async def curate_answer(
             raw = await raw
         return CuratorOutput.model_validate(raw)
 
-    ai_failed = False
     topic = "general"
-    kept_conflicts: list[int] = []
     ai_wordings: list[str] = []
     ai_food_safety = False
 
@@ -246,12 +210,10 @@ async def curate_answer(
     except asyncio.CancelledError:
         raise
     except Exception:
-        ai_failed = True
+        pass
     else:
         if output.one_buyer:
             return None
-        shown_ids = {int(e["id"]) for e in matches}
-        kept_conflicts = [cid for cid in output.conflicts_with if cid in shown_ids]
         ai_wordings = output.wordings
         ai_food_safety = output.food_safety
         topic = _sanitize_topic(output.topic)
@@ -284,8 +246,7 @@ async def curate_answer(
         or ai_food_safety
         or any(_FOOD_SAFETY_PATTERN.search(w) for w in extra_wordings)
     )
-    unclassified_number = _has_unclassified_number(item["question"] or "") or _has_unclassified_number(item["answer"] or "")
-    status = "unconfirmed" if (food_safety or kept_conflicts or ai_failed or unclassified_number) else "approved"
+    status = "unconfirmed"
     title = item["question"].strip()[:MAX_TITLE_LENGTH]
     answer = item["answer"]
     check_again_on = datetime.now(ZoneInfo(TIMEZONE)).date() + timedelta(

@@ -103,7 +103,7 @@ def test_saved_text_equals_staff_answer(db):
     assert row["answer"] == staff_answer
     assert row["topic"] == "delivery"
     assert row["audience"] == "buyers"
-    assert row["status"] == "approved"
+    assert row["status"] == "unconfirmed"
     assert row["approved_by"] is None
     assert row["check_again_on"] == expected_check_again
     assert set(row["wordings"].splitlines()) == {"Delivery schedule", "When do you deliver?"}
@@ -334,7 +334,7 @@ def test_conflict_saved_unconfirmed(db):
 
     sent2 = run(main.process_answers(fake_app(), db, ai_fn=invented_ai))
     assert sent2 == 1
-    assert scalar(db, "select status from knowledge_entries where source = %s", f"staff_answer:{qid_invented}") == "approved"
+    assert scalar(db, "select status from knowledge_entries where source = %s", f"staff_answer:{qid_invented}") == "unconfirmed"
 
 
 def test_wordings_screened(db):
@@ -468,7 +468,7 @@ def test_curator_error_does_not_resend(db, monkeypatch):
 
 def test_approved_answer_found_by_search(db):
     staff_answer = "Pickup is open Monday to Friday from 9am to 4pm."
-    insert_answered_question(
+    _, qid = insert_answered_question(
         db,
         "What are your warehouse pickup hours?",
         staff_answer,
@@ -486,6 +486,12 @@ def test_approved_answer_found_by_search(db):
     sent = run(main.process_answers(fake_app(), db, ai_fn=fake_ai))
 
     assert sent == 1
+    assert db.search_knowledge("warehouse pickup hours") == []
+    entry_id = scalar(db, "select id from knowledge_entries where source = %s", f"staff_answer:{qid}")
+    with db.pool.connection() as conn, conn.transaction():
+        conn.execute("set local role authenticated")
+        conn.execute("select set_config('request.jwt.claim.sub', %s, true)", ("00000000-0000-4000-8000-000000000001",))
+        conn.execute("select confirm_answer(p_entry_id => %s)", (entry_id,))
     results = db.search_knowledge("warehouse pickup hours")
     assert any(r["answer"] == staff_answer for r in results)
 
@@ -583,7 +589,7 @@ def test_min_order_not_refused_and_approved(db):
 
     sent = run(main.process_answers(fake_app(), db, ai_fn=fake_ai))
     assert sent == 1
-    assert scalar(db, "select status from knowledge_entries where source = %s", f"staff_answer:{qid}") == "approved"
+    assert scalar(db, "select status from knowledge_entries where source = %s", f"staff_answer:{qid}") == "unconfirmed"
 
 
 def test_unclassified_number_saved_unconfirmed(db):
@@ -658,3 +664,78 @@ def test_ai_topic_sanitized_and_fallback(db):
     assert scalar(db, "select topic from knowledge_entries where source = %s", f"staff_answer:{qid_nul}") == "delivery"
     assert scalar(db, "select topic from knowledge_entries where source = %s", f"staff_answer:{qid_bad}") == "general"
     assert curator._sanitize_topic("Delivery / Shipping Policy Over 30 Chars!") == "delivery  shipping policy over"
+
+
+def test_every_save_waits_for_staff(db):
+    staff_answer = "We deliver Monday to Saturday."
+    _, qid = insert_answered_question(db, "When do you deliver?", staff_answer)
+
+    async def fake_ai(prompt: str, model: str) -> dict:
+        return {
+            "topic": "delivery",
+            "wordings": ["Delivery schedule"],
+            "conflicts_with": [],
+            "one_buyer": False,
+            "food_safety": False,
+        }
+
+    sent = run(main.process_answers(fake_app(), db, ai_fn=fake_ai))
+    assert sent == 1
+    assert scalar(db, "select status from knowledge_entries where source = %s", f"staff_answer:{qid}") == "unconfirmed"
+    assert db.search_knowledge("When do you deliver?") == []
+
+
+def test_confirmed_save_is_reused(db):
+    staff_answer = "Cutoff for same-day dispatch is 2pm — Café & Niño."
+    _, qid = insert_answered_question(db, "What is the same-day dispatch cutoff?", staff_answer)
+
+    async def fake_ai(prompt: str, model: str) -> dict:
+        return {
+            "topic": "delivery",
+            "wordings": ["Same-day dispatch cutoff"],
+            "conflicts_with": [],
+            "one_buyer": False,
+            "food_safety": False,
+        }
+
+    sent = run(main.process_answers(fake_app(), db, ai_fn=fake_ai))
+    assert sent == 1
+    entry_id = scalar(db, "select id from knowledge_entries where source = %s", f"staff_answer:{qid}")
+    assert db.search_knowledge("same-day dispatch cutoff") == []
+    with db.pool.connection() as conn, conn.transaction():
+        conn.execute("set local role authenticated")
+        conn.execute("select set_config('request.jwt.claim.sub', %s, true)", ("00000000-0000-4000-8000-000000000001",))
+        res = conn.execute("select confirm_answer(p_entry_id => %s)", (entry_id,)).fetchone()
+    assert next(iter(res.values())) == "confirmed"
+    results = db.search_knowledge("same-day dispatch cutoff")
+    assert any(r["answer"] == staff_answer for r in results)
+
+
+def test_verify2_phrasings_never_auto_approved(db):
+    phrasings = (
+        "Minimum 5 packs left.",
+        "may 12 pa po",
+        "1/2 off this week",
+        "Use by the date on the pack",
+        "Yes, it has sesame",
+    )
+
+    async def fake_ai(prompt: str, model: str) -> dict:
+        return {
+            "topic": "general",
+            "wordings": ["Buyer question"],
+            "conflicts_with": [],
+            "one_buyer": False,
+            "food_safety": False,
+        }
+
+    for idx, phrase in enumerate(phrasings):
+        _, qid = insert_answered_question(db, f"Question {idx}", phrase)
+        sent = run(main.process_answers(fake_app(), db, ai_fn=fake_ai))
+        assert sent == 1
+        with db.pool.connection() as conn:
+            row = conn.execute(
+                "select status from knowledge_entries where source = %s",
+                (f"staff_answer:{qid}",),
+            ).fetchone()
+        assert row is None or row["status"] == "unconfirmed"
