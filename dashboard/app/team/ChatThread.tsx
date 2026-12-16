@@ -6,6 +6,7 @@ import { Bot } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { formatDateTime } from '@/lib/format';
+import { PauseSwitch } from '../activity/PauseSwitch';
 import { PlanCard, type ReplyView } from './PlanCard';
 import { JobList, type JobRow } from './JobList';
 import { SupplierOrderCard, type SupplierOrderView } from './SupplierOrderCard';
@@ -31,6 +32,7 @@ type ChatThreadProps = {
   ordersByGoal?: Record<number, SupplierOrderView[]>;
   hasOlder?: boolean;
   olderHref?: string;
+  agentsPaused?: boolean;
 };
 
 const NEAR_BOTTOM_PX = 80;
@@ -72,7 +74,14 @@ function renderStatusBadge(goal: GoalRow, jobCount: number) {
   return null;
 }
 
-export function ChatThread({ goals, jobsByGoal, ordersByGoal = {}, hasOlder = false, olderHref }: ChatThreadProps) {
+export function ChatThread({
+  goals,
+  jobsByGoal,
+  ordersByGoal = {},
+  hasOlder = false,
+  olderHref,
+  agentsPaused = false,
+}: ChatThreadProps) {
   const router = useRouter();
   const [loadingOlder, startOlderTransition] = useTransition();
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -107,16 +116,36 @@ export function ChatThread({ goals, jobsByGoal, ordersByGoal = {}, hasOlder = fa
     nearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < NEAR_BOTTOM_PX;
   };
 
+  const pausedBanner = agentsPaused ? (
+    <div
+      role="status"
+      className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted px-4 py-2.5 text-sm text-foreground"
+    >
+      <span className="flex items-center gap-2">
+        <span aria-hidden="true" className="size-2 shrink-0 rounded-full bg-[var(--dot-zinc)]" />
+        <span>
+          <strong>All agents are paused.</strong> I can still answer questions.
+        </span>
+      </span>
+      <PauseSwitch paused={true} variant="button" />
+    </div>
+  ) : null;
+
   if (goals.length === 0) {
     return (
-      <div ref={scrollRef} className="flex-1 overflow-y-auto p-4 grid place-items-center text-sm text-muted-foreground text-center">
-        No messages yet. Ask the Orchestrator a question below.
-      </div>
+      <>
+        {pausedBanner}
+        <div ref={scrollRef} className="flex-1 overflow-y-auto p-4 grid place-items-center text-sm text-muted-foreground text-center">
+          No messages yet. Ask the Orchestrator a question below.
+        </div>
+      </>
     );
   }
 
   return (
-    <div ref={scrollRef} onScroll={handleScroll} className="flex-1 overflow-y-auto overflow-x-hidden p-4 space-y-6">
+    <>
+      {pausedBanner}
+      <div ref={scrollRef} onScroll={handleScroll} className="flex-1 overflow-y-auto overflow-x-hidden p-4 space-y-6">
       {hasOlder && olderHref && (
         <div className="flex justify-center">
           <Button
@@ -178,6 +207,7 @@ export function ChatThread({ goals, jobsByGoal, ordersByGoal = {}, hasOlder = fa
           </div>
         );
       })}
-    </div>
+      </div>
+    </>
   );
 }
