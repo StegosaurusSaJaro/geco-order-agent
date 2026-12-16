@@ -109,7 +109,7 @@ def teach_logged(db, customer, cases: list[dict], conversation_ids: list[str], l
 
 def table(cases, before, after, taught) -> tuple[str, bool]:
     teach_words = {learning.normalize_word(w) for case in cases for w in case["teach"]}
-    taught_count = sum(1 for _, _, outcome in taught if outcome in TAUGHT_OUTCOMES)
+    taught_count = len({word for word, _, outcome in taught if outcome in TAUGHT_OUTCOMES})
     lines = ["#  | BEFORE | AFTER  | TEXT | AFTER GOT"]
     for i, case in enumerate(cases):
         lines.append(f"{i + 1:<2} | {before[i][0]:<6} | {after[i][0]:<6} | {case['text']} | {after[i][1]}")
