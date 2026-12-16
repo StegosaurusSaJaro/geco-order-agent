@@ -107,7 +107,7 @@ const SECTIONS: Section[] = [
     label: 'Knowledge',
     icon: BookOpen,
     pages: [
-      { key: 'knowledge', label: 'Knowledge', href: '/knowledge', hidden: true },
+      { key: 'knowledge', label: 'Knowledge', href: '/knowledge' },
     ],
   },
   {
