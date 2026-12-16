@@ -534,3 +534,130 @@ def test_failed_receipt_task_still_stops_team_task_and_requeues(db, reader, monk
 
     asyncio.run(run_test())
     assert scalar(db, "select status from jobs where id = %s", job_id) == "queued"
+
+
+def test_do_all_from_stale_question_plan_skips_queued_work(db, monkeypatch):
+    buyer_ids, _ = _seed_prototype(db)
+    _clear_team(db)
+    _make_positive_chats(db, list(buyer_ids.values()))
+    monkeypatch.setattr(agents, "run_job", lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("offline")))
+
+    q_id = staff_call(db, "select create_goal('question', 'What should we prepare for?', 'What should we prepare for?')")
+    plan = runner.handle_goal(db, q_id, AS_OF)["reply_view"]
+    items = [item["item"] for item in plan["items"]]
+    assert len(items) >= 2
+
+    opening_id = runner.create_opening_if_due(db, now=AS_OF_NOW, business_days=ALL_DAYS)
+    assert opening_id is not None
+    opening_jobs = store.load_goal_jobs(db, opening_id)
+    assert len(opening_jobs) >= 2
+    with db.pool.connection() as conn, conn.transaction():
+        conn.execute("delete from jobs where id = %s", (opening_jobs[0]["id"],))
+    before_count = scalar(db, "select count(*) from jobs")
+
+    goal_id = staff_call(db, "select create_goal('goal', 'Do all', null, %s::text[])", items)
+    result = runner.handle_goal(db, goal_id, AS_OF)
+    after_count = scalar(db, "select count(*) from jobs")
+    duplicate_tasks = scalar(db, "select count(*) from (select task from jobs group by task having count(*) > 1) t")
+
+    assert len(result["job_ids"]) == 1
+    assert after_count == before_count + 1
+    assert duplicate_tasks == 0
+
+
+def test_shutdown_timeout_keeps_job_running_and_completed_cannot_fail(db, reader, monkeypatch):
+    import geco_bot.main as gmain
+
+    _seed_prototype(db)
+    _clear_team(db)
+    goal_id = staff_call(db, "select create_goal('goal', 'Restock', null, array['Restock DRY-WHL-1L'])")
+    job_id = store.create_job(db, goal_id, "restock", "restock:DRY-WHL-1L", "low stock")
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_ai(*_args, **_kwargs):
+        started.set()
+        release.wait(timeout=10.0)
+        raise RuntimeError("offline")
+
+    monkeypatch.setattr(agents, "run_job", slow_ai)
+    real_wait_for = asyncio.wait_for
+
+    async def short_wait_for(aw, timeout):
+        return await real_wait_for(aw, 0.2)
+
+    monkeypatch.setattr(gmain.asyncio, "wait_for", short_wait_for)
+
+    async def run_test():
+        bot = OrderBot(db, reader, business_days=(), now_fn=lambda: AS_OF_NOW)
+        app = build_app("123456:ABC", bot, poll_seconds=0.05, team_seconds=0.02)
+        await app.post_init(app)
+        for _ in range(100):
+            if started.is_set():
+                break
+            await asyncio.sleep(0.02)
+        assert started.is_set()
+        await app.post_shutdown(app)
+        assert scalar(db, "select status from jobs where id = %s", job_id) == "running"
+        assert await asyncio.to_thread(runner.run_next_job, db, AS_OF) is None
+        release.set()
+        await asyncio.sleep(0.3)
+
+    asyncio.run(run_test())
+    assert scalar(db, "select status from jobs where id = %s", job_id) == "completed"
+    store.finish_job(db, job_id, "failed", {"error": "late"})
+    assert scalar(db, "select status from jobs where id = %s", job_id) == "completed"
+
+
+def test_restock_rerun_after_crash_writes_goal_turn_once(db, monkeypatch):
+    _seed_prototype(db)
+    _clear_team(db)
+    monkeypatch.setattr(agents, "run_job", lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("offline")))
+
+    goal_id = staff_call(db, "select create_goal('goal', 'Restock', null, array['Restock DRY-WHL-1L'])")
+    job_id = store.create_job(db, goal_id, "restock", "restock:DRY-WHL-1L", "low stock")
+    runner.run_next_job(db, as_of=AS_OF)
+
+    with db.pool.connection() as conn, conn.transaction():
+        conn.execute("update jobs set status = 'queued', result = null where id = %s", (job_id,))
+        conn.execute("delete from goals where goal_id = %s and kind = 'supplier_order'", (goal_id,))
+
+    runner.run_next_job(db, as_of=AS_OF)
+    assert scalar(db, "select status from jobs where id = %s", job_id) == "completed"
+    assert scalar(db, "select count(*) from goals where goal_id = %s and kind = 'supplier_order'", goal_id) == 1
+
+    with db.pool.connection() as conn, conn.transaction():
+        conn.execute("update jobs set status = 'queued', result = null where id = %s", (job_id,))
+    runner.run_next_job(db, as_of=AS_OF)
+    assert scalar(db, "select count(*) from goals where goal_id = %s and kind = 'supplier_order'", goal_id) == 1
+
+
+def test_partial_goal_failure_keeps_work_started_reply(db, monkeypatch):
+    buyer_ids, _ = _seed_prototype(db)
+    _clear_team(db)
+    _make_positive_chats(db, list(buyer_ids.values()))
+    monkeypatch.setattr(agents, "run_job", lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("offline")))
+
+    q_id = staff_call(db, "select create_goal('question', 'What should we prepare for?', 'What should we prepare for?')")
+    plan = runner.handle_goal(db, q_id, AS_OF)["reply_view"]
+    items = [item["item"] for item in plan["items"]]
+    assert len(items) >= 2
+
+    goal_id = staff_call(db, "select create_goal('goal', 'Do all', null, %s::text[])", items)
+    real_create_job = store.create_job
+    calls = {"n": 0}
+
+    def flaky_create_job(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("db blip")
+        return real_create_job(*args, **kwargs)
+
+    monkeypatch.setattr(store, "create_job", flaky_create_job)
+    runner.run_team_pass(db, now=AS_OF_NOW, business_days=())
+
+    row = store.load_goal(db, goal_id)
+    assert len(store.load_goal_jobs(db, goal_id)) == 1
+    assert row["reply"] == "Work started (1 job(s) queued)."
+    assert row["finished_at"] is None

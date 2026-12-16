@@ -201,7 +201,15 @@ def handle_goal(db: Database, goal_id: int, as_of: date | None = None) -> dict:
             elif picked not in seen_items:
                 matched.append(plan_by_item[picked])
                 seen_items.add(picked)
-        ordered_matched = sorted(matched, key=lambda item: 0 if item["waits_for"] is None else 1)
+        queued_restock_skus, queued_follow_up_customer_ids = store.load_active_job_targets(db)
+        ordered_matched = [
+            item
+            for item in sorted(matched, key=lambda item: 0 if item["waits_for"] is None else 1)
+            if not (
+                (item["agent"] == "restock" and item["target"] in queued_restock_skus)
+                or (item["agent"] == "follow_up" and item["target"] in queued_follow_up_customer_ids)
+            )
+        ]
         job_ids_by_item: dict[str, int] = {}
         job_ids: list[int] = []
         created_items: list[PlanItemView] = []
@@ -245,6 +253,12 @@ def _run_restock_job(db: Database, job: dict, as_of: date) -> dict:
         result = {"status": "completed", "sku": sku, "order_id": existing_order["id"]}
         store.finish_job(db, job["id"], "completed", result)
         _record_action(db, job, "completed")
+        if not store.has_goal_turn(db, job["goal_id"], "supplier_order"):
+            order = store.load_supplier_order(db, existing_order["id"])
+            lines = order.get("lines", []) if order is not None else []
+            matching_line = next((line for line in lines if line["sku"] == sku), None)
+            packs = matching_line.get("drafted_packs", 0) if matching_line is not None else 0
+            store.add_goal_turn(db, job["goal_id"], "supplier_order", f"Drafted supplier order #{existing_order['id']} for {sku} ({packs} packs).")
         return result
     inputs = store.load_team_inputs(db, as_of)
     suggestions = calc.order_suggestions(inputs.products, inputs.events, as_of)
@@ -530,13 +544,23 @@ def run_team_pass(
             log.exception("Failed to handle waiting goal %s", goal["id"])
             try:
                 store.mark_goal_picked_up(db, goal["id"])
-                store.save_goal_reply(
-                    db,
-                    goal["id"],
-                    "Sorry, I could not answer that. Please ask again.",
-                    answers.empty_advice_view(),
-                    finished=not store.load_goal_jobs(db, goal["id"]),
-                )
+                existing_jobs = store.load_goal_jobs(db, goal["id"]) if goal["kind"] == "goal" else []
+                if existing_jobs:
+                    store.save_goal_reply(
+                        db,
+                        goal["id"],
+                        f"Work started ({len(existing_jobs)} job(s) queued).",
+                        ReplyView(advice_only=False, items=[], missed_work=[], refused_items=[]),
+                        finished=False,
+                    )
+                else:
+                    store.save_goal_reply(
+                        db,
+                        goal["id"],
+                        "Sorry, I could not answer that. Please ask again.",
+                        answers.empty_advice_view(),
+                        finished=True,
+                    )
             except Exception:
                 log.exception("Failed to save fallback reply for goal %s", goal["id"])
     if store.load_agents_paused(db) or (stop_event is not None and stop_event.is_set()):

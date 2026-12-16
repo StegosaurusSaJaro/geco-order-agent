@@ -350,7 +350,10 @@ def claim_next_job(db: Database) -> dict | None:
 
 def finish_job(db: Database, job_id: int, status: str, result: dict) -> None:
     with db.pool.connection() as conn, conn.transaction():
-        conn.execute("update jobs set status = %s, result = %s::jsonb where id = %s", (status, json.dumps(result), job_id))
+        conn.execute(
+            "update jobs set status = %s, result = %s::jsonb where id = %s and status <> 'completed'",
+            (status, json.dumps(result), job_id),
+        )
 
 
 def record_agent_action(db: Database, agent: str, action: str, reason: str, result: str) -> int:

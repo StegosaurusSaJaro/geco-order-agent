@@ -1152,16 +1152,19 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0, team_seconds
             try:
                 await _stop_task(team_task)
             finally:
+                wait_finished = True
                 try:
                     if active_pass is not None and not active_pass.done():
                         await asyncio.wait_for(asyncio.shield(active_pass), timeout=30.0)
                 except (asyncio.TimeoutError, Exception):
+                    wait_finished = False
                     log.exception("Team pass shutdown wait failed")
                 finally:
-                    try:
-                        await asyncio.to_thread(team_store.requeue_running_jobs, bot.db)
-                    except Exception:
-                        log.exception("Team shutdown requeue failed")
+                    if wait_finished:
+                        try:
+                            await asyncio.to_thread(team_store.requeue_running_jobs, bot.db)
+                        except Exception:
+                            log.exception("Team shutdown requeue failed")
 
     not_edited = ~filters.UpdateType.EDITED
     app = Application.builder().token(token).post_init(post_init).post_shutdown(post_shutdown).build()
