@@ -224,12 +224,13 @@ export default async function TeamPage({ searchParams }: TeamPageProps) {
             ordersByGoal={ordersByGoal}
             hasOlder={hasOlder}
             olderHref={olderHref}
+            agentsPaused={agentsPaused}
           />
           <SuggestedQuestions
             hasWaitingSupplierOrder={hasWaitingSupplierOrder}
             hasUnfinishedJobs={hasUnfinishedJobs}
           />
-          <ChatBox />
+          <ChatBox agentsPaused={agentsPaused} />
         </div>
         <TeamPanel
           jobs={jobs}
