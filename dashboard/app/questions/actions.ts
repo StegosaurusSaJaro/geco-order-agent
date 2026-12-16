@@ -28,7 +28,7 @@ type RpcResponse = {
 const QUESTIONS_PATH = '/questions';
 const STALE_VALUE_SQLSTATE = '22023';
 
-const SENT_TO_BUYER_MESSAGE = 'Sent to Buyer.';
+const ANSWER_SAVED_MESSAGE = 'Answer saved.';
 const ALREADY_HANDLED_MESSAGE = 'Already handled.';
 const CONFIRMED_MESSAGE = 'Confirmed.';
 const UNDONE_MESSAGE = 'Save undone.';
@@ -75,7 +75,7 @@ export async function answerQuestionAction(
     (supabase) =>
       supabase.rpc('answer_question', { p_id: id, p_answer: answer }),
     'answered',
-    SENT_TO_BUYER_MESSAGE,
+    ANSWER_SAVED_MESSAGE,
     ALREADY_HANDLED_MESSAGE
   );
 }
