@@ -4,6 +4,9 @@ from decimal import Decimal
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
+import httpx
+from telegram.error import TimedOut
+
 from conftest import answer, scalar
 from geco_bot import main
 
@@ -32,6 +35,28 @@ class FakeBot:
 
 def fake_app(fail_times: int = 0):
     return SimpleNamespace(bot=FakeBot(fail_times=fail_times))
+
+
+class TimeoutBot:
+    def __init__(self, cause: Exception, delivered: bool):
+        self.calls = []
+        self.send_calls = 0
+        self.cause = cause
+        self.delivered = delivered
+        self.timeouts_left = 1
+
+    async def send_message(self, chat_id, text, **kwargs):
+        self.send_calls += 1
+        if self.timeouts_left > 0:
+            self.timeouts_left -= 1
+            if self.delivered:
+                self.calls.append({"chat_id": chat_id, "text": text, **kwargs})
+            raise TimedOut() from self.cause
+        self.calls.append({"chat_id": chat_id, "text": text, **kwargs})
+
+
+def timeout_app(cause: Exception, delivered: bool):
+    return SimpleNamespace(bot=TimeoutBot(cause, delivered))
 
 
 def insert_answered_question(db, question_text, answer_text, user_id=CAFE, chat_id=CHAT):
@@ -185,6 +210,29 @@ def test_failed_send_retried_once_never_twice(bot, db, reader, monkeypatch):
     r3 = run(main.process_answers(app2, db))
     assert r3 == 0
     assert app2.bot.send_calls == calls_before_r3
+
+
+def test_answer_timeout_after_delivery_not_resent(bot, db, reader, monkeypatch):
+    _, qid = insert_answered_question(db, "Question 1?", "Answer 1.")
+    app = timeout_app(httpx.ReadTimeout("read timed out"), delivered=True)
+
+    run(main.process_answers(app, db))
+    run(main.process_answers(app, db))
+
+    assert len(app.bot.calls) == 1
+    assert app.bot.send_calls == 1
+    assert scalar(db, "select answer_sent_at is not null from open_questions where id = %s", qid) is True
+
+
+def test_answer_pool_timeout_still_retried_once(bot, db, reader, monkeypatch):
+    _, qid = insert_answered_question(db, "Question 1?", "Answer 1.")
+    app = timeout_app(httpx.PoolTimeout("pool timed out"), delivered=False)
+
+    assert run(main.process_answers(app, db)) == 0
+    assert scalar(db, "select answer_sent_at from open_questions where id = %s", qid) is None
+
+    assert run(main.process_answers(app, db)) == 1
+    assert len(app.bot.calls) == 1
 
 
 def test_unanswered_row_not_sent(bot, db, reader, monkeypatch):

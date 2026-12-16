@@ -11,6 +11,7 @@ from datetime import datetime
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
+import httpx
 from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -19,7 +20,7 @@ from telegram import (
     ReplyKeyboardRemove,
     Update,
 )
-from telegram.error import BadRequest, Forbidden, TelegramError
+from telegram.error import BadRequest, Forbidden, TelegramError, TimedOut
 from telegram.ext import Application, CallbackQueryHandler, ContextTypes, MessageHandler, filters
 
 from geco_bot import answers, curator, followups, learning, onboarding, orders
@@ -51,6 +52,7 @@ STALE_DRAFT_REPLY = "This draft has changed. Here is the latest one:"
 STALE_EDIT_NOT_SAVED = "Your last change was not saved. Send it again if you still need it."
 REFUSED_EDIT_UNCHANGED = "Your draft is unchanged. To change anything else, send that part again."
 CURATION_SHUTDOWN_TIMEOUT_SECONDS = curator.CURATION_TIMEOUT_SECONDS + 5
+UNSENT_TIMEOUTS = (httpx.ConnectTimeout, httpx.PoolTimeout)
 
 
 @dataclass
@@ -835,6 +837,10 @@ async def _run_curation(
             curating_ids.discard(item["id"])
 
 
+def _may_have_reached_buyer(exc: Exception) -> bool:
+    return isinstance(exc, TimedOut) and not isinstance(exc.__cause__, UNSENT_TIMEOUTS)
+
+
 async def process_answers(
     app: Application,
     db: Database,
@@ -864,13 +870,16 @@ async def process_answers(
                     await app.bot.send_message(chat_id=item["telegram_chat_id"], text=text)
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                if db.record_answer_send_failure(item["id"]):
+            except Exception as exc:
+                if _may_have_reached_buyer(exc):
+                    log.warning("Answer for question %s timed out after it was sent; not resending", item["id"])
+                elif db.record_answer_send_failure(item["id"]):
                     log.exception("Failed to send answer for question %s; will retry once", item["id"])
                     failed.append(item["id"])
+                    continue
                 else:
                     log.exception("Failed to send answer for question %s a second time; not retrying", item["id"])
-                continue
+                    continue
             db.clear_answer_send_failure(item["id"])
             sent += 1
             try:
@@ -934,13 +943,16 @@ async def process_follow_ups(app: Application, db: Database, now_settings=None, 
                 )
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                if db.record_follow_up_send_failure(item["id"]):
+            except Exception as exc:
+                if _may_have_reached_buyer(exc):
+                    log.warning("Follow-up %s timed out after it was sent; not resending", item["id"])
+                elif db.record_follow_up_send_failure(item["id"]):
                     log.exception("Failed to send follow-up %s; will retry once", item["id"])
                     failed.append(item["id"])
+                    continue
                 else:
                     log.exception("Failed to send follow-up %s a second time; not retrying", item["id"])
-                continue
+                    continue
             db.clear_follow_up_send_failure(item["id"])
             db.mark_follow_up_sent(item["id"])
             sent += 1

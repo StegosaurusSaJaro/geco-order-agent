@@ -6,6 +6,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
+import httpx
+from telegram.error import TimedOut
 from telegram.ext import CallbackQueryHandler
 
 from conftest import scalar
@@ -47,6 +49,28 @@ class FakeBot:
 
 def fake_app(fail_times: int = 0):
     return SimpleNamespace(bot=FakeBot(fail_times=fail_times))
+
+
+class TimeoutBot:
+    def __init__(self, cause: Exception, delivered: bool):
+        self.calls = []
+        self.send_calls = 0
+        self.cause = cause
+        self.delivered = delivered
+        self.timeouts_left = 1
+
+    async def send_message(self, chat_id, text, **kwargs):
+        self.send_calls += 1
+        if self.timeouts_left > 0:
+            self.timeouts_left -= 1
+            if self.delivered:
+                self.calls.append({"chat_id": chat_id, "text": text, **kwargs})
+            raise TimedOut() from self.cause
+        self.calls.append({"chat_id": chat_id, "text": text, **kwargs})
+
+
+def timeout_app(cause: Exception, delivered: bool):
+    return SimpleNamespace(bot=TimeoutBot(cause, delivered))
 
 
 def _set_cost(db, sku: str, cost: Decimal | None) -> None:
@@ -259,6 +283,34 @@ def test_failed_send_retried_once_never_twice(db):
     assert run(main.process_follow_ups(ok_app, db, BIZ_SETTINGS, now=BIZ_NOW)) == 1
     assert len(ok_app.bot.calls) == 1
     assert scalar(db, "select sent_at is not null from follow_ups where id = %s", fresh_id) is True
+
+
+def test_timeout_after_delivery_not_resent(db):
+    customer = db.customer_by_telegram_id(CAFE)
+    db.conversation_id(customer.id, CHAT)
+    fid = store.insert_follow_up(db, customer.id, None, "reminder")
+    app = timeout_app(httpx.ReadTimeout("read timed out"), delivered=True)
+
+    run(main.process_follow_ups(app, db, BIZ_SETTINGS, now=BIZ_NOW))
+    run(main.process_follow_ups(app, db, BIZ_SETTINGS, now=BIZ_NOW))
+
+    assert len(app.bot.calls) == 1
+    assert app.bot.send_calls == 1
+    assert scalar(db, "select sent_at is not null from follow_ups where id = %s", fid) is True
+
+
+def test_connect_timeout_still_retried_once(db):
+    customer = db.customer_by_telegram_id(CAFE)
+    db.conversation_id(customer.id, CHAT)
+    fid = store.insert_follow_up(db, customer.id, None, "reminder")
+    app = timeout_app(httpx.ConnectTimeout("connect timed out"), delivered=False)
+
+    assert run(main.process_follow_ups(app, db, BIZ_SETTINGS, now=BIZ_NOW)) == 0
+    assert scalar(db, "select claimed_at is null from follow_ups where id = %s", fid) is True
+
+    assert run(main.process_follow_ups(app, db, BIZ_SETTINGS, now=BIZ_NOW)) == 1
+    assert len(app.bot.calls) == 1
+    assert scalar(db, "select sent_at is not null from follow_ups where id = %s", fid) is True
 
 
 def test_stop_button_only_stops_own_chat(db, bot):
