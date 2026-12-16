@@ -1,5 +1,7 @@
+from dataclasses import replace
+
 from conftest import scalar
-from geco_bot.team import calc, runner
+from geco_bot.team import calc, runner, store
 from test_team_sql import pause, staff_call
 from test_team_store import (
     AS_OF,
@@ -37,6 +39,7 @@ def _goal_row(db, goal_id: int) -> dict:
 
 def test_question_creates_no_jobs(db):
     buyer_ids, _ = _seed_prototype(db)
+    _make_reachable(db, [buyer_ids[code] for code in ("B1", "B2", "B6", "B8")])
     goal_id, _ = _ask_and_handle(db)
 
     row = _goal_row(db, goal_id)
@@ -66,7 +69,8 @@ def test_question_creates_no_jobs(db):
 
 
 def test_unticked_item_creates_no_job(db):
-    _seed_prototype(db)
+    buyer_ids, _ = _seed_prototype(db)
+    _make_reachable(db, [buyer_ids["B1"]])
     _, question_result = _ask_and_handle(db)
     plan_items = question_result["reply_view"]["items"]
 
@@ -152,6 +156,7 @@ def test_restock_job_drafts_whole_packs(db):
 
 def test_follow_up_job_queues_but_does_not_send(db):
     buyer_ids, offer_ids = _seed_prototype(db)
+    _make_reachable(db, [buyer_ids[code] for code in ("B1", "B2", "B6", "B8")])
     _, question_result = _ask_and_handle(db)
     follow_up_items = [
         item["item"]
@@ -278,7 +283,8 @@ def test_turns_added(db):
 
 
 def test_every_action_recorded(db):
-    _seed_prototype(db)
+    buyer_ids, _ = _seed_prototype(db)
+    _make_reachable(db, [buyer_ids["B1"]])
     _, question_result = _ask_and_handle(db)
     plan_items = question_result["reply_view"]["items"]
     restock_item = next(item["item"] for item in plan_items if item["agent"] == "restock")
@@ -351,7 +357,8 @@ def test_sync_goal_turns_clears_resolved_missed_work(db):
 
 
 def test_failed_restock_fails_waiting_follow_up_and_finishes_goal(db, monkeypatch):
-    _seed_prototype(db)
+    buyer_ids, _ = _seed_prototype(db)
+    _make_reachable(db, [buyer_ids["B1"]])
     _, question_result = _ask_and_handle(db)
     plan_items = question_result["reply_view"]["items"]
     restock_item = next(
@@ -401,6 +408,7 @@ def test_failed_restock_fails_waiting_follow_up_and_finishes_goal(db, monkeypatc
 
 def test_unsent_follow_up_excluded_from_plan_and_blocks_duplicate_job(db):
     buyer_ids, _ = _seed_prototype(db)
+    _make_reachable(db, [buyer_ids["B1"]])
     _, first_question = _ask_and_handle(db)
     b1_item = next(
         item["item"]
@@ -432,7 +440,8 @@ def test_unsent_follow_up_excluded_from_plan_and_blocks_duplicate_job(db):
 
 
 def test_plan_limits_items_to_max_plan_items_with_restock_first(db):
-    _seed_prototype(db)
+    buyer_ids, _ = _seed_prototype(db)
+    _make_reachable(db, [buyer_ids[code] for code in ("B1", "B2", "B6", "B8")])
     with db.pool.connection() as conn, conn.transaction():
         for idx in range(1, 21):
             sku = f"EXTRA-LOW-{idx:02d}"
@@ -496,3 +505,57 @@ def test_run_pending_jobs_finishes_goal_after_supplier_order_sent(db):
         ]
     assert "finished" in turns
     assert _goal_row(db, goal_id)["finished_at"] is not None
+
+
+def _make_reachable(db, customer_ids: list[str], start_chat_id: int = 300001) -> None:
+    with db.pool.connection() as conn, conn.transaction():
+        for offset, customer_id in enumerate(customer_ids):
+            conn.execute(
+                "update conversations set telegram_chat_id = %s where customer_id = %s::uuid",
+                (start_chat_id + offset, customer_id),
+            )
+
+
+def test_plan_leaves_out_unreachable_buyer(db):
+    buyer_ids, _ = _seed_prototype(db)
+    _make_reachable(db, [buyer_ids["B1"]])
+
+    _, question_result = _ask_and_handle(db)
+    reply_view = question_result["reply_view"]
+    follow_up_targets = {item["target"] for item in reply_view["items"] if item["agent"] == "follow_up"}
+    missed_follow_up_targets = {m["target"] for m in reply_view["missed_work"] if m["kind"] == "follow_up"}
+
+    assert follow_up_targets == {buyer_ids["B1"]}
+    assert missed_follow_up_targets == {buyer_ids["B1"]}
+    for unreachable in ("B2", "B6", "B8"):
+        assert buyer_ids[unreachable] not in follow_up_targets
+        assert buyer_ids[unreachable] not in missed_follow_up_targets
+
+
+def test_do_all_queues_no_unreachable_follow_up(db):
+    buyer_ids, _ = _seed_prototype(db)
+    _make_reachable(db, [buyer_ids["B1"]])
+
+    inputs = store.load_team_inputs(db, AS_OF)
+    unfiltered_plan = runner.build_plan_view(replace(inputs, deliverable_customer_ids=None), AS_OF)
+    all_items = [item["item"] for item in unfiltered_plan["items"]]
+
+    goal_id, _ = _start_and_handle_goal(db, all_items, text="Do all")
+    with db.pool.connection() as conn:
+        follow_up_tasks = {
+            row["task"]
+            for row in conn.execute(
+                "select task from jobs where goal_id = %s and agent = 'follow_up'",
+                (goal_id,),
+            ).fetchall()
+        }
+
+    assert follow_up_tasks == {f"follow_up:{buyer_ids['B1']}"}
+
+
+def test_plan_without_deliverable_set_unchanged(db):
+    buyer_ids, _ = _seed_prototype(db)
+    inputs = store.load_team_inputs(db, AS_OF)
+    plan = runner.build_plan_view(replace(inputs, deliverable_customer_ids=None), AS_OF)
+    follow_up_targets = {item["target"] for item in plan["items"] if item["agent"] == "follow_up"}
+    assert follow_up_targets == {buyer_ids["B1"], buyer_ids["B2"], buyer_ids["B6"], buyer_ids["B8"]}

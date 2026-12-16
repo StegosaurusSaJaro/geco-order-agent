@@ -73,7 +73,7 @@ def _eligible_follow_ups(inputs: store.TeamInputs, as_of: date, *, require_deliv
 
 def _build_plan(inputs: store.TeamInputs, as_of: date) -> tuple[ReplyView, int]:
     orders = [s for s in calc.order_suggestions(inputs.products, inputs.events, as_of) if s.sku not in inputs.queued_restock_skus]
-    follow_ups = _eligible_follow_ups(inputs, as_of)
+    follow_ups = _eligible_follow_ups(inputs, as_of, require_deliverable=True)
     missed = calc.missed_work(orders, follow_ups, inputs.drafted_skus, inputs.sent_customer_ids)
     all_items: list[PlanItemView] = []
     restock_item_by_sku: dict[str, str] = {}
