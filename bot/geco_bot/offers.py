@@ -53,11 +53,12 @@ def best_offer(
     no_offer = BestOffer(unit_price=tier_price, offer=None, saving_per_unit=Decimal("0.00"))
     if not valid or cost is None:
         return no_offer
-    winner = max(valid, key=lambda o: (o.discount_pct, -o.id))
-    discounted = discounted_price(tier_price, winner.discount_pct)
     floor = price_floor(cost)
-    if discounted < floor:
+    above_floor = [o for o in valid if discounted_price(tier_price, o.discount_pct) >= floor]
+    if not above_floor:
         return no_offer
+    winner = max(above_floor, key=lambda o: (o.discount_pct, -o.id))
+    discounted = discounted_price(tier_price, winner.discount_pct)
     return BestOffer(
         unit_price=discounted,
         offer=winner,

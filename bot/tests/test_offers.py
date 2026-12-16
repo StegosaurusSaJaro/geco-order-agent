@@ -116,6 +116,34 @@ def test_offer_below_floor_not_applied(bot, db, reader, monkeypatch):
     assert scalar(db, "select offer_id from order_lines where order_id = %s", draft.order_id) is None
 
 
+def test_next_offer_used_when_biggest_is_below_floor(bot, db, reader, monkeypatch):
+    _set_cost(db, OAT, Decimal("25.00"))
+    small_id = _insert_offer(db, OAT, Decimal("5.00"))
+    big_id = _insert_offer(db, OAT, Decimal("15.00"))
+
+    now = datetime.now(timezone.utc)
+    result = offers.best_offer(
+        tier_price=Decimal("28.50"),
+        cost=Decimal("25.00"),
+        completed_orders=0,
+        offers=[
+            offers.Offer(small_id, OAT, Decimal("5.00"), now - timedelta(days=1), now + timedelta(days=1), 0, True),
+            offers.Offer(big_id, OAT, Decimal("15.00"), now - timedelta(days=1), now + timedelta(days=1), 0, True),
+        ],
+        now=now,
+    )
+    assert result.unit_price == Decimal("27.08")
+    assert result.offer is not None and result.offer.id == small_id
+    assert result.saving_per_unit == Decimal("1.42")
+
+    answer(reader, monkeypatch, intent="order", reply="Got it.", lines=ONE_OAT)
+    draft = run(bot.on_text(CAFE, CHAT, "2 ctn oat milk"))
+
+    assert "$27.08" in draft.text
+    assert scalar(db, "select unit_price from order_lines where order_id = %s", draft.order_id) == Decimal("27.08")
+    assert scalar(db, "select offer_id from order_lines where order_id = %s", draft.order_id) == small_id
+
+
 def test_offer_needs_completed_orders(bot, db, reader, monkeypatch):
     _set_cost(db, OAT, Decimal("18.00"))
     customer = db.customer_by_telegram_id(CAFE)
