@@ -1,3 +1,4 @@
+import Link from 'next/link';
 import type { JobRow } from './JobList';
 
 export type AgentActionRow = {
@@ -96,6 +97,12 @@ export function TeamPanel(props: TeamPanelProps) {
           </div>
         ))}
       </div>
+      <Link
+        href="/activity"
+        className="mt-3 inline-block text-[13px] font-medium text-foreground underline underline-offset-3 hover:text-muted-foreground"
+      >
+        See all activity
+      </Link>
     </aside>
   );
 }
