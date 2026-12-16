@@ -119,10 +119,13 @@ export function ChatThread({
   const pausedBanner = agentsPaused ? (
     <div
       role="status"
-      className="flex flex-wrap items-center justify-between gap-2 border-b border-[#fecaca] bg-[var(--destructive-soft)] px-4 py-2.5 text-sm text-[#991b1b]"
+      className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted px-4 py-2.5 text-sm text-foreground"
     >
-      <span>
-        <strong>All agents are paused.</strong> I can still answer questions.
+      <span className="flex items-center gap-2">
+        <span aria-hidden="true" className="size-2 shrink-0 rounded-full bg-[var(--dot-zinc)]" />
+        <span>
+          <strong>All agents are paused.</strong> I can still answer questions.
+        </span>
       </span>
       <PauseSwitch paused={true} variant="button" />
     </div>

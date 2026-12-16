@@ -1,6 +1,13 @@
 import Link from 'next/link';
 import type { JobRow } from './JobList';
 
+export const AGENT_NAMES: Record<string, string> = {
+  restock: 'Restock',
+  follow_up: 'Follow-up',
+  curator: 'Learning Curator',
+  learning_curator: 'Learning Curator',
+};
+
 export type AgentActionRow = {
   id: number;
   agent: string;
@@ -75,9 +82,9 @@ function buildRow(
 
 export function TeamPanel(props: TeamPanelProps) {
   const rows: AgentPanelRow[] = [
-    buildRow('Restock', ['restock'], props, true),
-    buildRow('Follow-up', ['follow_up'], props, false),
-    buildRow('Learning Curator', ['curator', 'learning_curator'], props, false),
+    buildRow(AGENT_NAMES.restock, ['restock'], props, true),
+    buildRow(AGENT_NAMES.follow_up, ['follow_up'], props, false),
+    buildRow(AGENT_NAMES.learning_curator, ['curator', 'learning_curator'], props, false),
   ];
 
   return (
