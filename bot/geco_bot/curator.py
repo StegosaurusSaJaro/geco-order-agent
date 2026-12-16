@@ -2,6 +2,7 @@ import asyncio
 from datetime import datetime, timedelta
 import inspect
 import re
+from typing import Literal, get_args
 import uuid
 from zoneinfo import ZoneInfo
 
@@ -11,7 +12,7 @@ from google.adk.models.google_llm import Gemini
 from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService
 from google.genai import types
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from geco_bot import answers
 
@@ -20,9 +21,14 @@ CHECK_AGAIN_DAYS = 180
 FOOD_SAFETY_CHECK_AGAIN_DAYS = 90
 MAX_TITLE_LENGTH = 120
 MAX_WORDING_LENGTH = 120
-MAX_TOPIC_LENGTH = 30
 MAX_EXTRA_WORDINGS = 5
+MAX_MATCHES = 3
 TIMEZONE = "Asia/Manila"
+DEFAULT_TOPIC = "general"
+Topic = Literal["delivery", "pickup", "payment", "ordering", "returns", "food_safety", "general"]
+TOPICS = get_args(Topic)
+CONFLICT_LINK = "conflicts_with"
+RELATED_LINK = "related_to"
 
 FOOD_SAFETY_WORDS = frozenset(
     {
@@ -84,20 +90,32 @@ _RETRY = types.HttpRetryOptions(attempts=4, initial_delay=2, exp_base=2, http_st
 _CURATOR_INSTRUCTION = (
     "You curate staff answers into a buyer-facing knowledge base.\n"
     "Given a buyer's question, the staff's answer, and up to 3 existing knowledge entries:\n"
-    "1. topic: short lowercase category (e.g. delivery, pickup, payment, ordering, allergens, general).\n"
+    f"1. topic: exactly one of {', '.join(TOPICS)}.\n"
     "2. wordings: up to 5 alternative ways a buyer might ask this question (no prices, stock counts, or discounts).\n"
     "3. conflicts_with: list of integer IDs from the provided existing entries that contradict this new answer (empty list if none).\n"
     "4. one_buyer: true if the answer applies only to one specific buyer or order, false if it is a general policy.\n"
-    "5. food_safety: true if the question or answer involves allergens, dietary restrictions, shelf life, expiration, or food safety."
+    "5. food_safety: true if the question or answer involves allergens, dietary restrictions, shelf life, expiration, or food safety.\n"
+    "6. related_ids: list of integer IDs from the provided existing entries about a closely related subject that do not contradict this new answer (empty list if none)."
 )
 
 
+def _sanitize_topic(raw: str | None) -> str:
+    cleaned = re.sub(r"[^a-z_]", "", re.sub(r"[\s-]+", "_", (raw or "").strip().lower()))
+    return cleaned if cleaned in TOPICS else DEFAULT_TOPIC
+
+
 class CuratorOutput(BaseModel):
-    topic: str
+    topic: Topic
     wordings: list[str]
     conflicts_with: list[int] = Field(default_factory=list)
+    related_ids: list[int] = Field(default_factory=list)
     one_buyer: bool
     food_safety: bool
+
+    @field_validator("topic", mode="before")
+    @classmethod
+    def _topic_on_list(cls, value):
+        return _sanitize_topic(value if isinstance(value, str) else None)
 
 
 def screen_answer(text: str) -> str | None:
@@ -109,12 +127,6 @@ def screen_answer(text: str) -> str | None:
     if _STOCK_PATTERN.search(stock_text):
         return "contains stock count"
     return None
-
-
-def _sanitize_topic(raw: str | None) -> str:
-    cleaned = re.sub(r"[^a-z0-9 _]", "", (raw or "").strip().lower())
-    cleaned = cleaned.strip()[:MAX_TOPIC_LENGTH].strip()
-    return cleaned or "general"
 
 
 def is_food_safety(
@@ -136,7 +148,7 @@ def _build_prompt(question: str, answer: str, matches: list[dict]) -> str:
         "Existing knowledge entries:",
     ]
     if matches:
-        for entry in matches[:3]:
+        for entry in matches[:MAX_MATCHES]:
             lines.append(
                 f"- id={entry['id']} | title={entry['title']} | topic={entry['topic']} | answer={entry['answer']}"
             )
@@ -183,6 +195,7 @@ async def curate_answer(
     *,
     model: str = "gemini-3.5-flash-lite",
     ai_fn=None,
+    staff_added: bool = False,
 ) -> int | None:
     if item.get("kind") != "policy":
         return None
@@ -192,7 +205,7 @@ async def curate_answer(
     if screen_answer(item["question"] or "") is not None or screen_answer(item["answer"] or "") is not None:
         return None
 
-    matches = list(db.search_knowledge(item["question"]))[:3]
+    matches = list(db.search_knowledge(item["question"]))[:MAX_MATCHES]
     prompt = _build_prompt(item["question"], item["answer"], matches)
 
     async def _call_ai() -> CuratorOutput:
@@ -201,22 +214,32 @@ async def curate_answer(
             raw = await raw
         return CuratorOutput.model_validate(raw)
 
-    topic = "general"
+    topic = DEFAULT_TOPIC
     ai_wordings: list[str] = []
     ai_food_safety = False
+    conflict_ids: list[int] = []
+    related_ids: list[int] = []
 
     try:
         output = await asyncio.wait_for(_call_ai(), timeout=CURATION_TIMEOUT_SECONDS)
     except asyncio.CancelledError:
         raise
     except Exception:
-        pass
+        if staff_added:
+            raise
     else:
-        if output.one_buyer:
+        if output.one_buyer and not staff_added:
             return None
         ai_wordings = output.wordings
         ai_food_safety = output.food_safety
-        topic = _sanitize_topic(output.topic)
+        topic = output.topic
+        match_ids = [entry["id"] for entry in matches]
+        conflict_ids = [entry_id for entry_id in match_ids if entry_id in set(output.conflicts_with)]
+        related_ids = [
+            entry_id
+            for entry_id in match_ids
+            if entry_id in set(output.related_ids) and entry_id not in conflict_ids
+        ]
 
     q_wording = item["question"].replace("\x00", "").strip()[:MAX_WORDING_LENGTH]
     seen: set[str] = {q_wording.casefold()} if q_wording else set()
@@ -263,4 +286,6 @@ async def curate_answer(
         status=status,
         check_again_on=check_again_on,
         approved_by=None,
+        links=[(entry_id, CONFLICT_LINK) for entry_id in conflict_ids]
+        + [(entry_id, RELATED_LINK) for entry_id in related_ids],
     )

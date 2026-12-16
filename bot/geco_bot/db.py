@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -983,7 +984,7 @@ class Database:
                 " from conversations c"
                 " where q.id = ("
                 "     select id from open_questions"
-                "     where answer is not null and answer_sent_at is null"
+                "     where answer is not null and answer_sent_at is null and conversation_id is not null"
                 "     order by answered_at nulls last, id"
                 "     limit 1"
                 "     for update skip locked"
@@ -991,6 +992,30 @@ class Database:
                 " returning q.id, q.conversation_id::text, q.question, q.kind, q.sku, q.fact, q.food_safety, q.answer, c.telegram_chat_id"
             ).fetchone()
         return row
+
+    def claim_staff_entry(self, retry_after_seconds: int) -> dict | None:
+        with self.pool.connection() as conn:
+            return conn.execute(
+                "update open_questions set curation_claimed_at = now()"
+                " where id = ("
+                "     select id from open_questions"
+                "     where conversation_id is null and answer is not null and curated_at is null"
+                "     and (curation_claimed_at is null"
+                "          or curation_claimed_at < now() - make_interval(secs => %s))"
+                "     order by answered_at nulls last, id"
+                "     limit 1"
+                "     for update skip locked"
+                " )"
+                " returning id, question, kind, sku, fact, food_safety, answer",
+                (retry_after_seconds,),
+            ).fetchone()
+
+    def mark_staff_entry_curated(self, question_id: int) -> None:
+        with self.pool.connection() as conn:
+            conn.execute(
+                "update open_questions set curated_at = now() where id = %s and conversation_id is null",
+                (question_id,),
+            )
 
     def clear_answer_sent(self, question_id: int) -> None:
         with self.pool.connection() as conn:
@@ -1028,6 +1053,7 @@ class Database:
         status: str,
         approved_by: str | None,
         check_again_on: date,
+        links: Sequence[tuple[int, str]] = (),
     ) -> int:
         with self.pool.connection() as conn:
             row = conn.execute(
@@ -1037,6 +1063,12 @@ class Database:
                 " returning id",
                 (title, topic, answer, wordings, audience, source, status, approved_by, check_again_on),
             ).fetchone()
+            for to_id, kind in links:
+                conn.execute(
+                    "insert into knowledge_links (from_id, to_id, kind) values (%s, %s, %s)"
+                    " on conflict do nothing",
+                    (row["id"], to_id, kind),
+                )
         return row["id"]
 
     def claim_due_follow_up(self, now_settings=None, now: datetime | None = None) -> dict | None:
