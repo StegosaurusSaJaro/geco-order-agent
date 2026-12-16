@@ -23,6 +23,8 @@ ACCOUNT_TELEGRAM_ID = -100001
 CHAT_ID_BASE = 900000
 MISSING_KEY_EXIT = 2
 RIGHT, ASKED, WRONG = "right", "asked", "wrong"
+TAUGHT_OUTCOMES = {"started", "added", "ask_amount"}
+MIN_TAUGHT_SHARE = 0.5
 
 
 class ScriptedReader(Reader):
@@ -89,7 +91,7 @@ async def read_all(reader, db, customer, cases: list[dict], message_ids: list[st
     return results, logged
 
 
-def teach_logged(db, customer, cases: list[dict], conversation_ids: list[str], logged) -> list[str]:
+def teach_logged(db, customer, cases: list[dict], conversation_ids: list[str], logged) -> list[tuple[str, str, str | None]]:
     taught = []
     for index, rows in logged:
         case_words = {learning.normalize_word(w): sku for w, sku in cases[index]["teach"].items()}
@@ -101,11 +103,13 @@ def teach_logged(db, customer, cases: list[dict], conversation_ids: list[str], l
             if sku is None or word in db.known_words(customer.id):
                 continue
             outcome, _, _ = db.add_chosen_word(row["id"], customer, conversation_ids[index], sku)
-            taught.append(f"{word} -> {sku} ({outcome})")
+            taught.append((word, sku, outcome))
     return taught
 
 
 def table(cases, before, after, taught) -> tuple[str, bool]:
+    teach_words = {learning.normalize_word(w) for case in cases for w in case["teach"]}
+    taught_count = sum(1 for _, _, outcome in taught if outcome in TAUGHT_OUTCOMES)
     lines = ["#  | BEFORE | AFTER  | TEXT | AFTER GOT"]
     for i, case in enumerate(cases):
         lines.append(f"{i + 1:<2} | {before[i][0]:<6} | {after[i][0]:<6} | {case['text']} | {after[i][1]}")
@@ -116,13 +120,15 @@ def table(cases, before, after, taught) -> tuple[str, bool]:
     asked_after = [i + 1 for i in range(len(cases)) if before[i][0] == RIGHT and after[i][0] == ASKED]
     lines.append(f"right before, asked after: {asked_after or 'none'}")
     lines.append(f"right before, wrong after: {lost or 'none'}")
-    lines.append(f"taught ({len(taught)}): " + "; ".join(taught))
-    ok = counts["after"][RIGHT] > counts["before"][RIGHT] and not lost
+    lines.extend(f"teach: {word} -> {sku} ({outcome})" for word, sku, outcome in taught)
+    lines.append(f"taught: {taught_count} of {len(teach_words)}")
+    enough_taught = taught_count >= len(teach_words) * MIN_TAUGHT_SHARE
+    ok = counts["after"][RIGHT] > counts["before"][RIGHT] and not lost and enough_taught
     lines.append("COMPARE: " + ("PASS" if ok else "FAIL"))
     return "\n".join(lines) + "\n", ok
 
 
-async def run(reader_factory, db, cases: list[dict]) -> tuple[list, list, list[str]]:
+async def run(reader_factory, db, cases: list[dict]) -> tuple[list, list, list[tuple[str, str, str | None]]]:
     customer = db.customer_by_telegram_id(ACCOUNT_TELEGRAM_ID)
     conversation_ids = [db.conversation_id(customer.id, CHAT_ID_BASE + i) for i in range(len(cases))]
     message_ids = [
