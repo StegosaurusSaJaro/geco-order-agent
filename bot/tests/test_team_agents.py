@@ -14,6 +14,15 @@ def _ask_and_handle(db, text: str = "What should we prepare for?") -> tuple[int,
     return goal_id, result
 
 
+def _make_reachable(db, customer_ids: list[str], start_chat_id: int = 300001) -> None:
+    with db.pool.connection() as conn, conn.transaction():
+        for offset, customer_id in enumerate(customer_ids):
+            conn.execute(
+                "update conversations set telegram_chat_id = %s where customer_id = %s::uuid",
+                (start_chat_id + offset, customer_id),
+            )
+
+
 def _ask_and_handle_suggested(db, text: str = "What should we prepare for?") -> tuple[int, dict]:
     goal_id = staff_call(db, "select create_goal('question', %s, %s)", text, text)
     result = runner.handle_goal(db, goal_id, AS_OF)
@@ -170,6 +179,7 @@ def test_restock_cannot_message_a_buyer(db, monkeypatch):
 
 def test_follow_up_cannot_draft_supplier_order(db, monkeypatch):
     buyer_ids, offer_ids = _seed_prototype(db)
+    _make_reachable(db, [buyer_ids["B1"]])
 
     def fake_invoke(agent_name, model, instruction, prompt, schema):
         if agent_name == "operations":
@@ -222,6 +232,7 @@ def test_missing_or_empty_file_stops_with_its_name(tmp_path, target_file, mode):
 
 def test_ai_cannot_add_items_or_change_amounts(db, monkeypatch):
     buyer_ids, offer_ids = _seed_prototype(db)
+    _make_reachable(db, [buyer_ids[code] for code in ("B1", "B2", "B6", "B8")])
 
     def fake_ops_invented(agent_name, model, instruction, prompt, schema):
         return context.ChatDecision(
@@ -309,6 +320,7 @@ def test_ai_cannot_add_items_or_change_amounts(db, monkeypatch):
 
 def test_failed_check_goes_back_once(db, monkeypatch):
     buyer_ids, offer_ids = _seed_prototype(db)
+    _make_reachable(db, [buyer_ids[code] for code in ("B1", "B2", "B6", "B8")])
 
     ops_prompts: list[str] = []
 
@@ -457,6 +469,7 @@ def test_failed_check_goes_back_once(db, monkeypatch):
 
 def test_ai_failure_falls_back_to_fixed_rules(db, monkeypatch):
     buyer_ids, offer_ids = _seed_prototype(db)
+    _make_reachable(db, [buyer_ids[code] for code in ("B1", "B2", "B6", "B8")])
 
     def fake_invoke_down(agent_name, model, instruction, prompt, schema):
         raise RuntimeError("model down")
@@ -501,6 +514,7 @@ def test_ai_failure_falls_back_to_fixed_rules(db, monkeypatch):
 
 def test_jobs_reason_keeps_code_offer_id_when_ai_rewrites_reason(db, monkeypatch):
     buyer_ids, offer_ids = _seed_prototype(db)
+    _make_reachable(db, [buyer_ids["B1"]])
     cream_id = offer_ids["OFFER-CREAM"]
 
     def fake_ops(agent_name, model, instruction, prompt, schema):
@@ -535,6 +549,7 @@ def test_jobs_reason_keeps_code_offer_id_when_ai_rewrites_reason(db, monkeypatch
 
 def test_follow_up_cannot_swap_planned_kind_or_offer(db, monkeypatch):
     buyer_ids, _ = _seed_prototype(db)
+    _make_reachable(db, [buyer_ids["B1"]])
 
     def fake_down(agent_name, model, instruction, prompt, schema):
         raise RuntimeError("model down")
@@ -662,6 +677,7 @@ def test_invoke_llm_timeout_falls_back_to_fixed_rules(db, monkeypatch):
 
 def test_bad_answer_twice_falls_back_to_step15_and_refill_skips(db, monkeypatch):
     buyer_ids, offer_ids = _seed_prototype(db)
+    _make_reachable(db, [buyer_ids["B1"]])
 
     def fake_down(agent_name, model, instruction, prompt, schema):
         raise RuntimeError("model down")
@@ -736,3 +752,26 @@ def test_bad_answer_twice_falls_back_to_step15_and_refill_skips(db, monkeypatch)
     assert b1_row["result"]["kind"] == "offer"
     assert b1_row["result"]["offer_id"] == offer_ids["OFFER-CREAM"]
     assert scalar(db, "select count(*) from follow_ups where customer_id = %s and offer_id = %s and sent_at is null", buyer_ids["B1"], offer_ids["OFFER-CREAM"]) == 1
+
+
+def test_operations_prompt_skips_unreachable_and_queued_buyers(db):
+    buyer_ids, _ = _seed_prototype(db)
+    _make_reachable(db, [buyer_ids["B1"], buyer_ids["B2"]])
+    goal_id = staff_call(
+        db,
+        "select create_goal('goal', %s, null, %s::text[])",
+        "Follow up Sunrise Bakery",
+        [f"Follow up Sunrise Bakery ({buyer_ids['B2']}): reminder"],
+    )
+    with db.pool.connection() as conn, conn.transaction():
+        conn.execute(
+            "insert into jobs (goal_id, agent, task, reason, status) values (%s, 'follow_up', %s, 'already queued', 'queued')",
+            (goal_id, f"follow_up:{buyer_ids['B2']}"),
+        )
+
+    inputs = store.load_team_inputs(db, AS_OF)
+    prompt = agents._build_operations_prompt(inputs, AS_OF, None, None)
+
+    assert f"follow_up:{buyer_ids['B1']}" in prompt
+    for skipped in ("B2", "B6", "B8"):
+        assert f"follow_up:{buyer_ids[skipped]}" not in prompt
