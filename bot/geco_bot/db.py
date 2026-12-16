@@ -71,7 +71,6 @@ class Database:
             check=ConnectionPool.check_connection,
             open=True,
         )
-        self._answer_send_failures: set[int] = set()
         self._follow_up_send_failures: set[int] = set()
 
     def close(self):
@@ -1016,22 +1015,6 @@ class Database:
                 "update open_questions set curated_at = now() where id = %s and conversation_id is null",
                 (question_id,),
             )
-
-    def clear_answer_sent(self, question_id: int) -> None:
-        with self.pool.connection() as conn:
-            conn.execute(
-                "update open_questions set answer_sent_at = null where id = %s",
-                (question_id,),
-            )
-
-    def record_answer_send_failure(self, question_id: int) -> bool:
-        if question_id in self._answer_send_failures:
-            return False
-        self._answer_send_failures.add(question_id)
-        return True
-
-    def clear_answer_send_failure(self, question_id: int) -> None:
-        self._answer_send_failures.discard(question_id)
 
     def has_knowledge_source(self, source: str) -> bool:
         with self.pool.connection() as conn:

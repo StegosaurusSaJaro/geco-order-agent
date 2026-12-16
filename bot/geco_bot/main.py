@@ -294,11 +294,6 @@ class OrderBot:
             question_text,
             reading,
             knowledge_entries,
-            now=self.now_fn() if self.now_fn else None,
-            business_days=self.business_days,
-            business_start_hour=self.business_start_hour,
-            business_end_hour=self.business_end_hour,
-            business_timezone=self.business_timezone,
         )
         question_with_lines = reading.intent == "question" and bool(reading.lines)
         extra_follow_ups: list[Reply] = []
@@ -565,7 +560,7 @@ class OrderBot:
             return None
         self.db.save_message(conversation_id, "in", "customer", "button", answers.FACT_CALLBACK)
         if choice == learning.NONE_CHOICE:
-            text = answers.UNKNOWN_FACT_REPLY
+            text = answers.UNKNOWN_REPLY
             self.db.open_question(
                 conversation_id,
                 "",

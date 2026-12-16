@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 from telegram.ext import CallbackQueryHandler
 
 from conftest import answer, scalar, with_line_defaults
-from geco_bot import main
+from geco_bot import answers, main
 
 CAFE = -100001
 OTHER_CAFE = -100002
@@ -49,7 +49,7 @@ def test_unknown_fact_asks_staff(bot, db, reader, monkeypatch):
     assert re.search(r"\bno\b", lower) is None
     assert "not gluten free" not in lower
     assert "not gluten-free" not in lower
-    assert "team" in lower and "check" in lower
+    assert reply.text == answers.UNKNOWN_REPLY
     with db.pool.connection() as conn:
         row = conn.execute(
             "select kind, sku, fact, food_safety from open_questions order by id desc limit 1"
@@ -72,7 +72,7 @@ def test_unconfirmed_fact_is_not_used(bot, db, reader, monkeypatch):
     assert re.search(r"\bno\b", lower) is None
     assert "not gluten free" not in lower
     assert "not gluten-free" not in lower
-    assert "team" in lower and "check" in lower
+    assert reply.text == answers.UNKNOWN_REPLY
     with db.pool.connection() as conn:
         row = conn.execute(
             "select kind, sku, fact, food_safety from open_questions order by id desc limit 1"
@@ -206,7 +206,7 @@ def test_food_safety_never_sends_ai_reply(bot, db, reader, monkeypatch):
     )
     reply_unmatched = run(bot.on_text(CAFE, CHAT, "is milk gluten free?"))
     assert "not gluten free" not in reply_unmatched.text.lower()
-    assert "team" in reply_unmatched.text.lower() and "check" in reply_unmatched.text.lower()
+    assert reply_unmatched.text == answers.UNKNOWN_REPLY
     row = scalar(
         db,
         "select jsonb_build_object('kind', kind, 'sku', sku, 'fact', fact, 'food_safety', food_safety)"
@@ -225,7 +225,7 @@ def test_food_safety_never_sends_ai_reply(bot, db, reader, monkeypatch):
     )
     reply_refused_id = run(bot.on_text(CAFE, CHAT, "is oat milk gluten free?"))
     assert "not gluten free" not in reply_refused_id.text.lower()
-    assert "team" in reply_refused_id.text.lower() and "check" in reply_refused_id.text.lower()
+    assert reply_refused_id.text == answers.UNKNOWN_REPLY
 
     answer(
         reader,
@@ -284,8 +284,7 @@ def test_fact_button_tap_answers_or_asks_staff(bot, db, reader, monkeypatch):
     assert oat_query.message.reply_text.await_args.args[0] == "Oat Milk 1L is gluten free."
 
     _, almond_query = _tap_fact(bot, f"fact:gluten_free:{ALMOND}", user_id=CAFE)
-    almond_text = almond_query.message.reply_text.await_args.args[0].lower()
-    assert "team" in almond_text and "check" in almond_text
+    assert almond_query.message.reply_text.await_args.args[0] == answers.UNKNOWN_REPLY
     row_almond = scalar(
         db,
         "select jsonb_build_object('kind', kind, 'sku', sku, 'fact', fact, 'food_safety', food_safety)"
@@ -294,8 +293,7 @@ def test_fact_button_tap_answers_or_asks_staff(bot, db, reader, monkeypatch):
     assert row_almond == {"kind": "product_fact", "sku": ALMOND, "fact": "gluten_free", "food_safety": True}
 
     _, none_query = _tap_fact(bot, "fact:gluten_free:none", user_id=CAFE)
-    none_text = none_query.message.reply_text.await_args.args[0].lower()
-    assert "team" in none_text and "check" in none_text
+    assert none_query.message.reply_text.await_args.args[0] == answers.UNKNOWN_REPLY
     row_none = scalar(
         db,
         "select jsonb_build_object('kind', kind, 'sku', sku, 'fact', fact, 'food_safety', food_safety)"

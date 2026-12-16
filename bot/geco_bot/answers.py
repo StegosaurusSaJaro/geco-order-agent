@@ -1,12 +1,10 @@
 from dataclasses import dataclass
-from datetime import datetime
 
 from geco_bot import orders
-from geco_bot.config import Settings
 
 FOOD_SAFETY_FACTS = frozenset({"gluten_free", "contains_nuts", "halal"})
 FACT_CALLBACK = "fact"
-UNKNOWN_FACT_REPLY = "I don't have that information right now. Please contact your account team for this one."
+UNKNOWN_REPLY = "I don't have that information right now. Please contact your account team for this one."
 UNCLEAR_PRODUCT_REPLY = "Which product are you asking about?"
 
 _FACT_TEMPLATES = {
@@ -22,7 +20,7 @@ _FACT_TEMPLATES = {
 def fact_reply(product_name: str, fact: str, value: str | None) -> str:
     template = _FACT_TEMPLATES.get((fact, value))
     if template is None:
-        return UNKNOWN_FACT_REPLY
+        return UNKNOWN_REPLY
     return template.format(name=product_name)
 
 
@@ -40,11 +38,6 @@ def resolve_answer(
     question_text: str,
     reading,
     knowledge_entries: list[dict] | None = None,
-    now: datetime | None = None,
-    business_days: tuple[int, ...] = Settings.business_days,
-    business_start_hour: int = Settings.business_start_hour,
-    business_end_hour: int = Settings.business_end_hour,
-    business_timezone: str = Settings.business_timezone,
 ) -> AnswerOutcome:
     answer_id = getattr(reading, "answer_id", None)
     if answer_id is not None:
@@ -82,8 +75,8 @@ def resolve_answer(
             fact=reading.fact_name,
             food_safety=True,
         )
-        return AnswerOutcome(text=UNKNOWN_FACT_REPLY)
+        return AnswerOutcome(text=UNKNOWN_REPLY)
     if getattr(reading, "intent", None) == "question" and not orders.placeholder_skus(getattr(reading, "reply", "") or ""):
         db.open_question(conversation_id, question_text, "policy", food_safety=False)
-        return AnswerOutcome(text=UNKNOWN_FACT_REPLY)
+        return AnswerOutcome(text=UNKNOWN_REPLY)
     return AnswerOutcome()
