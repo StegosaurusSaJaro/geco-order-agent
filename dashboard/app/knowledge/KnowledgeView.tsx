@@ -22,6 +22,7 @@ import { Card, CardHeader, CardTitle } from '@/components/ui/card';
 import { formatDateTime } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { KnowledgeGraph } from './KnowledgeGraph';
+import { settleAnswersAction, type SettleMode } from './actions';
 import { TOPICS, TOPIC_LABELS, type KnowledgeTopic, type ProductFactKey } from './topics';
 
 const VIEW_STORAGE_KEY = 'kbView';
@@ -344,6 +345,26 @@ export function KnowledgeView({
     );
   };
 
+  const settleSelected = (other: KnowledgeEntryItem, mode: SettleMode) => {
+    if (!selectedEntry) return;
+    runAction(
+      () =>
+        settleAnswersAction({
+          keepId: selectedEntry.id,
+          otherId: other.id,
+          mode,
+          keepStatus: selectedEntry.status,
+          otherStatus: other.status,
+          keepAnswer: selectedEntry.answer,
+          otherAnswer: other.answer,
+        }),
+      mode === 'keep'
+        ? `Kept: ${selectedEntry.title}`
+        : `Marked still correct: ${selectedEntry.title}`,
+      null
+    );
+  };
+
   const toEntries = (ids: number[]) =>
     ids.map((id) => entryById.get(id)).filter((item): item is KnowledgeEntryItem => Boolean(item));
   const selectedConflicts = selectedEntry ? toEntries(conflictsByEntry.get(selectedEntry.id) ?? []) : [];
@@ -552,6 +573,23 @@ export function KnowledgeView({
                     </div>
                     <p className="mt-1 break-words">“{other.answer}”</p>
                     <p className="mt-1 text-red-950/80">Settle it before you confirm.</p>
+                    <div className="mt-2.5 flex flex-wrap gap-2">
+                      <Button type="button" disabled={pending} onClick={() => settleSelected(other, 'keep')}>
+                        Keep this one
+                      </Button>
+                      <Button type="button" variant="outline" disabled={pending} onClick={() => settleSelected(other, 'still_correct')}>
+                        Still correct
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        disabled={pending}
+                        onClick={undoSelected}
+                        className="border-red-200 text-destructive hover:text-destructive"
+                      >
+                        Stop using
+                      </Button>
+                    </div>
                   </div>
                 ))}
                 {selectedEntry ? (
