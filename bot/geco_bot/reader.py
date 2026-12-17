@@ -307,6 +307,14 @@ def sheet_to_text(data: bytes, ext: str) -> str:
     return table_text(values)
 
 
+TRANSCRIBE_INSTRUCTION = (
+    "Write down exactly what is said in the audio, word for word, in the language spoken. "
+    "Do not answer, translate, summarise or add anything. "
+    "If there is no speech, return an empty reply."
+)
+TRANSCRIBE_PROMPT = "Write down what is said in this audio."
+
+
 class Reader:
     def __init__(self, catalog: list[dict], unit_codes: list[str], model: str, fallback_model: str):
         self.models = [model, fallback_model]
@@ -439,3 +447,41 @@ class Reader:
         if final is None:
             raise RuntimeError("no final response from model")
         return self.schema.model_validate_json(final)
+
+    async def transcribe(self, audio: bytes, mime: str) -> str:
+        parts = [types.Part.from_bytes(data=audio, mime_type=mime), types.Part(text=TRANSCRIBE_PROMPT)]
+        for model in self.models:
+            try:
+                return (await self.run_transcript(model, parts)).strip()
+            except Exception:
+                log.exception("transcribe model %s failed", model)
+        return ""
+
+    async def run_transcript(self, model: str, parts: list[types.Part]) -> str:
+        agent = LlmAgent(
+            name="voice_transcriber",
+            model=Gemini(model=model, retry_options=RETRY),
+            instruction=TRANSCRIBE_INSTRUCTION,
+            include_contents="none",
+            disallow_transfer_to_parent=True,
+            disallow_transfer_to_peers=True,
+            generate_content_config=types.GenerateContentConfig(
+                temperature=0,
+                thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW),
+            ),
+        )
+        sessions = InMemorySessionService()
+        session_id = str(uuid.uuid4())
+        await sessions.create_session(app_name=APP_NAME, user_id="customer", session_id=session_id)
+        runner = Runner(app_name=APP_NAME, agent=agent, session_service=sessions)
+        content = types.Content(role="user", parts=parts)
+        final = None
+        async for event in runner.run_async(
+            user_id="customer", session_id=session_id, new_message=content,
+            run_config=RunConfig(max_llm_calls=MAX_LLM_CALLS),
+        ):
+            if event.is_final_response() and event.content and event.content.parts:
+                final = "".join(part.text or "" for part in event.content.parts)
+        if final is None:
+            raise RuntimeError("no final response from model")
+        return final

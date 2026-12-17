@@ -5,9 +5,10 @@ import io
 import logging
 import threading
 import time
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
@@ -20,6 +21,7 @@ from telegram import (
     ReplyKeyboardRemove,
     Update,
 )
+from telegram.warnings import PTBDeprecationWarning
 from telegram.error import BadRequest, Forbidden, TelegramError, TimedOut
 from telegram.ext import Application, CallbackQueryHandler, ContextTypes, MessageHandler, filters
 
@@ -36,6 +38,10 @@ log = logging.getLogger(__name__)
 UNKNOWN_SENDER = "Sorry, this Telegram account is not registered with GECO. Please contact your account manager."
 READ_FAILED = "Sorry, I couldn't read that, please try again"
 FILES_LATER = "Please type your order as a message for now"
+VOICE_MAX_SECONDS = 60
+VOICE_DEFAULT_MIME = "audio/ogg"
+VOICE_TOO_LONG = "That voice note is too long for me. Please type your order or send a shorter voice note."
+VOICE_NO_TEXT = "I could not make out that voice note. Please type your order."
 CONFIRM_REPLIES = {
     "held": "Our staff will check this order and get back to you.",
     "handled": "This order was already handled.",
@@ -1116,16 +1122,25 @@ async def process_send_now(
     return sent
 
 
+def voice_seconds(voice) -> float | None:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", PTBDeprecationWarning)
+        duration = voice.duration
+    if isinstance(duration, timedelta):
+        return duration.total_seconds()
+    return duration
+
+
+def voice_too_long(duration_seconds: float | None) -> bool:
+    return duration_seconds is None or duration_seconds > VOICE_MAX_SECONDS
+
+
 def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0, team_seconds: float = 5.0) -> Application:
-    async def text_handler(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
-        msg = update.effective_message
-        user = update.effective_user
-        if msg is None or user is None or msg.text is None:
-            return
+    async def answer_text(msg, user, text: str):
         reply = await bot.on_text(
             user.id,
             msg.chat_id,
-            msg.text,
+            text,
             msg.message_id,
             first_name=user.first_name,
             last_name=user.last_name,
@@ -1138,6 +1153,33 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0, team_seconds
         )
         await msg.reply_text(reply.text, reply_markup=markup)
         await send_follow_ups(msg, reply)
+
+    async def text_handler(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
+        msg = update.effective_message
+        user = update.effective_user
+        if msg is None or user is None or msg.text is None:
+            return
+        await answer_text(msg, user, msg.text)
+
+    async def voice_handler(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
+        msg = update.effective_message
+        user = update.effective_user
+        if msg is None or user is None or msg.voice is None:
+            return
+        if voice_too_long(voice_seconds(msg.voice)):
+            await msg.reply_text(VOICE_TOO_LONG)
+            return
+        try:
+            tg_file = await msg.voice.get_file()
+            audio = bytes(await tg_file.download_as_bytearray())
+            transcript = await bot.reader.transcribe(audio, msg.voice.mime_type or VOICE_DEFAULT_MIME)
+        except Exception:
+            log.exception("Voice note could not be read")
+            transcript = ""
+        if not transcript:
+            await msg.reply_text(VOICE_NO_TEXT)
+            return
+        await answer_text(msg, user, transcript)
 
     async def contact_handler(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         msg = update.effective_message
@@ -1404,6 +1446,7 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0, team_seconds
     app.add_handler(MessageHandler(filters.CONTACT & not_edited, contact_handler))
     app.add_handler(CallbackQueryHandler(button_handler, pattern=r"^(confirm|cancel|receipt):"))
     app.add_handler(CallbackQueryHandler(signup_handler, pattern=r"^signup:(submit|restart)$"))
+    app.add_handler(MessageHandler(filters.VOICE & not_edited, voice_handler))
     app.add_handler(CallbackQueryHandler(button_handler, pattern=f"^{learning.WORD_CALLBACK}:"))
     app.add_handler(CallbackQueryHandler(button_handler, pattern=f"^{answers.FACT_CALLBACK}:"))
     app.add_handler(CallbackQueryHandler(followup_handler, pattern=rf"^{followups.STOP_CALLBACK}:\d+$"))
