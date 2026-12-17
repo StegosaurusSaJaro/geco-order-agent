@@ -18,8 +18,8 @@ SOLD_SQL_WINDOW = (
     "select coalesce(sum(ol.quantity), 0) as qty from order_lines ol"
     " join orders o on o.id = ol.order_id and o.version = ol.version"
     " where ol.sku = %s and o.status in ('confirmed', 'fulfilled')"
-    " and coalesce(o.confirmed_at, o.created_at) >= (%s::date - %s) at time zone 'Asia/Manila'"
-    " and coalesce(o.confirmed_at, o.created_at) < (%s::date + 1) at time zone 'Asia/Manila'"
+    " and coalesce(o.confirmed_at, o.created_at) >= ((%s::date - %s)::timestamp at time zone 'Asia/Manila')"
+    " and coalesce(o.confirmed_at, o.created_at) < ((%s::date + 1)::timestamp at time zone 'Asia/Manila')"
 )
 FIXTURE_TELEGRAM_ID = 987654321
 FIXTURE_PHONE = "+63917555019"
@@ -97,8 +97,8 @@ def test_account_totals_and_top_product_match_sql(db):
         total = scalar(
             db,
             "select coalesce(sum(o.total), 0) from orders o where o.customer_id = %s and o.status in ('confirmed', 'fulfilled')"
-            " and coalesce(o.confirmed_at, o.created_at) >= (%s::date - 89) at time zone 'Asia/Manila'"
-            " and coalesce(o.confirmed_at, o.created_at) < (%s::date + 1) at time zone 'Asia/Manila'",
+            " and coalesce(o.confirmed_at, o.created_at) >= ((%s::date - 89)::timestamp at time zone 'Asia/Manila')"
+            " and coalesce(o.confirmed_at, o.created_at) < ((%s::date + 1)::timestamp at time zone 'Asia/Manila')",
             customer_id,
             AS_OF,
             AS_OF,
@@ -107,8 +107,8 @@ def test_account_totals_and_top_product_match_sql(db):
             db,
             "select p.name, sum(ol.quantity) as qty from order_lines ol join orders o on o.id = ol.order_id and o.version = ol.version"
             " join products p on p.sku = ol.sku where o.customer_id = %s and o.status in ('confirmed', 'fulfilled')"
-            " and coalesce(o.confirmed_at, o.created_at) >= (%s::date - 89) at time zone 'Asia/Manila'"
-            " and coalesce(o.confirmed_at, o.created_at) < (%s::date + 1) at time zone 'Asia/Manila'"
+            " and coalesce(o.confirmed_at, o.created_at) >= ((%s::date - 89)::timestamp at time zone 'Asia/Manila')"
+            " and coalesce(o.confirmed_at, o.created_at) < ((%s::date + 1)::timestamp at time zone 'Asia/Manila')"
             " group by p.sku, p.name order by qty desc, p.sku",
             customer_id,
             AS_OF,
