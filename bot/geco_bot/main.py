@@ -531,14 +531,14 @@ class OrderBot:
         if customer is None or choice is None or not learning.readable_log_id(log_id):
             return None
         conversation_id = self.db.conversation_id(customer.id, chat_id)
-        outcome, product, removed = self.db.add_chosen_word(int(log_id), customer, conversation_id, choice)
+        outcome, product, removed, heard_in_voice = self.db.add_chosen_word(int(log_id), customer, conversation_id, choice)
         if outcome is None:
             return None
         pressed_id = self.db.save_message(conversation_id, "in", "customer", "button", learning.WORD_CALLBACK)
         order_id, token = None, None
         if outcome in ("added", "started"):
             draft = self.db.open_draft(customer.id, conversation_id)
-            heading = VOICE_DRAFT_HEADING if self.db.word_heard_in_voice(int(log_id)) else orders.DRAFT_HEADING
+            heading = VOICE_DRAFT_HEADING if heard_in_voice else orders.DRAFT_HEADING
             body, order_id, token = self._render_draft(customer, draft, heading=heading)
             text = join(
                 learning.NEW_DRAFT_NOTE if outcome == "started" else "",

@@ -68,23 +68,27 @@ def test_voice_draft_reads_back_the_heard_order_before_confirm(bot, db, reader, 
     assert scalar(db, "select status::text from orders where id = %s", reply.order_id) == "confirmed"
 
 
-def soya_question(reader, monkeypatch):
+def soya_question(reader, monkeypatch, quantity=13):
     capture_agent(
         reader,
         monkeypatch,
         intent="order",
         reply="Got it.",
         lines=[{
-            "sku": "NO_MATCH", "quantity": 13, "unit": "CTN12", "raw_text": "trese karton soya",
+            "sku": "NO_MATCH", "quantity": quantity, "unit": "CTN12", "raw_text": "trese karton soya",
             "product_words": "soya", "customer_wants": "soya", "question": "did_you_mean",
             "buyer_unit": "carton", "suggestions": [SOY],
         }],
     )
 
 
-def tap_last_word(bot, db):
-    log_id = scalar(db, "select id from word_log order by id desc limit 1")
+def tap_word(bot, db, order="desc"):
+    log_id = scalar(db, f"select id from word_log order by id {order} limit 1")
     return run(bot.on_button(CAFE, CHAT, learning.WORD_CALLBACK, str(log_id), SOY))
+
+
+def tap_last_word(bot, db):
+    return tap_word(bot, db)
 
 
 def test_word_tap_after_voice_note_reads_back_with_voice_heading(bot, db, reader, monkeypatch):
@@ -92,6 +96,16 @@ def test_word_tap_after_voice_note_reads_back_with_voice_heading(bot, db, reader
     send_voice(bot, 10)
     tap = tap_last_word(bot, db)
     assert tap.order_id is not None
+    assert main.VOICE_DRAFT_HEADING in tap.text
+
+
+def test_tap_on_typed_question_uses_voice_heading_when_voice_amount_is_used(bot, db, reader, monkeypatch):
+    soya_question(reader, monkeypatch, quantity=13)
+    run(bot.on_text(CAFE, CHAT, "trese karton soya"))
+    soya_question(reader, monkeypatch, quantity=30)
+    send_voice(bot, 10)
+    tap = tap_word(bot, db, order="asc")
+    assert scalar(db, "select quantity from order_lines where order_id = %s", tap.order_id) == 30
     assert main.VOICE_DRAFT_HEADING in tap.text
 
 

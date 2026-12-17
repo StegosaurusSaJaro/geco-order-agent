@@ -293,17 +293,9 @@ class Database:
             ).fetchall()
         return [r["word"] for r in rows]
 
-    def word_heard_in_voice(self, log_id: int) -> bool:
-        with self.pool.connection() as conn:
-            row = conn.execute(
-                "select m.kind from word_log w join messages m on m.id = w.message_id where w.id = %s",
-                (log_id,),
-            ).fetchone()
-        return bool(row) and row["kind"] == "voice"
-
     def add_chosen_word(
         self, log_id: int, customer: Customer, conversation_id: str, choice: str
-    ) -> tuple[str | None, dict | None, list[str]]:
+    ) -> tuple[str | None, dict | None, list[str], bool]:
         with self.pool.connection() as conn, conn.transaction():
             rows = conn.execute(
                 "select w.id, w.message_id, w.word, w.quantity, w.buyer_unit, w.question_kind, w.offered_skus,"
@@ -311,21 +303,22 @@ class Database:
                 "     (select m.conversation_id from messages m where m.id = w.message_id),"
                 "     (select o.conversation_id from orders o where o.id = w.order_id))::text as conversation_id,"
                 " coalesce((select m.created_at from messages m where m.id = w.message_id), w.created_at) as asked_at,"
-                " (select m.telegram_message_id from messages m where m.id = w.message_id) as telegram_message_id"
+                " (select m.telegram_message_id from messages m where m.id = w.message_id) as telegram_message_id,"
+                " (select m.kind from messages m where m.id = w.message_id) as message_kind"
                 " from word_log w where w.customer_id = %s and (w.listed or w.id = %s)"
                 " order by w.id for update",
                 (customer.id, log_id),
             ).fetchall()
             word = next((row for row in rows if row["id"] == log_id), None)
             if word is None or (choice != NONE_CHOICE and choice not in word["offered_skus"]):
-                return None, None, []
+                return None, None, [], False
             if not word["listed"]:
-                return "used", None, []
+                return "used", None, [], False
             if choice == NONE_CHOICE:
-                return "none", None, []
+                return "none", None, [], False
             product = self.price_and_stock(customer.tier_id, [choice], conn, customer_id=customer.id).get(choice)
             if product is None:
-                return "unavailable", None, []
+                return "unavailable", None, [], False
             if word["status"] == "pending":
                 if word["question_kind"] == TEACHABLE_KIND:
                     conn.execute("select teach_word(%s, %s)", (log_id, choice))
@@ -356,7 +349,7 @@ class Database:
                 or quantity is None
                 or quantity != quantity.to_integral_value()
             ):
-                return "ask_amount", product, []
+                return "ask_amount", product, [], False
             order_id, started, removed = self._add_to_draft(conn, customer, conversation_id, product, quantity)
             conn.execute(
                 "update word_log set listed = false where id = any(%s)",
@@ -370,7 +363,8 @@ class Database:
                     "update word_log set order_id = %s where id = any(%s)",
                     (order_id, [latest[other]["id"] for other in missing]),
                 )
-        return ("started" if started else "added"), product, removed
+        heard_in_voice = latest[key]["message_kind"] == "voice"
+        return ("started" if started else "added"), product, removed, heard_in_voice
 
     def _add_to_draft(
         self, conn, customer: Customer, conversation_id: str, product: dict, quantity: Decimal
