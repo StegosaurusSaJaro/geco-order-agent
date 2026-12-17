@@ -26,6 +26,7 @@ import { TOPICS, TOPIC_LABELS, type KnowledgeTopic, type ProductFactKey } from '
 
 const VIEW_STORAGE_KEY = 'kbView';
 const PANEL_SCROLL_MAX_WIDTH = '(max-width: 899px)';
+const PANEL_SCROLLS_AFTER_CONFIRM_NEXT = 2;
 const FOOD_SAFETY_NOTE = 'Food safety: check it against the latest supplier spec sheet before you confirm.';
 const REQUEST_FAILED_MESSAGE = 'Request failed. Please try again.';
 
@@ -60,6 +61,7 @@ export type KnowledgeFactItem = {
   fact: ProductFactKey;
   value: 'yes' | 'no';
   title: string;
+  confirmed: boolean;
 };
 
 type ListItem =
@@ -74,7 +76,7 @@ type Notice = { tone: 'ok' | 'error'; text: string };
 
 export type KnowledgeViewProps = {
   entries: KnowledgeEntryItem[];
-  waitingFacts: KnowledgeFactItem[];
+  facts: KnowledgeFactItem[];
   links: KnowledgeLink[];
   historyByEntry: Record<number, KnowledgeHistoryItem[]>;
   recentChanges: Change[];
@@ -85,7 +87,7 @@ const entryKey = (id: number) => `entry-${id}`;
 
 const factKey = (fact: KnowledgeFactItem) => `fact-${fact.sku}-${fact.fact}`;
 
-const isWaiting = (item: ListItem) => item.kind === 'fact' || item.entry.status === 'unconfirmed';
+const isWaiting = (item: ListItem) => (item.kind === 'fact' ? !item.fact.confirmed : item.entry.status === 'unconfirmed');
 
 const isFoodSafety = (item: ListItem) => item.kind === 'fact' || item.entry.topic === 'food_safety';
 
@@ -119,7 +121,7 @@ function formatCheckAgainDate(value: string | null | undefined): string {
 
 export function KnowledgeView({
   entries,
-  waitingFacts,
+  facts,
   links,
   historyByEntry,
   recentChanges,
@@ -172,12 +174,14 @@ export function KnowledgeView({
   const [selectedTopic, setSelectedTopic] = useState<KnowledgeTopic | null>(null);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [listMode, setListMode] = useState<ListMode>(
-    waitingFacts.length + entries.filter((e) => e.status === 'unconfirmed').length > 0 ? 'waiting' : 'all'
+    facts.filter((f) => !f.confirmed).length + entries.filter((e) => e.status === 'unconfirmed').length > 0 ? 'waiting' : 'all'
   );
   const [notice, setNotice] = useState<Notice | null>(null);
   const [pending, setPending] = useState(false);
   const router = useRouter();
   const panelRef = useRef<HTMLDivElement | null>(null);
+  const panelScrollsLeft = useRef(0);
+  const [panelScrollTick, setPanelScrollTick] = useState(0);
 
   useEffect(() => {
     try {
@@ -194,7 +198,7 @@ export function KnowledgeView({
   };
 
   const confirmedCount = orderedEntries.filter((e) => e.status === 'approved').length;
-  const waitingCount = orderedEntries.length - confirmedCount + waitingFacts.length;
+  const waitingCount = orderedEntries.length - confirmedCount + facts.filter((f) => !f.confirmed).length;
 
   const entriesByTopic = useMemo(() => {
     const grouped = new Map<KnowledgeTopic, KnowledgeEntryItem[]>(TOPICS.map((t) => [t, []]));
@@ -205,14 +209,14 @@ export function KnowledgeView({
   const itemByKey = useMemo(() => {
     const map = new Map<string, ListItem>();
     for (const entry of orderedEntries) map.set(entryKey(entry.id), { key: entryKey(entry.id), kind: 'entry', entry });
-    for (const fact of waitingFacts) map.set(factKey(fact), { key: factKey(fact), kind: 'fact', fact });
+    for (const fact of facts) map.set(factKey(fact), { key: factKey(fact), kind: 'fact', fact });
     return map;
-  }, [orderedEntries, waitingFacts]);
+  }, [orderedEntries, facts]);
 
   const groups = useMemo<ListGroup[]>(() => {
     const entryItems = (list: KnowledgeEntryItem[]): ListItem[] =>
       list.map((entry) => ({ key: entryKey(entry.id), kind: 'entry', entry }));
-    const factItems: ListItem[] = waitingFacts.map((fact) => ({ key: factKey(fact), kind: 'fact', fact }));
+    const toFactItems = (list: KnowledgeFactItem[]): ListItem[] => list.map((fact) => ({ key: factKey(fact), kind: 'fact', fact }));
     const waitingFirst = (list: KnowledgeEntryItem[]) => [
       ...list.filter((e) => e.status === 'unconfirmed'),
       ...list.filter((e) => e.status === 'approved'),
@@ -224,17 +228,20 @@ export function KnowledgeView({
     } else if (listMode === 'waiting') {
       result = [
         { label: 'Waiting for you', items: entryItems(orderedEntries.filter((e) => e.status === 'unconfirmed')) },
-        { label: 'Product facts', items: factItems },
-        { label: 'Confirmed', items: entryItems(orderedEntries.filter((e) => e.status === 'approved')) },
+        { label: 'Product facts', items: toFactItems(facts.filter((f) => !f.confirmed)) },
+        {
+          label: 'Confirmed',
+          items: [...entryItems(orderedEntries.filter((e) => e.status === 'approved')), ...toFactItems(facts.filter((f) => f.confirmed))],
+        },
       ];
     } else {
       result = [
         ...TOPICS.map((topic) => ({ label: TOPIC_LABELS[topic], items: entryItems(entriesByTopic.get(topic) ?? []) })),
-        { label: 'Product facts', items: factItems },
+        { label: 'Product facts', items: toFactItems(facts) },
       ];
     }
     return result.filter((group) => group.items.length > 0);
-  }, [orderedEntries, entriesByTopic, waitingFacts, selectedTopic, listMode]);
+  }, [orderedEntries, entriesByTopic, facts, selectedTopic, listMode]);
 
   const flatItems = useMemo(() => groups.flatMap((group) => group.items), [groups]);
   const selectedItem = (selectedKey ? itemByKey.get(selectedKey) : undefined) ?? flatItems[0] ?? null;
@@ -244,12 +251,22 @@ export function KnowledgeView({
   const selectedWaiting = selectedItem ? isWaiting(selectedItem) : false;
   const listTitle = selectedTopic ? TOPIC_LABELS[selectedTopic] : listMode === 'waiting' ? 'Waiting first' : 'All answers';
 
+  const requestPanelScroll = (times: number) => {
+    if (!window.matchMedia(PANEL_SCROLL_MAX_WIDTH).matches) return;
+    panelScrollsLeft.current = times;
+    setPanelScrollTick((tick) => tick + 1);
+  };
+
+  useEffect(() => {
+    if (panelScrollsLeft.current <= 0) return;
+    panelScrollsLeft.current -= 1;
+    panelRef.current?.scrollIntoView({ block: 'start' });
+  }, [panelScrollTick, selectedItem?.key, entries, facts]);
+
   const chooseItem = (key: string) => {
     setSelectedKey(key);
     setNotice(null);
-    if (window.matchMedia(PANEL_SCROLL_MAX_WIDTH).matches) {
-      panelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }
+    requestPanelScroll(1);
   };
 
   const selectEntry = (id: number) => {
@@ -271,7 +288,10 @@ export function KnowledgeView({
       const result = await run();
       if (result.outcome === 'ok' || result.outcome === 'handled' || result.outcome === 'stale') {
         setNotice({ tone: 'ok', text: result.outcome === 'ok' ? successText : result.message });
-        if (moveToKey && result.outcome !== 'stale') setSelectedKey(moveToKey);
+        if (moveToKey && result.outcome !== 'stale') {
+          setSelectedKey(moveToKey);
+          requestPanelScroll(PANEL_SCROLLS_AFTER_CONFIRM_NEXT);
+        }
         router.refresh();
       } else {
         setNotice({ tone: 'error', text: result.message });
@@ -565,7 +585,7 @@ export function KnowledgeView({
                 ) : (
                   <dl className="grid grid-cols-[110px_1fr] gap-x-3 gap-y-1.5 text-[13px]">
                     <dt className="text-muted-foreground">Status</dt>
-                    <dd>Already answered. Other Buyers get it only after you confirm it.</dd>
+                    <dd>{selectedFact?.confirmed ? 'Confirmed, Buyers get this' : 'Already answered. Other Buyers get it only after you confirm it.'}</dd>
                   </dl>
                 )}
               </div>

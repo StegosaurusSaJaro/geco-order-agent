@@ -49,6 +49,7 @@ type RawFactRow = {
   sku: string;
   fact: ProductFactKey;
   value: 'yes' | 'no';
+  confirmed_at: string | null;
   products: { name: string } | { name: string }[] | null;
 };
 
@@ -83,9 +84,8 @@ export default async function KnowledgePage() {
       .limit(RECENT_CHANGES_LIMIT),
     supabase
       .from('product_facts')
-      .select('sku, fact, value, products(name)')
+      .select('sku, fact, value, confirmed_at, products(name)')
       .neq('value', 'unknown')
-      .is('confirmed_at', null)
       .order('sku', { ascending: true })
       .order('fact', { ascending: true }),
   ]);
@@ -110,11 +110,12 @@ export default async function KnowledgePage() {
     topic: normalizeTopic(row.topic),
   }));
 
-  const waitingFacts: KnowledgeFactItem[] = ((factsRes.data ?? []) as unknown as RawFactRow[]).map(
+  const facts: KnowledgeFactItem[] = ((factsRes.data ?? []) as unknown as RawFactRow[]).map(
     (row) => ({
       sku: row.sku,
       fact: row.fact,
       value: row.value,
+      confirmed: row.confirmed_at !== null,
       title: `${one(row.products)?.name ?? row.sku} · ${FACT_LABELS[row.fact]}`,
     })
   );
@@ -178,7 +179,7 @@ export default async function KnowledgePage() {
         ) : (
           <KnowledgeView
             entries={entries}
-            waitingFacts={waitingFacts}
+            facts={facts}
             links={links}
             historyByEntry={historyByEntry}
             recentChanges={recentChanges}
