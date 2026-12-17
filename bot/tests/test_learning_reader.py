@@ -32,6 +32,7 @@ CHAT = 555
 OAT = "DRY-OAT-1L"
 WHOLE_MILK = "DRY-WHL-1L"
 FLOUR = "DRG-FLR-5K"
+ALMOND = "DRY-ALM-1L"
 ARABICA = "COF-ARB-1K"
 
 
@@ -742,3 +743,38 @@ def test_different_product_still_wins_over_did_you_mean(reader, monkeypatch):
     assert line.sku == NO_MATCH
     assert line.question == "not_sold"
     assert line.suggestions == [OAT]
+
+
+@pytest.mark.parametrize("difference_kind", ["same_words", "spelling_or_language", "brand_or_nickname"])
+def test_not_sold_with_a_sku_filled_becomes_no_match(reader, monkeypatch, difference_kind):
+    line = _read_line(
+        reader,
+        monkeypatch,
+        difference_kind=difference_kind,
+        question="not_sold",
+        sku=OAT,
+        suggestions=[WHOLE_MILK, FLOUR],
+    )
+    assert line.sku == NO_MATCH
+    assert line.question == "not_sold"
+    assert line.suggestions == [WHOLE_MILK, FLOUR]
+
+
+def test_did_you_mean_sku_outside_three_suggestions_is_first_and_list_is_capped(reader, monkeypatch):
+    line = _read_line(
+        reader,
+        monkeypatch,
+        question="did_you_mean",
+        sku=OAT,
+        suggestions=[WHOLE_MILK, FLOUR, ALMOND],
+    )
+    assert line.sku == NO_MATCH
+    assert line.suggestions == [OAT, WHOLE_MILK, FLOUR]
+
+
+def test_did_you_mean_with_no_match_sku_keeps_its_three_suggestions_in_order(reader, monkeypatch):
+    suggestions = [WHOLE_MILK, FLOUR, ALMOND]
+    line = _read_line(reader, monkeypatch, question="did_you_mean", sku=NO_MATCH, suggestions=suggestions)
+    assert line.sku == NO_MATCH
+    assert line.question == "did_you_mean"
+    assert line.suggestions == suggestions

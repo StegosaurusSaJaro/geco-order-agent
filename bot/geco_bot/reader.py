@@ -327,6 +327,7 @@ class Reader:
         knowledge_entries: list[dict] | None = None,
     ):
         hist = history or []
+        draft_skus = frozenset(line["sku"] for line in draft["lines"]) if draft and draft["lines"] else None
         known_words = (
             {
                 normalize_word(word): sku
@@ -397,7 +398,9 @@ class Reader:
         for model in self.models:
             try:
                 output = await self.run_agent(model, parts)
-                return resolve_output(output, known_words=known_words, catalog_by_sku=self.catalog_by_sku)
+                return resolve_output(
+                    output, known_words=known_words, catalog_by_sku=self.catalog_by_sku, draft_skus=draft_skus
+                )
             except Exception:
                 log.exception("model %s failed", model)
         return None

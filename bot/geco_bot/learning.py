@@ -76,6 +76,7 @@ def resolve_line(
     line,
     known_words: dict[str, str] | None = None,
     catalog_by_sku: dict[str, dict] | None = None,
+    draft_skus: frozenset[str] | None = None,
 ):
     updates = {}
     if getattr(line, "difference_kind", None) == "different_product" and line.question != "which_one":
@@ -83,6 +84,9 @@ def resolve_line(
         updates["question"] = "not_sold"
     elif line.question == "which_one" and line.sku != NO_MATCH:
         updates["sku"] = NO_MATCH
+    elif line.question == "did_you_mean" and line.sku != NO_MATCH and draft_skus and line.sku in draft_skus:
+        updates["question"] = "none"
+        updates["suggestions"] = []
     elif line.question == "did_you_mean" and line.sku != NO_MATCH:
         others = [sku for sku in line.suggestions if sku != line.sku]
         updates["sku"] = NO_MATCH
@@ -91,6 +95,8 @@ def resolve_line(
         updates["sku"] = NO_MATCH
         updates["question"] = "none"
         updates["suggestions"] = []
+    elif line.question == "not_sold" and line.sku != NO_MATCH:
+        updates["sku"] = NO_MATCH
 
     effective_sku = updates.get("sku", line.sku)
     if effective_sku == NO_MATCH and known_words:
@@ -111,10 +117,14 @@ def resolve_output(
     output,
     known_words: dict[str, str] | None = None,
     catalog_by_sku: dict[str, dict] | None = None,
+    draft_skus: frozenset[str] | None = None,
 ):
     if not output.lines:
         return output
-    resolved = [resolve_line(line, known_words=known_words, catalog_by_sku=catalog_by_sku) for line in output.lines]
+    resolved = [
+        resolve_line(line, known_words=known_words, catalog_by_sku=catalog_by_sku, draft_skus=draft_skus)
+        for line in output.lines
+    ]
     return output.model_copy(update={"lines": resolved})
 
 

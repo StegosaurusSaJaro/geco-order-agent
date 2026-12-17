@@ -252,6 +252,35 @@ def test_not_included_is_read_from_the_log_when_no_line_is_priced(bot, db, reade
     assert "Not included yet: oatsyde, kimchi" in run(bot.on_text(CAFE, CHAT, "add kimchi")).text
 
 
+def did_you_mean_oat_edit(quantity):
+    line = unknown_line("oatsyde")
+    return {**line, "sku": OAT, "quantity": quantity, "unit": "CTN12", "raw_text": f"change the oatsyde to {quantity}"}
+
+
+def test_edit_naming_a_draft_product_by_unknown_word_keeps_it_without_asking(bot, db, reader, monkeypatch):
+    order(reader, monkeypatch, known_line())
+    draft = run(bot.on_text(CAFE, CHAT, "2 ctn oat milk"))
+    assert draft.draft_token
+
+    order(reader, monkeypatch, did_you_mean_oat_edit(3), edit_draft=True)
+    edited = run(bot.on_text(CAFE, CHAT, "change the oatsyde to 3"))
+    assert "Oat Milk" in edited.text
+    assert "3" in edited.text
+    assert edited.follow_ups == []
+    assert pending_count(db) == 0
+
+
+def test_edit_naming_another_product_by_unknown_word_still_asks(bot, db, reader, monkeypatch):
+    order(reader, monkeypatch, known_line(ALMOND))
+    run(bot.on_text(CAFE, CHAT, "2 ctn almond"))
+
+    order(reader, monkeypatch, known_line(ALMOND), did_you_mean_oat_edit(3), edit_draft=True)
+    edited = run(bot.on_text(CAFE, CHAT, "change the oatsyde to 3"))
+    assert "Almond" in edited.text
+    assert len(edited.follow_ups) == 1
+    assert pending_count(db) == 1
+
+
 def test_two_items_in_one_sheet_cell_stay_apart():
     assert table_text({(1, 1): "2 oat milk\n3 soy milk"}) == "row 1: 2 oat milk; 3 soy milk"
 
