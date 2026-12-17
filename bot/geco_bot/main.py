@@ -470,6 +470,31 @@ class OrderBot:
             return Reply(followups.STOP_REPLY_TEXT)
         return None
 
+    async def on_followup_reorder(self, user_id: int, chat_id: int, follow_up_id: int) -> Reply | None:
+        customer = self.db.customer_by_telegram_id(user_id)
+        if customer is None:
+            return None
+        conversation_id = self.db.existing_conversation_id(customer.id, chat_id)
+        if conversation_id is None:
+            return None
+        outcome = self.db.reorder_last_order(follow_up_id, customer.id, conversation_id, customer.tier_id)
+        if outcome is None:
+            return None
+        pressed_id = self.db.save_message(conversation_id, "in", "customer", "button", followups.REORDER_CALLBACK)
+        if outcome["status"] == "no_order":
+            reply = Reply(followups.REORDER_NO_ORDER_TEXT)
+        elif outcome["status"] == "nothing_sold":
+            reply = Reply(join(orders.no_longer_sold_text(outcome["removed"]), followups.REORDER_NOTHING_SOLD_TEXT))
+        else:
+            draft = self.db.open_draft(customer.id, conversation_id)
+            heading = followups.REORDER_HEADING if outcome["status"] == "created" else OPEN_DRAFT_REMINDER
+            body, order_id, token = self._render_draft(customer, draft, heading=heading)
+            reply = Reply(join(body, orders.no_longer_sold_text(outcome["removed"])), order_id, draft_token=token)
+        reply_id = self.db.save_message(conversation_id, "out", "bot", "text", reply.text)
+        if reply.order_id:
+            self.db.link_messages(reply.order_id, [pressed_id, reply_id])
+        return reply
+
     def on_unknown_file(self, user_id: int, chat_id: int) -> Reply:
         if chat_id < 0:
             return Reply(onboarding.GROUP_SIGNUP_REPLY)
@@ -941,7 +966,7 @@ async def process_follow_ups(app: Application, db: Database, now_settings=None, 
                 await app.bot.send_message(
                     chat_id=item["telegram_chat_id"],
                     text=text,
-                    reply_markup=followups.stop_markup(item["id"]),
+                    reply_markup=followups.follow_up_markup(item["kind"], item["id"]),
                 )
             except asyncio.CancelledError:
                 raise
@@ -1101,7 +1126,7 @@ async def process_send_now(
                 await app.bot.send_message(
                     chat_id=item["telegram_chat_id"],
                     text=item["text"],
-                    reply_markup=followups.stop_markup(follow_up_id),
+                    reply_markup=followups.follow_up_markup(item["kind"], follow_up_id),
                 )
             except (BadRequest, Forbidden):
                 log.exception("Telegram rejected send-now %s", item["id"])
@@ -1286,6 +1311,24 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0, team_seconds
         with contextlib.suppress(TelegramError):
             await query.edit_message_reply_markup(reply_markup=None)
         await query.message.reply_text(reply.text)
+
+    async def reorder_handler(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
+        query = update.callback_query
+        user = update.effective_user
+        if query is None or query.message is None or user is None or not query.data:
+            return
+        with contextlib.suppress(TelegramError):
+            await query.answer()
+        parts = query.data.split(":")
+        if len(parts) != 3 or not parts[2].isdigit():
+            return
+        reply = await bot.on_followup_reorder(user.id, query.message.chat_id, int(parts[2]))
+        if reply is None:
+            return
+        await query.message.reply_text(
+            reply.text,
+            reply_markup=buttons(reply.order_id, reply.draft_token) if reply.order_id and reply.draft_token else None,
+        )
 
     async def file_handler(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         msg = update.effective_message
@@ -1478,6 +1521,7 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0, team_seconds
     app.add_handler(MessageHandler(filters.VOICE & not_edited, voice_handler))
     app.add_handler(CallbackQueryHandler(button_handler, pattern=f"^{learning.WORD_CALLBACK}:"))
     app.add_handler(CallbackQueryHandler(button_handler, pattern=f"^{answers.FACT_CALLBACK}:"))
+    app.add_handler(CallbackQueryHandler(reorder_handler, pattern=rf"^{followups.REORDER_CALLBACK}:\d+$"))
     app.add_handler(CallbackQueryHandler(followup_handler, pattern=rf"^{followups.STOP_CALLBACK}:\d+$"))
     app.add_handler(MessageHandler((filters.Document.ALL | filters.PHOTO) & not_edited, file_handler))
     return app

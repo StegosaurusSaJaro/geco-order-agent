@@ -666,6 +666,51 @@ class Database:
                 "removed": removed,
             }
 
+    def reorder_last_order(
+        self, follow_up_id: int, customer_id: str, conversation_id: str, tier_id: int
+    ) -> dict | None:
+        with self.pool.connection() as conn, conn.transaction():
+            owned = conn.execute(
+                "select 1 from follow_ups where id = %s and customer_id = %s and kind = 'reminder'",
+                (follow_up_id, customer_id),
+            ).fetchone()
+            if owned is None:
+                return None
+            conn.execute(
+                "select pg_advisory_xact_lock(hashtext(%s))", (f"open_draft:{customer_id}:{conversation_id}",)
+            )
+            existing = conn.execute(
+                "select id::text from orders where customer_id = %s and conversation_id = %s and status = 'draft'",
+                (customer_id, conversation_id),
+            ).fetchone()
+            if existing is not None:
+                return {"status": "open", "order_id": existing["id"], "removed": []}
+            last = conn.execute(
+                "select id::text, version from orders where customer_id = %s and status in ('confirmed', 'fulfilled')"
+                " order by coalesce(confirmed_at, created_at) desc, created_at desc limit 1",
+                (customer_id,),
+            ).fetchone()
+            if last is None:
+                return {"status": "no_order", "order_id": None, "removed": []}
+            order_id = conn.execute(
+                "insert into orders (customer_id, conversation_id, status, source, total)"
+                " values (%s, %s, 'draft', 'text', 0) returning id::text",
+                (customer_id, conversation_id),
+            ).fetchone()["id"]
+            conn.execute(
+                "insert into order_lines (order_id, version, line_no, sku, quantity, unit_code, unit_price, line_total)"
+                " select %s, %s, line_no, sku, quantity, unit_code, unit_price, line_total"
+                " from order_lines where order_id = %s and version = %s",
+                (order_id, LINE_VERSION, last["id"], last["version"]),
+            )
+            removed, lines, _priced, total = self._reprice_order_lines(conn, order_id, customer_id, tier_id)
+            if not lines:
+                conn.execute("delete from order_lines where order_id = %s", (order_id,))
+                conn.execute("delete from orders where id = %s", (order_id,))
+                return {"status": "nothing_sold", "order_id": None, "removed": removed}
+            conn.execute("update orders set total = %s, updated_at = now() where id = %s", (total, order_id))
+            return {"status": "created", "order_id": order_id, "removed": removed}
+
     def order_belongs_to(self, order_id: str, customer_id: str, conversation_id: str) -> bool:
         with self.pool.connection() as conn:
             row = conn.execute(
