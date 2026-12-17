@@ -4,6 +4,7 @@ import { AppShell } from '@/components/AppShell';
 import { LiveRefresh } from '@/components/LiveRefresh';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { one } from '@/lib/format';
+import { parsePage } from '@/lib/pagination';
 import { getSupabaseConfig, requireUser } from '@/lib/supabase';
 import {
   KnowledgeView,
@@ -61,8 +62,13 @@ type RawHistoryRow = {
   at: string;
 };
 
-export default async function KnowledgePage() {
+export default async function KnowledgePage({
+  searchParams,
+}: {
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
+}) {
   const { supabase, user } = await requireUser();
+  const requestedPage = parsePage(await searchParams);
 
   const [entriesRes, linksRes, changesRes, factsRes] = await Promise.all([
     supabase
@@ -184,6 +190,7 @@ export default async function KnowledgePage() {
             historyByEntry={historyByEntry}
             recentChanges={recentChanges}
             lastChangeAt={lastChangeAt}
+            requestedPage={requestedPage}
           />
         )}
       </AppShell>
