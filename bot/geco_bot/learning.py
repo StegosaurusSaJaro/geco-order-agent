@@ -1,3 +1,4 @@
+import re
 import unicodedata
 from decimal import Decimal
 
@@ -20,6 +21,17 @@ UNCLEAR_WORD_TEXT = 'Sorry, I don\'t quite get "{word}". Could you say it a bit 
 NONE_REPLY = "Okay. Our team will look at it."
 UNAVAILABLE_REPLY = "Sorry, that product isn't available, so I didn't add it."
 NEW_DRAFT_NOTE = "You had no open draft, so I started a new one."
+SMALL_WORDS = frozenset(
+    "a an and any are as at but by for from i in is it its me my of on one or our please some that the them this "
+    "those these to we with you your same more another extra less".split()
+)
+PACK_WORDS = frozenset(
+    "pack bag sack case carton ctn box tray bottle btl dozen piece pc pcs kg kilo kilos kilogram g gram l litre liter "
+    "ml oz".split()
+)
+UNPROMOTED_KINDS = frozenset({"different_product", "unclear"})
+WORD_SPLIT = re.compile(r"[^a-z0-9]+")
+MIN_STEMMED_LENGTH = 3
 QUESTION_KIND_MAP = {
     "did_you_mean": "did_you_mean",
     "not_sold": "not_sold",
@@ -72,12 +84,66 @@ def known_words_text(
     return "Known words for this account (match these to the given SKU):\n" + "\n".join(rows)
 
 
+def word_tokens(text: str | None) -> list[str]:
+    plain = unicodedata.normalize("NFKD", (text or "").lower())
+    return [t for t in WORD_SPLIT.split("".join(c for c in plain if not unicodedata.combining(c))) if t]
+
+
+def stem_word(word: str) -> str:
+    if len(word) > MIN_STEMMED_LENGTH + 1 and word.endswith("ies"):
+        return word[:-3] + "y"
+    if len(word) > MIN_STEMMED_LENGTH and word.endswith("s") and not word.endswith("ss"):
+        return word[:-1]
+    return word
+
+
+def catalog_stems(catalog_by_sku: dict[str, dict]) -> frozenset[str]:
+    stems = set()
+    for product in catalog_by_sku.values():
+        texts = [product.get("name"), *(product.get("aliases") or [])]
+        texts += [product.get("unit_name")]
+        stems.update(stem_word(t) for text in texts for t in word_tokens(text))
+        stems.update(stem_word(t) for t in word_tokens(re.sub(r"\d+", " ", product.get("unit_code") or "")))
+    return frozenset(stems)
+
+
+def learned_stems(known_words: dict[str, str] | None, sku: str) -> frozenset[str]:
+    return frozenset(
+        stem_word(t) for word, word_sku in (known_words or {}).items() if word_sku == sku for t in word_tokens(word)
+    )
+
+
+def unlisted_words(
+    line,
+    known_words: dict[str, str] | None,
+    catalog_by_sku: dict[str, dict],
+) -> list[str]:
+    allowed = catalog_stems(catalog_by_sku) | learned_stems(known_words, line.sku)
+    skipped = SMALL_WORDS | PACK_WORDS
+    return [
+        token
+        for token in word_tokens(getattr(line, "product_words", ""))
+        if not any(c.isdigit() for c in token)
+        and token not in skipped
+        and stem_word(token) not in skipped
+        and stem_word(token) not in allowed
+    ]
+
+
 def resolve_line(
     line,
     known_words: dict[str, str] | None = None,
     catalog_by_sku: dict[str, dict] | None = None,
     draft_skus: frozenset[str] | None = None,
 ):
+    if (
+        catalog_by_sku
+        and line.sku in catalog_by_sku
+        and line.question == "none"
+        and getattr(line, "difference_kind", None) not in UNPROMOTED_KINDS
+        and unlisted_words(line, known_words, catalog_by_sku)
+    ):
+        line = line.model_copy(update={"question": "did_you_mean"})
     updates = {}
     if getattr(line, "difference_kind", None) == "different_product" and line.question != "which_one":
         updates["sku"] = NO_MATCH
