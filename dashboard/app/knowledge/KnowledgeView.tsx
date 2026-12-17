@@ -289,7 +289,7 @@ export function KnowledgeView({
     if (targetPage !== shownPage.current) {
       router.replace(targetPage > 1 ? `${KNOWLEDGE_PATH}?page=${targetPage}` : KNOWLEDGE_PATH, { scroll: false });
     }
-  }, [flatItems, router]);
+  }, [flatItems, requestedPage, router]);
 
   const requestPanelScroll = (times: number) => {
     if (!window.matchMedia(PANEL_SCROLL_MAX_WIDTH).matches) return;
@@ -566,7 +566,9 @@ export function KnowledgeView({
               ))}
             </div>
           )}
-          <Pagination pages={pages} basePath={KNOWLEDGE_PATH} itemLabel="answers" />
+          <div onClickCapture={() => { followKey.current = null; }}>
+            <Pagination pages={pages} basePath={KNOWLEDGE_PATH} itemLabel="answers" />
+          </div>
         </Card>
 
         <div ref={panelRef} className="scroll-mt-4 min-[900px]:sticky min-[900px]:top-5">
