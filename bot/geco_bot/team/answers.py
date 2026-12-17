@@ -41,24 +41,37 @@ PAGE_LINKS = {
 
 SKU_PATTERN = re.compile(r"\b[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+\b")
 THOUSANDS_PATTERN = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
-SPACE_THOUSANDS_PATTERN = re.compile(r"(?<![\d.,])[1-9]\d{0,2}(?: \d{3})+(?!\d)")
+SPACE_THOUSANDS_PATTERN = re.compile(r"(?<![\d.,])[1-9]\d{0,2}(?:[^\S\r\n]\d{3})+(?!\d)")
+SPACE_CHARS_PATTERN = re.compile(r"[^\S\r\n]")
 DOT_THOUSANDS_PATTERN = re.compile(r"(?<![\d.,])[1-9]\d{0,2}(?:\.\d{3})+(?!\d)")
-K_SUFFIX_PATTERN = re.compile(r"(?<![\w.-])(\d+(?:\.\d+)?)\s?[kK]\b")
+MAGNITUDES = {"k": 1000, "m": 1000000, "b": 1000000000}
+MAGNITUDE_PATTERN = re.compile(r"(?<![\w.-])(\d+(?:\.\d+)?)(?:\s?([kK])|([mMbB]))\b")
+GLUED_SUFFIX_PATTERN = re.compile(r"(?<![\w.-])\d+(?:[.,]\d+)*([^\W\d_]+)\b")
+UNIT_AFTER_NUMBER_PATTERN = re.compile(r"\d\s?([^\W\d_]+)")
+UNIT_FIELD_PATTERN = re.compile(r"\bunit ([^|\n]+)")
+ORDINAL_SUFFIXES = frozenset({"st", "nd", "rd", "th"})
 ISO_DATE_PATTERN = re.compile(r"(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)")
 MONTH_NAMES = (
     "january february march april may june july august september october november december".split()
 )
+MONTH_ABBREVIATIONS = ("jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec")
 MONTH_NAME_PATTERN = (
-    r"(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|June?|July?|Aug(?:ust)?|"
+    r"(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|(?-i:May|MAY)|June?|July?|Aug(?:ust)?|"
     r"Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
 )
 MONTH_DAY_PATTERN = re.compile(
-    rf"\b{MONTH_NAME_PATTERN}\.?\s+(\d{{1,2}})(?:st|nd|rd|th)?\b(?:,?\s+(\d{{4}})\b)?"
+    rf"\b{MONTH_NAME_PATTERN}\.?\s+(\d{{1,2}})(?:st|nd|rd|th)?\b(?:,?\s+(\d{{4}})\b)?", re.IGNORECASE
 )
 DAY_MONTH_PATTERN = re.compile(
-    rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+(?:of\s+)?{MONTH_NAME_PATTERN}\b(?:,?\s+(\d{{4}})\b)?"
+    rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+(?:of\s+)?{MONTH_NAME_PATTERN}\b(?:,?\s+(\d{{4}})\b)?", re.IGNORECASE
 )
 FRACTION_SIGN_PATTERN = re.compile(r"[\u00bc-\u00be\u2150-\u215f\u2189]|\d\s*/\s*\d")
+PERIOD_WORDS = frozenset(
+    "day days week weeks month months year years sales sold selling period season term calendar fiscal quarterly".split()
+)
+PERIOD_WINDOW_WORDS = 8
+QUARTER_PATTERN = re.compile(r"quarters?$")
+OF_PATTERN = re.compile(r"\s+of\b")
 FRACTION_WORD_PATTERN = re.compile(
     r"\b(?:halves|half|(?:a|an|one|two|three|four|five|six|seven|eight|nine|ten|\d+)[\s-]+"
     r"(?:thirds?|fourths?|quarters?|fifths?|sixths?|sevenths?|eighths?|ninths?|tenths?))\b"
@@ -79,7 +92,7 @@ SENTENCE_OPENERS = frozenset(
     "nothing nobody none currently right here based please use see most both items all some each every "
     "today also so if for in on at as by from".split()
 )
-ALLOWED_CAPITALISED_WORDS = frozenset(
+ALLOWED_CAPITALISED_WORDS = frozenset(MONTH_ABBREVIATIONS) | frozenset(
     "i january february march april may june july august september october november december "
     "monday tuesday wednesday thursday friday saturday sunday "
     "staff account accounts event events page link links offer offers buyer buyers operations assistant "
@@ -102,9 +115,6 @@ GATED_NUMBER_WORDS = frozenset({"score", "gross", NUMBER_COUPLE})
 ARTICLE_WORDS = frozenset({"a", "an"})
 NUMBER_HUNDRED = "hundred"
 NUMBER_SCALES = {"thousand": 1000, "million": 1000000}
-NUMBER_WORDS_FOR_VALUES = (
-    frozenset(NUMBER_UNITS) | frozenset(NUMBER_TENS) | frozenset(NUMBER_SCALES) | frozenset(NUMBER_MULTIPLIERS) | {NUMBER_HUNDRED, "a", "an"}
-)
 LONE_ONE_PREVIOUS_WORDS = frozenset("the this that no any each every which another".split())
 LONE_ONE_NEXT_WORDS = frozenset("of that which who".split())
 MISSING_VALUE_WORDS = ("cost", "costs", "price", "prices", "stock", "minimum", "sold", "total")
@@ -115,7 +125,7 @@ MISSING_VALUE_ANY_SAFE_PREVIOUS_WORDS = frozenset(
 )
 MISSING_VALUE_ENDERS = ".!?;)\n"
 MISSING_VALUE_SEPARATORS = ",:"
-VALUE_FOLLOWERS = frozenset({"not", "no", "none", "unknown"})
+MISSING_VALUE_EMPHASIS = " \t*_`~"
 HONEST_REPLY = "I could not answer that from what I have in front of me. Try asking it another way."
 
 _WHICH_PRODUCT_REPLY = (
@@ -635,8 +645,11 @@ def _date_problems(reply_keys: list[tuple[str | None, str, str]], held: frozense
 
 
 def _clean_number_text(text: str, allowed: frozenset[str] | None = None) -> str:
-    text = K_SUFFIX_PATTERN.sub(lambda match: normalize_number(str(Decimal(match.group(1)) * 1000)), text)
-    text = SPACE_THOUSANDS_PATTERN.sub(lambda match: match.group(0).replace(" ", ""), text)
+    text = MAGNITUDE_PATTERN.sub(
+        lambda match: normalize_number(str(Decimal(match.group(1)) * MAGNITUDES[(match.group(2) or match.group(3)).lower()])),
+        text,
+    )
+    text = SPACE_THOUSANDS_PATTERN.sub(lambda match: SPACE_CHARS_PATTERN.sub("", match.group(0)), text)
 
     def join_dots(match: re.Match) -> str:
         raw = match.group(0)
@@ -838,13 +851,11 @@ def _entity_number_problems(reply: str, catalog: _Catalog, plan: PlanFigures, al
     return problems
 
 
-def _starts_with_value(text: str) -> bool:
-    if not text:
-        return False
-    if text[0].isdigit():
+def _is_blank_after(text: str) -> bool:
+    text = text.lstrip(MISSING_VALUE_EMPHASIS)
+    if not text or text[0] in MISSING_VALUE_ENDERS + MISSING_VALUE_SEPARATORS:
         return True
-    first = WORD_PATTERN.match(text.lower())
-    return first is not None and (first.group(0) in NUMBER_WORDS_FOR_VALUES or first.group(0) in VALUE_FOLLOWERS)
+    return MISSING_VALUE_PATTERN.match(text) is not None
 
 
 def _missing_value_words(reply: str) -> list[str]:
@@ -859,18 +870,41 @@ def _missing_value_words(reply: str) -> list[str]:
         rest = reply[match.end() :].lstrip(" \t")
         if rest and rest[0] not in MISSING_VALUE_ENDERS + MISSING_VALUE_SEPARATORS:
             continue
-        if rest and rest[0] in MISSING_VALUE_SEPARATORS and _starts_with_value(rest[1:].lstrip(" \t")):
+        if rest and rest[0] in MISSING_VALUE_SEPARATORS and not _is_blank_after(rest[1:]):
             continue
         if word not in missing:
             missing.append(word)
     return missing
 
 
+def _is_calendar_quarter(lowered: str, match: re.Match) -> bool:
+    if QUARTER_PATTERN.search(match.group(0)) is None or OF_PATTERN.match(lowered, match.end()):
+        return False
+    before = WORD_PATTERN.findall(lowered[: match.start()])[-PERIOD_WINDOW_WORDS:]
+    after = WORD_PATTERN.findall(lowered[match.end() :])[:PERIOD_WINDOW_WORDS]
+    return any(word in PERIOD_WORDS for word in before + after)
+
+
+def _glued_suffixes(reply: str, snapshot: Snapshot) -> list[str]:
+    lowered = snapshot.text.lower()
+    known = frozenset(UNIT_AFTER_NUMBER_PATTERN.findall(lowered)) | frozenset(
+        word for field in UNIT_FIELD_PATTERN.findall(lowered) for word in WORD_PATTERN.findall(field)
+    )
+    found: list[str] = []
+    for match in GLUED_SUFFIX_PATTERN.finditer(_blank_dates(reply)):
+        suffix = match.group(1).lower()
+        if suffix in MAGNITUDES or suffix in ORDINAL_SUFFIXES or suffix in known:
+            continue
+        if match.group(0) not in found:
+            found.append(match.group(0))
+    return found
+
+
 def _fraction_words(reply: str, catalog: _Catalog) -> list[str]:
     lowered = reply.lower()
     if catalog.name_pattern is not None:
         lowered = catalog.name_pattern.sub(" ", lowered)
-    found = [match.group(0) for match in FRACTION_WORD_PATTERN.finditer(lowered)]
+    found = [match.group(0) for match in FRACTION_WORD_PATTERN.finditer(lowered) if not _is_calendar_quarter(lowered, match)]
     found.extend(match.group(0) for match in FRACTION_SIGN_PATTERN.finditer(lowered))
     return list(dict.fromkeys(found))
 
@@ -880,7 +914,7 @@ def check_reply(reply: str | None, snapshot: Snapshot, plan: PlanFigures = NO_PL
         return "The reply is empty"
     catalog = _build_catalog(snapshot)
     problems: list[str] = []
-    held_numbers = snapshot.numbers | plan.all_numbers
+    held_numbers = extract_numbers(_blank_dates(snapshot.text)) | plan.all_numbers
     unknown_numbers = sorted(reply_numbers(reply, catalog, held_numbers) - held_numbers)
     if unknown_numbers:
         problems.append(f"numbers that are not in the snapshot: {', '.join(unknown_numbers[:MAX_REASON_ITEMS])}")
@@ -888,6 +922,9 @@ def check_reply(reply: str | None, snapshot: Snapshot, plan: PlanFigures = NO_PL
     if unknown_dates:
         problems.append(f"dates that are not in the snapshot: {', '.join(unknown_dates[:MAX_REASON_ITEMS])}")
     problems.extend(_entity_number_problems(reply, catalog, plan, set(unknown_numbers)))
+    glued = _glued_suffixes(reply, snapshot)
+    if glued:
+        problems.append(f"a number with a unit or suffix the snapshot does not hold: {', '.join(glued[:MAX_REASON_ITEMS])}")
     fractions = _fraction_words(reply, catalog)
     if fractions:
         problems.append(f"a fraction used as an amount: {', '.join(fractions[:MAX_REASON_ITEMS])}. Give the exact figure the snapshot shows")
