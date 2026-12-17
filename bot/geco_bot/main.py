@@ -54,6 +54,7 @@ STALE_DRAFT_REPLY = "This draft has changed. Here is the latest one:"
 STALE_EDIT_NOT_SAVED = "Your last change was not saved. Send it again if you still need it."
 REFUSED_EDIT_UNCHANGED = "Your draft is unchanged. To change anything else, send that part again."
 VOICE_MAX_SECONDS = 60
+VOICE_DEFAULT_MIME = "audio/ogg"
 VOICE_TOO_LONG = "That voice note is over a minute long. Please send a shorter one, split it into parts, or type your order."
 VOICE_DRAFT_HEADING = "Draft order from your voice note. Please check every line before you tap Confirm, in case I misheard."
 CURATION_SHUTDOWN_TIMEOUT_SECONDS = curator.CURATION_TIMEOUT_SECONDS + 5
@@ -537,7 +538,8 @@ class OrderBot:
         order_id, token = None, None
         if outcome in ("added", "started"):
             draft = self.db.open_draft(customer.id, conversation_id)
-            body, order_id, token = self._render_draft(customer, draft)
+            heading = VOICE_DRAFT_HEADING if self.db.word_heard_in_voice(int(log_id)) else orders.DRAFT_HEADING
+            body, order_id, token = self._render_draft(customer, draft, heading=heading)
             text = join(
                 learning.NEW_DRAFT_NOTE if outcome == "started" else "",
                 body,
@@ -631,7 +633,7 @@ class OrderBot:
         if source is None:
             self.db.save_message(conversation_id, "out", "bot", "text", READ_FAILED)
             return Reply(READ_FAILED)
-        if source == "voice" and (duration_seconds is None or duration_seconds > VOICE_MAX_SECONDS):
+        if source == "voice" and voice_too_long(duration_seconds):
             self.db.save_message(conversation_id, "out", "bot", "text", VOICE_TOO_LONG)
             return Reply(VOICE_TOO_LONG)
         reading = await self.reader.read(
@@ -677,6 +679,10 @@ def voice_seconds(voice) -> float | None:
     if isinstance(duration, timedelta):
         return duration.total_seconds()
     return duration
+
+
+def voice_too_long(duration_seconds: float | None) -> bool:
+    return duration_seconds is None or duration_seconds > VOICE_MAX_SECONDS
 
 
 def sort_lines(lines, catalog_by_sku: dict[str, dict]) -> tuple[list[dict], list[str], list[dict], list[dict]]:
@@ -1261,13 +1267,13 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0, team_seconds
             file_mime = "image/jpeg"
         elif msg.voice:
             kind = "voice"
-            tg_file = await msg.voice.get_file()
-            file_name = None
-            file_mime = msg.voice.mime_type or "audio/ogg"
             duration_seconds = voice_seconds(msg.voice)
+            tg_file = None if voice_too_long(duration_seconds) else await msg.voice.get_file()
+            file_name = None
+            file_mime = msg.voice.mime_type or VOICE_DEFAULT_MIME
         else:
             return
-        file_bytes = bytes(await tg_file.download_as_bytearray())
+        file_bytes = bytes(await tg_file.download_as_bytearray()) if tg_file else b""
         reply = await bot.on_file(
             user_id,
             msg.chat_id,

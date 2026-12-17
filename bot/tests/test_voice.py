@@ -5,12 +5,13 @@ from types import SimpleNamespace
 from telegram import Chat, Message, Update, User, Voice
 
 from conftest import scalar, with_line_defaults
-from geco_bot import main, reader as reader_module
+from geco_bot import learning, main, reader as reader_module
 from geco_bot.main import Reply, build_app
 
 CAFE = -100001
 CHAT = 555
 OAT = "DRY-OAT-1L"
+SOY = "DRY-SOY-1L"
 AUDIO = b"OggS\x00\x02voice-note"
 
 
@@ -65,6 +66,41 @@ def test_voice_draft_reads_back_the_heard_order_before_confirm(bot, db, reader, 
     confirmed = run(bot.on_button(CAFE, CHAT, "confirm", reply.order_id, reply.draft_token))
     assert confirmed.text.startswith(f"Order {reply.order_id[:8]} confirmed")
     assert scalar(db, "select status::text from orders where id = %s", reply.order_id) == "confirmed"
+
+
+def soya_question(reader, monkeypatch):
+    capture_agent(
+        reader,
+        monkeypatch,
+        intent="order",
+        reply="Got it.",
+        lines=[{
+            "sku": "NO_MATCH", "quantity": 13, "unit": "CTN12", "raw_text": "trese karton soya",
+            "product_words": "soya", "customer_wants": "soya", "question": "did_you_mean",
+            "buyer_unit": "carton", "suggestions": [SOY],
+        }],
+    )
+
+
+def tap_last_word(bot, db):
+    log_id = scalar(db, "select id from word_log order by id desc limit 1")
+    return run(bot.on_button(CAFE, CHAT, learning.WORD_CALLBACK, str(log_id), SOY))
+
+
+def test_word_tap_after_voice_note_reads_back_with_voice_heading(bot, db, reader, monkeypatch):
+    soya_question(reader, monkeypatch)
+    send_voice(bot, 10)
+    tap = tap_last_word(bot, db)
+    assert tap.order_id is not None
+    assert main.VOICE_DRAFT_HEADING in tap.text
+
+
+def test_word_tap_after_text_keeps_plain_heading(bot, db, reader, monkeypatch):
+    soya_question(reader, monkeypatch)
+    run(bot.on_text(CAFE, CHAT, "trese karton soya"))
+    tap = tap_last_word(bot, db)
+    assert tap.order_id is not None
+    assert main.VOICE_DRAFT_HEADING not in tap.text
 
 
 def test_text_draft_keeps_plain_heading(bot, reader, monkeypatch):
@@ -141,7 +177,11 @@ class FakeOrderBot:
 
 
 class FakeTgFile:
+    def __init__(self, voice):
+        self.voice = voice
+
     async def download_as_bytearray(self):
+        self.voice.downloads += 1
         return bytearray(AUDIO)
 
 
@@ -149,9 +189,12 @@ class FakeVoice:
     def __init__(self, duration, mime_type="audio/ogg"):
         self.duration = duration
         self.mime_type = mime_type
+        self.downloads = 0
+        self.fetches = 0
 
     async def get_file(self):
-        return FakeTgFile()
+        self.fetches += 1
+        return FakeTgFile(self)
 
 
 class FakeMessage:
@@ -208,3 +251,17 @@ def test_voice_handler_reads_a_timedelta_length():
     args, kwargs = fake_bot.file_calls[0]
     assert args[5] == "audio/ogg"
     assert kwargs["duration_seconds"] == 75
+
+
+def test_voice_handler_skips_download_when_over_the_cap():
+    fake_bot = FakeOrderBot()
+    handler = file_handler_for(fake_bot)
+    voice = FakeVoice(main.VOICE_MAX_SECONDS + 1)
+    msg = FakeMessage(voice)
+    update = SimpleNamespace(effective_message=msg, effective_user=SimpleNamespace(id=42))
+    run(handler.callback(update, None))
+    args, kwargs = fake_bot.file_calls[0]
+    assert voice.fetches == 0
+    assert voice.downloads == 0
+    assert args[6] == b""
+    assert kwargs["duration_seconds"] == main.VOICE_MAX_SECONDS + 1

@@ -293,6 +293,14 @@ class Database:
             ).fetchall()
         return [r["word"] for r in rows]
 
+    def word_heard_in_voice(self, log_id: int) -> bool:
+        with self.pool.connection() as conn:
+            row = conn.execute(
+                "select m.kind from word_log w join messages m on m.id = w.message_id where w.id = %s",
+                (log_id,),
+            ).fetchone()
+        return bool(row) and row["kind"] == "voice"
+
     def add_chosen_word(
         self, log_id: int, customer: Customer, conversation_id: str, choice: str
     ) -> tuple[str | None, dict | None, list[str]]:
