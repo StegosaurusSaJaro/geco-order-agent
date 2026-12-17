@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useRef, useState, useTransition } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import {
   ACTION_LABELS,
@@ -175,7 +175,7 @@ export function KnowledgeView({
     waitingFacts.length + entries.filter((e) => e.status === 'unconfirmed').length > 0 ? 'waiting' : 'all'
   );
   const [notice, setNotice] = useState<Notice | null>(null);
-  const [pending, startTransition] = useTransition();
+  const [pending, setPending] = useState(false);
   const router = useRouter();
   const panelRef = useRef<HTMLDivElement | null>(null);
 
@@ -264,22 +264,23 @@ export function KnowledgeView({
     return others.find((item) => item !== undefined && isWaiting(item) && item.key !== currentKey)?.key ?? null;
   };
 
-  const runAction = (run: () => Promise<QuestionActionResult>, successText: string, moveToKey: string | null) => {
+  const runAction = async (run: () => Promise<QuestionActionResult>, successText: string, moveToKey: string | null) => {
     setNotice(null);
-    startTransition(async () => {
-      try {
-        const result = await run();
-        if (result.outcome === 'ok' || result.outcome === 'handled' || result.outcome === 'stale') {
-          setNotice({ tone: 'ok', text: result.outcome === 'ok' ? successText : result.message });
-          if (moveToKey && result.outcome !== 'stale') setSelectedKey(moveToKey);
-          router.refresh();
-          return;
-        }
+    setPending(true);
+    try {
+      const result = await run();
+      if (result.outcome === 'ok' || result.outcome === 'handled' || result.outcome === 'stale') {
+        setNotice({ tone: 'ok', text: result.outcome === 'ok' ? successText : result.message });
+        if (moveToKey && result.outcome !== 'stale') setSelectedKey(moveToKey);
+        router.refresh();
+      } else {
         setNotice({ tone: 'error', text: result.message });
-      } catch (err) {
-        setNotice({ tone: 'error', text: err instanceof Error && err.message ? err.message : REQUEST_FAILED_MESSAGE });
       }
-    });
+    } catch (err) {
+      setNotice({ tone: 'error', text: err instanceof Error && err.message ? err.message : REQUEST_FAILED_MESSAGE });
+    } finally {
+      setPending(false);
+    }
   };
 
   const confirmSelected = (andNext: boolean) => {
