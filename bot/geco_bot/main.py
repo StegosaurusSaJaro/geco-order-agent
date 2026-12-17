@@ -471,6 +471,8 @@ class OrderBot:
         return None
 
     async def on_followup_reorder(self, user_id: int, chat_id: int, follow_up_id: int) -> Reply | None:
+        if chat_id <= 0:
+            return None
         customer = self.db.customer_by_telegram_id(user_id)
         if customer is None:
             return None
@@ -484,12 +486,24 @@ class OrderBot:
         if outcome["status"] == "no_order":
             reply = Reply(followups.REORDER_NO_ORDER_TEXT)
         elif outcome["status"] == "nothing_sold":
-            reply = Reply(join(orders.no_longer_sold_text(outcome["removed"]), followups.REORDER_NOTHING_SOLD_TEXT))
+            reply = Reply(
+                join(
+                    orders.no_longer_sold_text(outcome["removed"]),
+                    followups.unit_changed_text(outcome["unit_changed"]),
+                    followups.REORDER_NOTHING_SOLD_TEXT,
+                )
+            )
         else:
             draft = self.db.open_draft(customer.id, conversation_id)
-            heading = followups.REORDER_HEADING if outcome["status"] == "created" else OPEN_DRAFT_REMINDER
+            made_here = draft is not None and draft["id"] == outcome["order_id"]
+            heading = followups.REORDER_HEADING if made_here and outcome["status"] == "created" else OPEN_DRAFT_REMINDER
             body, order_id, token = self._render_draft(customer, draft, heading=heading)
-            reply = Reply(join(body, orders.no_longer_sold_text(outcome["removed"])), order_id, draft_token=token)
+            notices = (
+                join(orders.no_longer_sold_text(outcome["removed"]), followups.unit_changed_text(outcome["unit_changed"]))
+                if made_here
+                else ""
+            )
+            reply = Reply(join(body, notices), order_id, draft_token=token)
         reply_id = self.db.save_message(conversation_id, "out", "bot", "text", reply.text)
         if reply.order_id:
             self.db.link_messages(reply.order_id, [pressed_id, reply_id])

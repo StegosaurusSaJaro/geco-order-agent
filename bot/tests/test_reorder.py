@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from conftest import scalar
-from geco_bot import followups, main
+from geco_bot import followups, main, orders
 from geco_bot.team import store
 
 CAFE = -100001
@@ -68,6 +68,8 @@ def _setup(db):
     customer = db.customer_by_telegram_id(CAFE)
     db.conversation_id(customer.id, CHAT)
     follow_up_id = store.insert_follow_up(db, customer.id, None, "reminder")
+    with db.pool.connection() as conn:
+        conn.execute("update follow_ups set sent_at = now() where id = %s", (follow_up_id,))
     return customer, follow_up_id
 
 
@@ -142,6 +144,8 @@ def test_nothing_still_sold_makes_no_draft(bot, db):
 
     reply = run(bot.on_followup_reorder(CAFE, CHAT, fid))
 
+    almond_name = scalar(db, "select name from products where sku = %s", ALMOND)
+    assert f"We no longer sell {almond_name}" in reply.text
     assert followups.REORDER_NOTHING_SOLD_TEXT in reply.text
     assert reply.order_id is None
     assert _drafts(db, customer) == []
@@ -250,4 +254,103 @@ def test_handler_replies_with_confirm_button(bot, db):
 
     query.edit_message_reply_markup.assert_not_awaited()
     kwargs = query.message.reply_text.await_args.kwargs
-    assert kwargs["reply_markup"].inline_keyboard[0][0].callback_data.startswith("confirm:")
+    (draft,) = _drafts(db, customer)
+    token = orders.draft_token(db.open_draft(customer.id, db.conversation_id(customer.id, CHAT))["lines"])
+    confirm, cancel = kwargs["reply_markup"].inline_keyboard[0]
+    assert confirm.callback_data == f"confirm:{draft['id']}:{token}"
+    assert cancel.callback_data == f"cancel:{draft['id']}"
+
+
+def _set_unit(db, sku, unit_code):
+    with db.pool.connection() as conn:
+        conn.execute("update products set unit_code = %s where sku = %s", (unit_code, sku))
+
+
+def test_fulfilled_order_is_reordered(bot, db):
+    customer, fid = _setup(db)
+    _past_order(db, customer, [(OAT, Decimal("3"), OLD_OAT_PRICE)], status="fulfilled")
+
+    reply = run(bot.on_followup_reorder(CAFE, CHAT, fid))
+
+    (draft,) = _drafts(db, customer)
+    assert reply.order_id == draft["id"]
+    assert [(r["sku"], r["quantity"]) for r in _draft_lines(db, draft["id"])] == [(OAT, Decimal("3"))]
+
+
+def test_changed_unit_is_left_out_and_named_without_converting(bot, db):
+    customer, fid = _setup(db)
+    _past_order(db, customer, [(OAT, Decimal("3"), OLD_OAT_PRICE), (ALMOND, Decimal("2"), OLD_ALMOND_PRICE)])
+    _set_unit(db, OAT, "BTL")
+    oat_name = scalar(db, "select name from products where sku = %s", OAT)
+
+    reply = run(bot.on_followup_reorder(CAFE, CHAT, fid))
+
+    (draft,) = _drafts(db, customer)
+    assert [(r["sku"], r["quantity"], r["unit_code"]) for r in _draft_lines(db, draft["id"])] == [
+        (ALMOND, Decimal("2"), "CTN12")
+    ]
+    assert f"We sell {oat_name} by the bottle now, so I left it out." in reply.text
+
+
+def test_only_line_with_changed_unit_makes_no_draft(bot, db):
+    customer, fid = _setup(db)
+    _past_order(db, customer, [(OAT, Decimal("3"), OLD_OAT_PRICE)])
+    _set_unit(db, OAT, "BTL")
+    oat_name = scalar(db, "select name from products where sku = %s", OAT)
+
+    reply = run(bot.on_followup_reorder(CAFE, CHAT, fid))
+
+    assert f"We sell {oat_name} by the bottle now, so I left it out." in reply.text
+    assert followups.REORDER_NOTHING_SOLD_TEXT in reply.text
+    assert reply.order_id is None
+    assert _drafts(db, customer) == []
+
+
+def test_group_chat_is_refused(bot, db):
+    customer, fid = _setup(db)
+    _past_order(db, customer, [(OAT, Decimal("3"), OLD_OAT_PRICE)])
+    db.conversation_id(customer.id, -300)
+
+    assert run(bot.on_followup_reorder(CAFE, -300, fid)) is None
+    assert _drafts(db, customer) == []
+
+
+def test_unsent_reminder_is_refused(bot, db):
+    customer, _ = _setup(db)
+    _past_order(db, customer, [(OAT, Decimal("3"), OLD_OAT_PRICE)])
+    unsent = store.insert_follow_up(db, customer.id, None, "reminder")
+
+    assert run(bot.on_followup_reorder(CAFE, CHAT, unsent)) is None
+    assert _drafts(db, customer) == []
+
+
+def test_typed_order_racing_the_tap_returns_open_draft(bot, db, monkeypatch):
+    customer, fid = _setup(db)
+    _past_order(db, customer, [(OAT, Decimal("3"), OLD_OAT_PRICE)])
+    conv = db.conversation_id(customer.id, CHAT)
+    price = _tier_price(db, customer, ALMOND)
+    typed = {}
+    real_copy = db._copy_last_order
+
+    def copy_after_typed_order(*args, **kwargs):
+        with db.pool.connection() as other:
+            typed["id"] = other.execute(
+                "insert into orders (customer_id, conversation_id, status, source, total)"
+                " values (%s, %s, 'draft', 'text', 0) returning id::text",
+                (customer.id, conv),
+            ).fetchone()["id"]
+            other.execute(
+                "insert into order_lines (order_id, version, line_no, sku, quantity, unit_code, unit_price, line_total)"
+                " values (%s, 1, 1, %s, 5, 'CTN12', %s, %s)",
+                (typed["id"], ALMOND, price, price * 5),
+            )
+        return real_copy(*args, **kwargs)
+
+    monkeypatch.setattr(db, "_copy_last_order", copy_after_typed_order)
+
+    reply = run(bot.on_followup_reorder(CAFE, CHAT, fid))
+
+    assert _drafts(db, customer) == [{"id": typed["id"]}]
+    assert reply.order_id == typed["id"]
+    assert [(r["sku"], r["quantity"]) for r in _draft_lines(db, typed["id"])] == [(ALMOND, Decimal("5"))]
+    assert followups.REORDER_HEADING not in reply.text

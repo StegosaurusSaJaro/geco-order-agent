@@ -16,6 +16,10 @@ REORDER_NOTHING_SOLD_TEXT = "None of the products on your last order are availab
 REORDER_HEADING = "Here is your last order at today's prices. Check it, then tap Confirm."
 
 
+def unit_changed_text(changed: list[tuple[str, str]]) -> str:
+    return "\n".join(f"We sell {name} by the {unit_name.lower()} now, so I left it out." for name, unit_name in changed)
+
+
 def stop_callback(follow_up_id: int) -> str:
     return f"{STOP_CALLBACK}:{follow_up_id}"
 
