@@ -26,12 +26,12 @@ export function InventorySkeleton() {
           <TableHeader className="bg-muted/40">
             <TableRow className="hover:bg-transparent">
               <TableHead className="hidden md:table-cell pl-4 md:pl-6">SKU</TableHead>
-              <TableHead className="pl-4 md:pl-2">Product</TableHead>
+              <TableHead className="pl-3 md:pl-2">Product</TableHead>
               <TableHead className="hidden md:table-cell">Category</TableHead>
               <TableHead className="hidden md:table-cell">Unit</TableHead>
               <TableHead className="hidden md:table-cell text-right">Price</TableHead>
-              <TableHead className="text-right">On the way</TableHead>
-              <TableHead className="text-right pr-4 md:pr-6">Stock</TableHead>
+              <TableHead className="px-1.5 md:px-2 text-right">On the way</TableHead>
+              <TableHead className="pl-1.5 md:pl-2 text-right pr-3 md:pr-6">Stock</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -56,8 +56,8 @@ export function InventorySkeleton() {
                   <Skeleton className="ml-auto h-4 w-12" />
                 </TableCell>
                 <TableCell className="pr-4 md:pr-6 py-3">
-                  <div className="flex justify-end gap-1.5 md:gap-2">
-                    <Skeleton className="h-8 w-14 md:w-20" />
+                  <div className="flex justify-end gap-1 md:gap-2">
+                    <Skeleton className="h-8 w-12 md:w-20" />
                     <Skeleton className="h-8 w-12 md:w-16" />
                   </div>
                 </TableCell>
