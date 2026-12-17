@@ -297,6 +297,8 @@ def test_prompt_and_schema_contract(reader):
     assert MAX_LLM_CALLS == 1
     assert EXTRA in reader.instruction
     assert CAREFUL in reader.instruction
+    assert "A generic English name, a regional English name (UK, Singapore, Australia) or a brand name" in reader.instruction
+    assert "A brand the catalog does not stock, of a product the catalog does sell, is did_you_mean" in reader.instruction
     assert WHICH in reader.instruction
     line_fields = list(reader.schema.model_fields["lines"].annotation.__args__[0].model_fields)
     assert line_fields == [
