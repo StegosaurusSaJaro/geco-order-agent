@@ -4,8 +4,11 @@ import { LiveRefresh } from '@/components/LiveRefresh';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
+import { Pagination } from '@/components/Pagination';
 import { one } from '@/lib/format';
+import { LIST_PAGE_SIZE } from '@/lib/list-page-size';
 import { formatWaitingAge } from '@/lib/orders';
+import { pageWindow, parsePage, slicePage } from '@/lib/pagination';
 import { getSupabaseConfig, requireUser } from '@/lib/supabase';
 import { cn } from '@/lib/utils';
 import { QuestionForm, QuestionOutcome, type ProductFact, type QuestionKind } from './QuestionForm';
@@ -62,8 +65,13 @@ async function readAll<Row>(query: () => PagedQuery) {
   }
 }
 
-export default async function QuestionsPage() {
+export default async function QuestionsPage({
+  searchParams,
+}: {
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
+}) {
   const { supabase, user } = await requireUser();
+  const requestedPage = parsePage(await searchParams);
   const nowMs = Date.now();
 
   const openRes = await readAll<OpenQuestionRow>(() =>
@@ -80,6 +88,7 @@ export default async function QuestionsPage() {
 
   const pageError = openRes.error;
   const openRows = openRes.rows;
+  const pages = pageWindow(requestedPage, openRows.length, LIST_PAGE_SIZE);
 
   return (
     <>
@@ -131,7 +140,7 @@ export default async function QuestionsPage() {
             </div>
           ) : (
             <ul className="divide-y divide-border">
-              {openRows.map((row) => {
+              {slicePage(openRows, pages).map((row) => {
                 const customerName = one(one(row.conversations)?.customers)?.name ?? 'Buyer';
                 const productName = one(row.products)?.name ?? row.sku;
                 const factLabel = row.fact ? FACT_LABELS[row.fact] : null;
@@ -164,6 +173,7 @@ export default async function QuestionsPage() {
               })}
             </ul>
           )}
+          <Pagination pages={pages} basePath="/questions" itemLabel="questions" />
         </Card>
 
         <StaffEntryForm />
