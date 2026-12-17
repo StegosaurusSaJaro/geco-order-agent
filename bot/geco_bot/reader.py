@@ -90,6 +90,8 @@ CAREFUL = """
 Before choosing a sku, write customer_wants: in plain English, exactly what product the customer is asking for.
 Then compare it with the catalog:
 - The same product under another name, language, brand, nickname or spelling is a match or did_you_mean.
+- A generic English name, a regional English name (UK, Singapore, Australia) or a brand name for a product the catalog has is a match or did_you_mean, never not_sold.
+- A brand the catalog does not stock, of a product the catalog does sell, is did_you_mean with that product, not not_sold.
 - A different source, plant, animal, flavour, variety or material makes it a different product, even when the names share a word. That is NO_MATCH with not_sold, and the similar catalog product goes in suggestions.
 - If the words are slang or vague but point to something in the catalog, use did_you_mean. Use not_sold only when you know what the product is and the catalog does not have it.
 """
