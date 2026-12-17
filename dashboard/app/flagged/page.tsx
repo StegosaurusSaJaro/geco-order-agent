@@ -6,6 +6,7 @@ import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
+import { Pagination } from '@/components/Pagination';
 import {
   Table,
   TableBody,
@@ -15,7 +16,9 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { formatDateTime, one, statusLabel } from '@/lib/format';
+import { LIST_PAGE_SIZE } from '@/lib/list-page-size';
 import { formatWaitingAge } from '@/lib/orders';
+import { pageWindow, parsePage, slicePage } from '@/lib/pagination';
 import { getSupabaseConfig, requireUser } from '@/lib/supabase';
 import { cn } from '@/lib/utils';
 import { FlagActions } from './FlagActions';
@@ -96,8 +99,13 @@ function previewText(text: string, maxLength = 90): string {
   return `${normalized.slice(0, maxLength - 1).trimEnd()}…`;
 }
 
-export default async function FlaggedPage() {
+export default async function FlaggedPage({
+  searchParams,
+}: {
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
+}) {
   const { supabase, user } = await requireUser();
+  const requestedPage = parsePage(await searchParams);
   const nowMs = Date.now();
   const selectColumns =
     'id, telegram_user_id, decision, reason, status, created_at, reviewed_at, conversation_id, messages(body, kind, file_name, created_at), conversations(id, customer_id, customers(name))';
@@ -121,6 +129,7 @@ export default async function FlaggedPage() {
   const queryError = heldRes.error ?? recentRes.error;
   const heldFlags = (heldRes.data ?? []) as unknown as ScreeningRow[];
   const recentDecisions = (recentRes.data ?? []) as unknown as ScreeningRow[];
+  const pages = pageWindow(requestedPage, heldFlags.length, LIST_PAGE_SIZE);
 
   return (
     <>
@@ -172,7 +181,7 @@ export default async function FlaggedPage() {
             </div>
           ) : (
             <ul className="divide-y divide-border">
-              {heldFlags.map((row) => {
+              {slicePage(heldFlags, pages).map((row) => {
                 const conversation = one(row.conversations);
                 const customerName =
                   one(conversation?.customers)?.name ??
@@ -228,6 +237,7 @@ export default async function FlaggedPage() {
               })}
             </ul>
           )}
+          <Pagination pages={pages} basePath="/flagged" itemLabel="held messages" />
         </Card>
 
         <Card className="py-0 gap-0 overflow-hidden">

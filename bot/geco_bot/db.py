@@ -115,6 +115,10 @@ class Database:
             ).fetchone()
         return row["id"]
 
+    def delete_message(self, message_id: str):
+        with self.pool.connection() as conn:
+            conn.execute("delete from messages where id = %s", (message_id,))
+
     def link_messages(self, order_id: str, message_ids: list[str]):
         with self.pool.connection() as conn:
             for message_id in message_ids:

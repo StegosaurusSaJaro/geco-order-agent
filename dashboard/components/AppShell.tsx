@@ -32,6 +32,7 @@ export type PageKey =
   | 'conversations'
   | 'team'
   | 'activity'
+  | 'follow-ups'
   | 'inventory'
   | 'supplier-orders'
   | 'offers'
@@ -87,6 +88,7 @@ const SECTIONS: Section[] = [
     pages: [
       { key: 'team', label: 'Chat', href: '/team' },
       { key: 'activity', label: 'Activity', href: '/activity' },
+      { key: 'follow-ups', label: 'Follow-ups', href: '/follow-ups' },
     ],
   },
   {
@@ -98,7 +100,6 @@ const SECTIONS: Section[] = [
         key: 'supplier-orders',
         label: 'Supplier orders',
         href: '/supplier-orders',
-        hidden: true,
       },
       { key: 'offers', label: 'Offers', href: '/offers' },
     ],

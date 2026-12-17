@@ -34,7 +34,7 @@ def run(coro):
 
 
 def known_line(sku=EGGS, unit="TRAY30", quantity=1):
-    return {"sku": sku, "quantity": quantity, "unit": unit, "raw_text": "known"}
+    return {"sku": sku, "quantity": quantity, "unit": unit, "raw_text": "known", "product_words": "eggs"}
 
 
 def unknown_line(word, quantity=1, question="did_you_mean", suggestions=(ALMOND,), buyer_unit="none"):

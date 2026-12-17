@@ -15,7 +15,7 @@ from google.adk.sessions import InMemorySessionService
 from google.genai import types
 from pydantic import BaseModel, Field
 
-from geco_bot.learning import NO_MATCH, clean_text, known_words_text, normalize_word, resolve_output
+from geco_bot.learning import NO_MATCH, NUL, clean_text, known_words_text, normalize_word, resolve_output
 
 log = logging.getLogger(__name__)
 
@@ -90,6 +90,8 @@ CAREFUL = """
 Before choosing a sku, write customer_wants: in plain English, exactly what product the customer is asking for.
 Then compare it with the catalog:
 - The same product under another name, language, brand, nickname or spelling is a match or did_you_mean.
+- A generic English name, a regional English name (UK, Singapore, Australia) or a brand name for a product the catalog has is a match or did_you_mean, never not_sold.
+- A brand the catalog does not stock, of a product the catalog does sell, is did_you_mean with that product, not not_sold.
 - A different source, plant, animal, flavour, variety or material makes it a different product, even when the names share a word. That is NO_MATCH with not_sold, and the similar catalog product goes in suggestions.
 - If the words are slang or vague but point to something in the catalog, use did_you_mean. Use not_sold only when you know what the product is and the catalog does not have it.
 """
@@ -98,6 +100,7 @@ WHICH = """
 - question is which_one when the words name a general kind of product and two or more catalog products fit, such as a bare category with no type, flavour or size. Suggestions are the ones that fit. Never pick one of them yourself.
 - closest_product is the catalog SKU nearest to what the customer wants. difference says how customer_wants differs from it in source, plant, animal, flavour, variety, size or material, or says "same".
 - difference_kind is same_words, spelling_or_language, or brand_or_nickname when it is the same product; different_product when a difference in source, plant, animal, flavour, variety or material means the customer would receive something else; unclear when the words do not say what the product is.
+- Words that describe a product instead of naming it, such as a colour, "the dark one", "the usual" or a code the catalog does not list, are difference_kind unclear with sku NO_MATCH, never a guess.
 """
 
 ANSWERS = """
@@ -304,6 +307,14 @@ def sheet_to_text(data: bytes, ext: str) -> str:
     return table_text(values)
 
 
+TRANSCRIBE_INSTRUCTION = (
+    "Write down exactly what is said in the audio, word for word, in the language spoken. "
+    "Do not answer, translate, summarise or add anything. "
+    "If there is no speech, return an empty reply."
+)
+TRANSCRIBE_PROMPT = "Write down what is said in this audio."
+
+
 class Reader:
     def __init__(self, catalog: list[dict], unit_codes: list[str], model: str, fallback_model: str):
         self.models = [model, fallback_model]
@@ -326,6 +337,7 @@ class Reader:
         knowledge_entries: list[dict] | None = None,
     ):
         hist = history or []
+        draft_skus = frozenset(line["sku"] for line in draft["lines"]) if draft and draft["lines"] else None
         known_words = (
             {
                 normalize_word(word): sku
@@ -396,7 +408,9 @@ class Reader:
         for model in self.models:
             try:
                 output = await self.run_agent(model, parts)
-                return resolve_output(output, known_words=known_words, catalog_by_sku=self.catalog_by_sku)
+                return resolve_output(
+                    output, known_words=known_words, catalog_by_sku=self.catalog_by_sku, draft_skus=draft_skus
+                )
             except Exception:
                 log.exception("model %s failed", model)
         return None
@@ -433,3 +447,41 @@ class Reader:
         if final is None:
             raise RuntimeError("no final response from model")
         return self.schema.model_validate_json(final)
+
+    async def transcribe(self, audio: bytes, mime: str) -> str:
+        parts = [types.Part.from_bytes(data=audio, mime_type=mime), types.Part(text=TRANSCRIBE_PROMPT)]
+        for model in self.models:
+            try:
+                return (await self.run_transcript(model, parts)).replace(NUL, "").strip()
+            except Exception:
+                log.exception("transcribe model %s failed", model)
+        return ""
+
+    async def run_transcript(self, model: str, parts: list[types.Part]) -> str:
+        agent = LlmAgent(
+            name="voice_transcriber",
+            model=Gemini(model=model, retry_options=RETRY),
+            instruction=TRANSCRIBE_INSTRUCTION,
+            include_contents="none",
+            disallow_transfer_to_parent=True,
+            disallow_transfer_to_peers=True,
+            generate_content_config=types.GenerateContentConfig(
+                temperature=0,
+                thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW),
+            ),
+        )
+        sessions = InMemorySessionService()
+        session_id = str(uuid.uuid4())
+        await sessions.create_session(app_name=APP_NAME, user_id="customer", session_id=session_id)
+        runner = Runner(app_name=APP_NAME, agent=agent, session_service=sessions)
+        content = types.Content(role="user", parts=parts)
+        final = None
+        async for event in runner.run_async(
+            user_id="customer", session_id=session_id, new_message=content,
+            run_config=RunConfig(max_llm_calls=MAX_LLM_CALLS),
+        ):
+            if event.is_final_response() and event.content and event.content.parts:
+                final = "".join(part.text or "" for part in event.content.parts)
+        if final is None:
+            raise RuntimeError("no final response from model")
+        return final

@@ -283,6 +283,51 @@ def test_staff_entry_needs_question_and_answer(db, question, answer):
         as_staff(db, "select add_staff_entry(%s, %s)", question, answer)
 
 
+QUESTION_LIMIT, ANSWER_LIMIT = 500, 4000
+QUESTION_TOO_LONG = "The question can be at most 500 characters."
+ANSWER_TOO_LONG = "The answer can be at most 4000 characters."
+
+
+def staff_entry_count(db):
+    return scalar(db, "select count(*) from open_questions where conversation_id is null")
+
+
+def test_staff_entry_refuses_a_long_question(db):
+    with pytest.raises(psycopg.errors.InvalidParameterValue, match=QUESTION_TOO_LONG):
+        as_staff(db, "select add_staff_entry(%s, %s)", "q" * (QUESTION_LIMIT + 1), "Yes.")
+    assert staff_entry_count(db) == 0
+
+
+def test_staff_entry_refuses_a_long_answer(db):
+    with pytest.raises(psycopg.errors.InvalidParameterValue, match=ANSWER_TOO_LONG):
+        as_staff(db, "select add_staff_entry(%s, %s)", "How can I pay?", "a" * (ANSWER_LIMIT + 1))
+    assert staff_entry_count(db) == 0
+
+
+def test_staff_entry_accepts_the_exact_limits(db):
+    assert as_staff(db, "select add_staff_entry(%s, %s)", "q" * QUESTION_LIMIT, "a" * ANSWER_LIMIT) == "added"
+    assert staff_entry_count(db) == 1
+
+
+def test_surrounding_spaces_do_not_count_toward_the_limits(db):
+    assert as_staff(db, "select add_staff_entry(%s, %s)", f"  {'q' * QUESTION_LIMIT}  ", f"\n {'a' * ANSWER_LIMIT} \t") == "added"
+    question = add_question(db)
+    assert as_staff(db, "select answer_question(%s, %s)", question, f"  {'a' * ANSWER_LIMIT}  ") == "answered"
+
+
+def test_long_answer_leaves_the_question_open(db):
+    question = add_question(db)
+    with pytest.raises(psycopg.errors.InvalidParameterValue, match=ANSWER_TOO_LONG):
+        as_staff(db, "select answer_question(%s, %s)", question, "a" * (ANSWER_LIMIT + 1))
+    assert scalar(db, "select answered_at is null from open_questions where id = %s", question) is True
+
+
+def test_answer_of_exactly_the_limit_is_accepted(db):
+    question = add_question(db)
+    assert as_staff(db, "select answer_question(%s, %s)", question, "a" * ANSWER_LIMIT) == "answered"
+    assert scalar(db, "select char_length(answer) from open_questions where id = %s", question) == ANSWER_LIMIT
+
+
 def test_staff_entry_needs_sign_in_and_staff(db):
     with pytest.raises(psycopg.errors.InsufficientPrivilege, match="sign-in required"):
         as_role(db, "authenticated", "select add_staff_entry('q', 'a')", staff_id="")
