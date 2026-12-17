@@ -1,0 +1,334 @@
+from dataclasses import dataclass
+from datetime import date, timedelta
+from decimal import Decimal
+import re
+
+from geco_bot.db import Database
+from geco_bot.team import store
+from geco_bot.team.agents import sanitize_prompt_name
+
+MAX_SNAPSHOT_CHARS = 40000
+RECENT_ORDER_COUNT = 20
+TOP_PRODUCT_COUNT = 5
+KEPT_ACCOUNT_COUNT = 50
+SHORT_WINDOW_DAYS = 30
+LONG_WINDOW_DAYS = 90
+CLOSED_SUPPLIER_STATUSES = ("rejected", "received")
+SOLD_STATUSES = ("confirmed", "fulfilled")
+NUMBER_PATTERN = re.compile(r"(?<![\d.])\d+(?:\.\d+)?")
+LOCAL_DATE_SQL = f"(coalesce(o.confirmed_at, o.created_at) at time zone '{store.MANILA_TZ}')::date"
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    text: str
+    numbers: frozenset[str]
+    skus: frozenset[str]
+    product_names: frozenset[str]
+    account_names: frozenset[str]
+
+
+def normalize_number(raw: str) -> str:
+    value = Decimal(raw)
+    if value == 0:
+        return "0"
+    return format(value.normalize(), "f")
+
+
+def extract_numbers(text: str) -> frozenset[str]:
+    return frozenset(normalize_number(match) for match in NUMBER_PATTERN.findall(text))
+
+
+def _clean(value: str | None) -> str:
+    return sanitize_prompt_name(value)
+
+
+def _fmt(value) -> str:
+    if value is None:
+        return "none"
+    if isinstance(value, Decimal):
+        return normalize_number(str(value))
+    return str(value)
+
+
+def _query(db: Database, sql: str, *params) -> list[dict]:
+    with db.pool.connection() as conn:
+        return conn.execute(sql, params).fetchall()
+
+
+def _sold_by_window(db: Database, as_of: date, days: int) -> dict[str, Decimal]:
+    rows = _query(
+        db,
+        "select ol.sku, sum(ol.quantity) as qty"
+        " from order_lines ol"
+        " join orders o on o.id = ol.order_id and ol.version = o.version"
+        f" where o.status in ('confirmed', 'fulfilled') and {LOCAL_DATE_SQL} > (%s::date - %s)"
+        f" and {LOCAL_DATE_SQL} <= %s::date"
+        " group by ol.sku",
+        as_of,
+        days,
+        as_of,
+    )
+    return {row["sku"]: Decimal(row["qty"]) for row in rows}
+
+
+def _product_lines(db: Database, as_of: date) -> tuple[list[str], set[str], set[str]]:
+    stock = {p.sku: p for p in store.load_products(db, as_of)}
+    rows = _query(db, "select p.sku, p.name, u.name as unit, p.active, p.stock_qty, p.min_stock, p.cost from products p join units_of_measure u on u.code = p.unit_code order by p.sku")
+    tiers = _query(db, "select id, name from tiers order by id")
+    prices = store.load_tier_prices(db)
+    sold_short = _sold_by_window(db, as_of, SHORT_WINDOW_DAYS)
+    sold_long = _sold_by_window(db, as_of, LONG_WINDOW_DAYS)
+    way = {
+        row["sku"]: Decimal(row["qty"])
+        for row in _query(
+            db,
+            "select sol.sku, sum(coalesce(sol.approved_packs, 0) * sol.pack_size) as qty"
+            " from supplier_order_lines sol join supplier_orders so on so.id = sol.supplier_order_id"
+            " where so.status = 'sent' group by sol.sku",
+        )
+    }
+    lines, skus, names = [], set(), set()
+    for row in rows:
+        sku = row["sku"]
+        name = _clean(row["name"])
+        loaded = stock.get(sku)
+        fields = [
+            f"SKU {sku}",
+            name,
+            f"unit {_clean(row['unit'])}",
+            f"stock {_fmt(loaded.stock_qty if loaded else row['stock_qty'])}",
+            f"minimum stock {_fmt(loaded.min_stock if loaded else row['min_stock'])}",
+            f"cost {_fmt(loaded.cost if loaded else row['cost'])}",
+        ]
+        for tier in tiers:
+            fields.append(f"{_clean(tier['name'])} price {_fmt(prices.get((tier['id'], sku)))}")
+        fields.append(f"sold 30 days {_fmt(sold_short.get(sku, Decimal(0)))}")
+        fields.append(f"sold 90 days {_fmt(sold_long.get(sku, Decimal(0)))}")
+        fields.append(f"on the way {_fmt(loaded.on_the_way_qty if loaded else way.get(sku, Decimal(0)))}")
+        if not row["active"]:
+            fields.append("inactive")
+        lines.append(" | ".join(fields))
+        skus.add(sku)
+        names.add(name.lower())
+    return lines, skus, names
+
+
+@dataclass(frozen=True)
+class _Account:
+    name: str
+    total: Decimal
+    line: str
+
+
+def _account_lines(db: Database, as_of: date) -> list[_Account]:
+    tier_names = {row["id"]: row["name"] for row in _query(db, "select id, name from tiers")}
+    customers = _query(
+        db,
+        "select id::text as id, name, tier_id, (telegram_user_id is not null) as has_buyer,"
+        " (follow_ups_stopped_at is not null) as paused from customers order by name, id",
+    )
+    totals = {
+        row["customer_id"]: row
+        for row in _query(
+            db,
+            "select o.customer_id::text as customer_id, sum(o.total) as total"
+            " from orders o"
+            f" where o.status in ('confirmed', 'fulfilled') and {LOCAL_DATE_SQL} > (%s::date - %s)"
+            f" and {LOCAL_DATE_SQL} <= %s::date group by o.customer_id",
+            as_of,
+            LONG_WINDOW_DAYS,
+            as_of,
+        )
+    }
+    last_orders = {
+        row["customer_id"]: row["last_date"]
+        for row in _query(
+            db,
+            f"select o.customer_id::text as customer_id, max({LOCAL_DATE_SQL}) as last_date"
+            f" from orders o where o.status in ('confirmed', 'fulfilled') and {LOCAL_DATE_SQL} <= %s::date"
+            " group by o.customer_id",
+            as_of,
+        )
+    }
+    top: dict[str, list[tuple[str, Decimal]]] = {}
+    for row in _query(
+        db,
+        "select o.customer_id::text as customer_id, p.name, sum(ol.quantity) as qty"
+        " from order_lines ol join orders o on o.id = ol.order_id and ol.version = o.version"
+        " join products p on p.sku = ol.sku"
+        f" where o.status in ('confirmed', 'fulfilled') and {LOCAL_DATE_SQL} > (%s::date - %s)"
+        f" and {LOCAL_DATE_SQL} <= %s::date"
+        " group by o.customer_id, p.sku, p.name order by o.customer_id, sum(ol.quantity) desc, p.sku",
+        as_of,
+        LONG_WINDOW_DAYS,
+        as_of,
+    ):
+        entries = top.setdefault(row["customer_id"], [])
+        if len(entries) < TOP_PRODUCT_COUNT:
+            entries.append((_clean(row["name"]), Decimal(row["qty"])))
+    accounts = []
+    for row in customers:
+        total = Decimal(totals[row["id"]]["total"]) if row["id"] in totals else Decimal(0)
+        top_text = ", ".join(f"{name} {_fmt(qty)}" for name, qty in top.get(row["id"], [])) or "none"
+        name = _clean(row["name"])
+        line = " | ".join(
+            [
+                name,
+                f"tier {_clean(tier_names.get(row['tier_id']))}",
+                f"Buyers {1 if row['has_buyer'] else 0}",
+                f"last order {_fmt(last_orders.get(row['id']))}",
+                f"90 day total {_fmt(total)}",
+                f"top products 90 days {top_text}",
+                f"follow-ups {'paused' if row['paused'] else 'on'}",
+            ]
+        )
+        accounts.append(_Account(name=name, total=total, line=line))
+    return accounts
+
+
+def _offer_lines(db: Database, as_of: date) -> list[str]:
+    tiers = ", ".join(_clean(row["name"]) for row in _query(db, "select name from tiers order by id"))
+    rows = _query(
+        db,
+        "select o.sku, p.name, o.discount_pct, o.starts_at, o.ends_at, o.min_completed_orders, o.active,"
+        f" (o.starts_at at time zone '{store.MANILA_TZ}')::date as start_date,"
+        f" (o.ends_at at time zone '{store.MANILA_TZ}')::date as end_date"
+        " from offers o join products p on p.sku = o.sku"
+        f" where (o.ends_at at time zone '{store.MANILA_TZ}')::date >= %s::date order by o.starts_at, o.id",
+        as_of,
+    )
+    return [
+        " | ".join(
+            [
+                f"{_clean(row['name'])} (SKU {row['sku']})",
+                f"discount {_fmt(row['discount_pct'])}%",
+                f"tiers {tiers}",
+                f"valid {row['start_date']} to {row['end_date']}",
+                f"minimum completed orders {row['min_completed_orders']}",
+                "active" if row["active"] else "inactive",
+            ]
+        )
+        for row in rows
+    ]
+
+
+def _event_lines(db: Database) -> list[str]:
+    names = {row["sku"]: _clean(row["name"]) for row in _query(db, "select sku, name from products")}
+    rows = _query(
+        db,
+        "select name, starts_on, ends_on, sales_rise_from, sales_rise_to, multiplier, affected_skus"
+        " from events order by starts_on, id",
+    )
+    return [
+        " | ".join(
+            [
+                _clean(row["name"]),
+                f"dates {row['starts_on']} to {row['ends_on']}",
+                f"products {', '.join(names.get(sku, sku) for sku in (row['affected_skus'] or [])) or 'none'}",
+                f"sales rise x{_fmt(row['multiplier'])} from {row['sales_rise_from']} to {row['sales_rise_to']}",
+            ]
+        )
+        for row in rows
+    ]
+
+
+def _supplier_order_lines(db: Database) -> list[str]:
+    orders = _query(
+        db,
+        "select so.id, so.supplier, so.status, so.decided_at,"
+        f" (so.decided_at at time zone '{store.MANILA_TZ}')::date as decided_date"
+        " from supplier_orders so where so.status <> all(%s) order by so.created_at, so.id",
+        list(CLOSED_SUPPLIER_STATUSES),
+    )
+    lines = _query(
+        db,
+        "select sol.supplier_order_id, sol.sku, p.name, sol.pack_size, sol.drafted_packs, sol.approved_packs, p.supplier_days"
+        " from supplier_order_lines sol join products p on p.sku = sol.sku order by sol.supplier_order_id, sol.sku",
+    )
+    by_order: dict[int, list[dict]] = {}
+    for row in lines:
+        by_order.setdefault(row["supplier_order_id"], []).append(row)
+    result = []
+    for order in orders:
+        items = by_order.get(order["id"], [])
+        parts = []
+        for item in items:
+            packs = item["approved_packs"] if item["approved_packs"] is not None else item["drafted_packs"]
+            parts.append(f"{_clean(item['name'])} {_fmt(packs * item['pack_size'])}")
+        days = [item["supplier_days"] for item in items if item["supplier_days"] is not None]
+        if order["decided_date"] is not None and days:
+            expected = _fmt(order["decided_date"] + timedelta(days=max(days)))
+        else:
+            expected = "not known"
+        result.append(
+            " | ".join(
+                [
+                    f"supplier {_clean(order['supplier'])}",
+                    f"status {_clean(order['status'])}",
+                    f"products {', '.join(parts) or 'none'}",
+                    f"expected {expected}",
+                ]
+            )
+        )
+    return result
+
+
+def _recent_order_lines(db: Database, as_of: date) -> list[str]:
+    rows = _query(
+        db,
+        "select c.name, o.status, o.total, o.currency,"
+        f" (o.created_at at time zone '{store.MANILA_TZ}')::date as created_date"
+        " from orders o join customers c on c.id = o.customer_id"
+        " where o.status <> 'draft'"
+        " order by o.created_at desc, o.id desc limit %s",
+        RECENT_ORDER_COUNT,
+    )
+    return [
+        " | ".join([_clean(row["name"]), f"status {_clean(row['status'])}", f"total {_fmt(row['total'])} {_clean(row['currency'])}", f"date {row['created_date']}"])
+        for row in rows
+    ]
+
+
+def _section(title: str, lines: list[str]) -> str:
+    return "\n".join([f"## {title}", *(lines or ["none"])])
+
+
+def build_snapshot(db: Database, as_of: date) -> Snapshot:
+    product_lines, skus, product_names = _product_lines(db, as_of)
+    accounts = _account_lines(db, as_of)
+    offers = _offer_lines(db, as_of)
+    events = _event_lines(db)
+    supplier = _supplier_order_lines(db)
+    recent = _recent_order_lines(db, as_of)
+
+    def render(account_lines: list[str], recent_lines: list[str], note: str | None) -> str:
+        sections = [
+            _section("Products", product_lines),
+            _section("Accounts", account_lines),
+            _section("Offers", offers),
+            _section("Events", events),
+            _section("Supplier orders", supplier),
+            _section("Recent orders", recent_lines),
+        ]
+        if note:
+            sections.append(note)
+        return "\n\n".join(sections)
+
+    kept = accounts
+    text = render([a.line for a in kept], recent, None)
+    if len(text) > MAX_SNAPSHOT_CHARS:
+        cut_recent = len(recent)
+        text = render([a.line for a in kept], [], f"Cut to fit: {cut_recent} recent orders.")
+    if len(text) > MAX_SNAPSHOT_CHARS:
+        ranked = sorted(accounts, key=lambda a: (-a.total, a.name))
+        kept = sorted(ranked[:KEPT_ACCOUNT_COUNT], key=lambda a: (a.name))
+        cut_accounts = len(accounts) - len(kept)
+        text = render([a.line for a in kept], [], f"Cut to fit: {len(recent)} recent orders and {cut_accounts} Accounts with the lowest 90 day totals.")
+    return Snapshot(
+        text=text,
+        numbers=extract_numbers(text),
+        skus=frozenset(skus),
+        product_names=frozenset(product_names),
+        account_names=frozenset(a.name.lower() for a in kept),
+    )
