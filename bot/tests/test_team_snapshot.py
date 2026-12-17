@@ -178,9 +178,7 @@ def test_cut_drops_recent_orders_first(db, monkeypatch):
 
     snap = build_snapshot(db, AS_OF)
 
-    assert snap.text.splitlines()[-1].startswith("Cut to fit:")
-    assert "recent orders" in snap.text.splitlines()[-1]
-    assert "Accounts with" not in snap.text.splitlines()[-1]
+    assert snap.text.splitlines()[-1] == f"Cut to fit: {len(_section(full.text, 'Recent orders'))} recent orders."
     assert len(_section(snap.text, "Accounts")) == len(_section(full.text, "Accounts"))
     assert len(_section(snap.text, "Products")) == len(_section(full.text, "Products"))
     assert snap.skus == full.skus
@@ -269,7 +267,7 @@ def _conversation(conn, customer_id):
     ).fetchone()["id"]
 
 
-def _order(db, customer_id, status, when, total, lines=(), version=1, old_lines=()):
+def _order(db, customer_id, status, when, total, lines=(), version=1, old_lines=(), created=None):
     order_id = uuid.uuid4()
     confirmed = when if status in ("confirmed", "fulfilled") else None
     with db.pool.connection() as conn:
@@ -277,7 +275,7 @@ def _order(db, customer_id, status, when, total, lines=(), version=1, old_lines=
         conn.execute(
             "insert into orders (id, customer_id, conversation_id, status, source, version, currency, total, confirmed_at, created_at)"
             " values (%s, %s, %s, %s, 'text', %s, 'USD', %s, %s, %s)",
-            (order_id, customer_id, conversation_id, status, version, Decimal(total), confirmed, when),
+            (order_id, customer_id, conversation_id, status, version, Decimal(total), confirmed, created or when),
         )
         for line_version, group in ((1, old_lines), (version, lines)):
             for index, (sku, quantity) in enumerate(group, start=1):
@@ -435,6 +433,9 @@ def test_recent_orders_newest_first_without_drafts_and_after_as_of(db):
         when = at(2026, 11, 20) + timedelta(days=index)
         _order(db, customer_id, status, when, 100 + index)
         expected.append(f"{name} | status {status} | total {100 + index} USD | date {when.date()}")
+    confirmed_late = at(2026, 12, 14)
+    _order(db, KAPE, "confirmed", confirmed_late, 777, created=at(2026, 12, 12))
+    expected.append(f"Kapé Corner | status confirmed | total 777 USD | date {confirmed_late.date()}")
     _order(db, KAPE, "draft", at(2026, 12, 14), 999)
     _order(db, KAPE, "confirmed", at(2026, 12, 16, 0, 0), 998)
 
