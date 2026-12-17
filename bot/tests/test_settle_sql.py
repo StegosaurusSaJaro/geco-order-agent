@@ -72,7 +72,7 @@ def test_keep_this_one_confirms_kept_and_stops_other(db, keep_status):
 
     assert entry_status(db, kept) == "approved"
     assert entry_status(db, other) == "undone"
-    assert scalar(db, "select replaced_by from knowledge_entries where id = %s", older) == kept
+    assert scalar(db, "select replaced_by from knowledge_entries where id = %s", older) == other
     assert conflict_count(db) == 0
 
     kept_logs = log_rows(db, kept)
@@ -230,3 +230,40 @@ def test_bot_lookup_uses_kept_answer_and_skips_stopped_one(db, reader):
         SimpleNamespace(answer_id=other, intent="question"),
     )
     assert other_outcome.text == answers.UNKNOWN_REPLY
+
+
+def test_undo_kept_after_settle_does_not_revive_older_replaced_by_other(db):
+    kept = add_entry(db, "Delivery days", answer="Tue to Sat", status="unconfirmed")
+    other = add_entry(db, "Delivery days", answer="Mon to Fri", status="approved")
+    older = add_entry(db, "Delivery days", answer="Weekdays only", status="approved")
+    scalar(db, "update knowledge_entries set replaced_by = %s where id = %s returning id", other, older)
+    add_conflict(db, kept, other)
+
+    assert as_staff(db, "select settle_answers(%s, %s, 'keep')", kept, other) == "settled"
+    assert scalar(db, "select replaced_by from knowledge_entries where id = %s", older) == other
+
+    assert as_staff(db, "select undo_save(%s)", kept) == "undone"
+    assert scalar(db, "select replaced_by from knowledge_entries where id = %s", older) == other
+    assert as_role(db, "service_role", "select id from search_knowledge('delivery days')") == []
+    assert db.approved_knowledge_entry(older) is None
+
+
+def test_unconfirmed_with_two_conflicts_stays_unconfirmed_until_last_settled(db):
+    old1 = add_entry(db, "Delivery days", answer="Mon to Fri", status="approved")
+    old2 = add_entry(db, "Delivery days", answer="Mon to Sat", status="approved")
+    new = add_entry(db, "Delivery days", answer="Tue to Sat", status="unconfirmed")
+    add_conflict(db, new, old1)
+    add_conflict(db, new, old2)
+
+    assert as_staff(db, "select settle_answers(%s, %s, 'keep')", new, old1) == "settled"
+    assert entry_status(db, new) == "unconfirmed"
+    assert entry_status(db, old1) == "undone"
+    assert entry_status(db, old2) == "approved"
+    assert conflict_count(db) == 1
+    assert [r[0] for r in as_role(db, "service_role", "select id from search_knowledge('delivery days')")] == [old2]
+
+    assert as_staff(db, "select settle_answers(%s, %s, 'keep')", new, old2) == "settled"
+    assert entry_status(db, new) == "approved"
+    assert entry_status(db, old2) == "undone"
+    assert conflict_count(db) == 0
+    assert [r[0] for r in as_role(db, "service_role", "select id from search_knowledge('delivery days')")] == [new]

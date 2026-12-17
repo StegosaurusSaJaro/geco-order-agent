@@ -16,7 +16,6 @@ declare
   v_staff_id uuid := auth.uid();
   v_keep public.knowledge_entries%rowtype;
   v_other public.knowledge_entries%rowtype;
-  v_moved_ids bigint[];
 begin
   if v_staff_id is null then
     raise exception using errcode = '42501', message = 'sign-in required to settle answers';
@@ -77,7 +76,13 @@ begin
     raise exception using errcode = '22023', message = 'an answer is no longer active, read it again';
   end if;
 
-  if v_keep.status = 'unconfirmed' then
+  if v_keep.status = 'unconfirmed'
+     and not exists (
+       select 1
+       from public.knowledge_links
+       where kind = 'conflicts_with'
+         and (from_id = p_keep_id or to_id = p_keep_id)
+     ) then
     update public.knowledge_entries
     set status = 'approved', approved_by = v_staff_id
     where id = p_keep_id;
@@ -114,27 +119,6 @@ begin
       where entry_id = p_other_id and action = 'undo'
       order by id desc
       limit 1
-    );
-  end if;
-
-  with moved as (
-    update public.knowledge_entries
-    set replaced_by = p_keep_id
-    where replaced_by = p_other_id
-    returning id
-  )
-  select coalesce(array_agg(id), '{}')
-  into v_moved_ids
-  from moved;
-
-  if coalesce(array_length(v_moved_ids, 1), 0) > 0 then
-    update public.knowledge_log
-    set details = details || jsonb_build_object('settled_with', p_keep_id, 'mode', p_mode)
-    where id in (
-      select distinct on (entry_id) id
-      from public.knowledge_log
-      where entry_id = any(v_moved_ids) and action = 'replace'
-      order by entry_id, id desc
     );
   end if;
 
