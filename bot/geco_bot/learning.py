@@ -23,12 +23,18 @@ UNAVAILABLE_REPLY = "Sorry, that product isn't available, so I didn't add it."
 NEW_DRAFT_NOTE = "You had no open draft, so I started a new one."
 SMALL_WORDS = frozenset(
     "a an and any are as at but by for from i in is it its me my of on one or our please some that the them this "
-    "those these to we with you your same more another extra less".split()
+    "those these to we with you your same more another extra less two three four five six seven eight nine ten eleven twelve half".split()
 )
 PACK_WORDS = frozenset(
     "pack bag sack case carton ctn box tray bottle btl dozen piece pc pcs kg kilo kilos kilogram g gram l litre liter "
-    "ml oz".split()
+    "ml oz part".split()
 )
+DESCRIBING_WORDS = frozenset("ground plain fresh full fat low mix latte whole sliced powder".split())
+MIN_FUZZY_LENGTH = 4
+LONG_WORD_LENGTH = 8
+SHORT_WORD_EDITS = 1
+LONG_WORD_EDITS = 2
+MIN_PREFIX_LENGTH = 4
 UNPROMOTED_KINDS = frozenset({"different_product", "unclear"})
 WORD_SPLIT = re.compile(r"[^a-z0-9]+")
 MIN_STEMMED_LENGTH = 3
@@ -97,12 +103,38 @@ def stem_word(word: str) -> str:
     return word
 
 
+def edit_distance(a: str, b: str) -> int:
+    previous = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        current = [i]
+        for j, cb in enumerate(b, 1):
+            current.append(min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + (ca != cb)))
+        previous = current
+    return previous[-1]
+
+
+def close_to_any(stem: str, allowed: frozenset[str]) -> bool:
+    if stem in allowed:
+        return True
+    if len(stem) < MIN_FUZZY_LENGTH:
+        return False
+    limit = LONG_WORD_EDITS if len(stem) >= LONG_WORD_LENGTH else SHORT_WORD_EDITS
+    return any(
+        edit_distance(stem, word) <= limit
+        or (len(stem) >= MIN_PREFIX_LENGTH and word.startswith(stem))
+        for word in allowed
+    )
+
+
 def catalog_stems(catalog_by_sku: dict[str, dict]) -> frozenset[str]:
     stems = set()
     for product in catalog_by_sku.values():
         texts = [product.get("name"), *(product.get("aliases") or [])]
         texts += [product.get("unit_name")]
-        stems.update(stem_word(t) for text in texts for t in word_tokens(text))
+        for text in texts:
+            tokens = word_tokens(text)
+            stems.update(stem_word(t) for t in tokens)
+            stems.update(stem_word(a + b) for a, b in zip(tokens, tokens[1:]))
         stems.update(stem_word(t) for t in word_tokens(re.sub(r"\d+", " ", product.get("unit_code") or "")))
     return frozenset(stems)
 
@@ -119,14 +151,14 @@ def unlisted_words(
     catalog_by_sku: dict[str, dict],
 ) -> list[str]:
     allowed = catalog_stems(catalog_by_sku) | learned_stems(known_words, line.sku)
-    skipped = SMALL_WORDS | PACK_WORDS
+    skipped = SMALL_WORDS | PACK_WORDS | DESCRIBING_WORDS
     return [
         token
         for token in word_tokens(getattr(line, "product_words", ""))
         if not any(c.isdigit() for c in token)
         and token not in skipped
         and stem_word(token) not in skipped
-        and stem_word(token) not in allowed
+        and not close_to_any(stem_word(token), allowed)
     ]
 
 
