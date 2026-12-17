@@ -13,6 +13,12 @@ import { PastOrders, type PastSupplierOrder } from './PastOrders';
 export const dynamic = 'force-dynamic';
 
 const MS_PER_DAY = 86_400_000;
+const manilaDateFormat = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'Asia/Manila',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
 
 type SupplierOrderRow = {
   id: number;
@@ -34,7 +40,7 @@ type SupplierOrderLineRow = {
 };
 
 type ProductRow = { sku: string; name: string; cost: number | string | null; supplier_days: number | string | null };
-type JobRow = { id: number; goal_id: number; reason: string | null; result: unknown };
+type JobRow = { id: number; reason: string | null; result: unknown };
 type ActiveOrderItem = { order: SupplierOrderRow; view: SupplierOrderView; reason: string | null; daysLate: number | null };
 
 function toFiniteOrNull(value: unknown): number | null {
@@ -43,12 +49,24 @@ function toFiniteOrNull(value: unknown): number | null {
   return Number.isFinite(num) ? num : null;
 }
 
-function getDaysLate(order: SupplierOrderRow, lines: SupplierOrderLineRow[], productBySku: Map<string, ProductRow>, nowMs: number): number | null {
-  if (order.status !== 'sent' || !order.decided_at) return null;
+function toManilaDay(ms: number): number | null {
+  if (!Number.isFinite(ms)) return null;
+  const parts = manilaDateFormat.formatToParts(new Date(ms));
+  const year = Number(parts.find((p) => p.type === 'year')?.value);
+  const month = Number(parts.find((p) => p.type === 'month')?.value);
+  const day = Number(parts.find((p) => p.type === 'day')?.value);
+  if (!Number.isFinite(year) || !Number.isFinite(month) || !Number.isFinite(day)) return null;
+  return Math.floor(Date.UTC(year, month - 1, day) / MS_PER_DAY);
+}
+
+function getDaysLate(order: SupplierOrderRow, lines: SupplierOrderLineRow[], productBySku: Map<string, ProductRow>, nowManilaDay: number | null): number | null {
+  if (order.status !== 'sent' || !order.decided_at || nowManilaDay === null) return null;
+  const decidedManilaDay = toManilaDay(new Date(order.decided_at).getTime());
+  if (decidedManilaDay === null) return null;
   const days = lines.map((l) => toFiniteOrNull(productBySku.get(l.sku)?.supplier_days)).filter((d): d is number => d !== null);
   if (days.length === 0) return null;
-  const dueMs = new Date(order.decided_at).getTime() + Math.max(...days) * MS_PER_DAY;
-  return nowMs > dueMs ? Math.max(1, Math.ceil((nowMs - dueMs) / MS_PER_DAY)) : null;
+  const expectedManilaDay = decidedManilaDay + Math.max(...days);
+  return nowManilaDay > expectedManilaDay ? nowManilaDay - expectedManilaDay : null;
 }
 
 function OrderGroup({ title, emptyText, items, showStatus }: { title: string; emptyText: string; items: ActiveOrderItem[]; showStatus: boolean }) {
@@ -80,7 +98,7 @@ function OrderGroup({ title, emptyText, items, showStatus }: { title: string; em
                 <Link href="/team" className="text-xs font-medium text-primary hover:underline">Open in chat</Link>
               </div>
               {showStatus && reason ? <p className="text-xs text-muted-foreground">{reason}</p> : null}
-              <SupplierOrderCard order={view} />
+              <SupplierOrderCard order={view} isLate={daysLate !== null} />
             </div>
           ))}
         </div>
@@ -97,7 +115,7 @@ export default async function SupplierOrdersPage({ searchParams }: { searchParam
     supabase.from('supplier_orders').select('id, job_id, supplier, status, created_at, decided_at, received_at').order('created_at', { ascending: false }).order('id', { ascending: false }),
     supabase.from('supplier_order_lines').select('supplier_order_id, sku, pack_size, drafted_packs, approved_packs, received_qty'),
     supabase.from('products').select('sku, name, cost, supplier_days'),
-    supabase.from('jobs').select('id, goal_id, reason, result'),
+    supabase.from('jobs').select('id, reason, result'),
   ]);
 
   const queryError = ordersRes.error?.message ?? linesRes.error?.message ?? productsRes.error?.message ?? jobsRes.error?.message ?? null;
@@ -110,7 +128,7 @@ export default async function SupplierOrdersPage({ searchParams }: { searchParam
     linesByOrder.set(line.supplier_order_id, bucket);
   }
 
-  const nowMs = Date.now();
+  const nowManilaDay = toManilaDay(Date.now());
   const needsYou: ActiveOrderItem[] = [];
   const onTheWay: ActiveOrderItem[] = [];
   const pastRaw: (PastSupplierOrder & { sortMs: number })[] = [];
@@ -144,7 +162,7 @@ export default async function SupplierOrdersPage({ searchParams }: { searchParam
     }
 
     const view: SupplierOrderView = { id: order.id, jobId: order.job_id, supplier: order.supplier, status: order.status, lines };
-    const daysLate = getDaysLate(order, rawLines, productBySku, nowMs);
+    const daysLate = getDaysLate(order, rawLines, productBySku, nowManilaDay);
     if (order.status === 'waiting' || daysLate !== null) {
       needsYou.push({ order, view, reason: job?.reason ?? null, daysLate });
     } else if (order.status === 'sent') {

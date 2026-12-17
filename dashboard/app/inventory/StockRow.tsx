@@ -73,10 +73,10 @@ export function StockRow({
 
   return (
     <TableRow data-sku={sku}>
-      <TableCell className="pl-4 md:pl-6 font-mono tabular-nums text-[13px] font-medium">
+      <TableCell className="hidden md:table-cell pl-4 md:pl-6 font-mono tabular-nums text-[13px] font-medium">
         {sku}
       </TableCell>
-      <TableCell className="whitespace-normal min-w-[160px] font-medium">
+      <TableCell className="pl-4 md:pl-2 whitespace-normal md:min-w-[160px] font-medium">
         {name}
       </TableCell>
       <TableCell className="hidden md:table-cell text-sm text-muted-foreground">
@@ -88,18 +88,18 @@ export function StockRow({
           <div className="text-xs text-muted-foreground">{unitName}</div>
         ) : null}
       </TableCell>
-      <TableCell className="text-right font-mono tabular-nums text-[13px]">
+      <TableCell className="hidden md:table-cell text-right font-mono tabular-nums text-[13px]">
         {formatCurrency(listPrice)}
       </TableCell>
       <TableCell className="text-right font-mono tabular-nums text-[13px] text-muted-foreground">
         {onTheWayQty > 0 ? onTheWayQty : '—'}
       </TableCell>
       <TableCell className="pr-4 md:pr-6 text-right">
-        <div className="inline-flex items-center justify-end gap-2">
+        <div className="inline-flex items-center justify-end gap-1.5 md:gap-2">
           {stockBadge}
           <form
             action={formAction}
-            className="inline-flex items-center justify-end gap-2"
+            className="inline-flex items-center justify-end gap-1.5 md:gap-2"
             noValidate
           >
             <input type="hidden" name="sku" value={sku} />
@@ -108,7 +108,7 @@ export function StockRow({
               type="text"
               inputMode="numeric"
               name="stockQty"
-              className="w-20 text-right font-mono tabular-nums h-8"
+              className="w-14 md:w-20 text-right font-mono tabular-nums h-8"
               aria-label={`Stock quantity for ${sku}`}
               value={inputValue}
               onChange={(event) => setInputValue(event.target.value)}

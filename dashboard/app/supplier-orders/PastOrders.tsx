@@ -22,6 +22,10 @@ function isOrderShort(order: PastSupplierOrder): boolean {
   return order.lines.some((l) => (l.receivedQty ?? 0) < (l.approvedPacks ?? l.draftedPacks) * l.packSize);
 }
 
+function isNothingArrived(order: PastSupplierOrder): boolean {
+  return order.status === 'received' && order.lines.length > 0 && order.lines.every((l) => (l.receivedQty ?? 0) <= 0);
+}
+
 function formatItemsSummary(order: PastSupplierOrder): string {
   if (order.status === 'rejected') return 'Nothing sent';
   if (order.lines.length === 0) return '—';
@@ -39,6 +43,13 @@ function formatItemsSummary(order: PastSupplierOrder): string {
 function ResultBadge({ order }: { order: PastSupplierOrder }) {
   if (order.status === 'rejected') {
     return <Badge variant="secondary" className="font-medium text-muted-foreground">Rejected</Badge>;
+  }
+  if (isNothingArrived(order)) {
+    return (
+      <Badge variant="outline" className="border-amber-500/40 bg-amber-500/10 font-medium text-amber-700 dark:text-amber-400">
+        Nothing arrived
+      </Badge>
+    );
   }
   if (isOrderShort(order)) {
     return (

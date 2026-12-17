@@ -201,11 +201,11 @@ async function InventoryContent({
           <Table>
             <TableHeader className="bg-muted/40">
               <TableRow className="hover:bg-transparent">
-                <TableHead className="pl-4 md:pl-6">SKU</TableHead>
-                <TableHead>Product</TableHead>
+                <TableHead className="hidden md:table-cell pl-4 md:pl-6">SKU</TableHead>
+                <TableHead className="pl-4 md:pl-2">Product</TableHead>
                 <TableHead className="hidden md:table-cell">Category</TableHead>
                 <TableHead className="hidden md:table-cell">Unit</TableHead>
-                <TableHead className="text-right">Price</TableHead>
+                <TableHead className="hidden md:table-cell text-right">Price</TableHead>
                 <TableHead className="text-right">On the way</TableHead>
                 <TableHead className="text-right pr-4 md:pr-6">Stock</TableHead>
               </TableRow>
