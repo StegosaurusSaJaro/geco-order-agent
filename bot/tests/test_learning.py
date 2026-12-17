@@ -237,7 +237,7 @@ def test_unmatched_line_with_no_question_is_logged_and_stays_listed(bot, db, rea
     draft = run(bot.on_text(CAFE, CHAT, "order"))
     assert "Not included yet: mystery" in draft.text
     assert "I couldn't match" not in draft.text
-    assert [q.text for q in draft.follow_ups] == ['We couldn\'t match "mystery".']
+    assert [q.text for q in draft.follow_ups] == ['Sorry, I don\'t quite get "mystery". Could you say it a bit more clearly?']
     confirmed = run(bot.on_button(CAFE, CHAT, "confirm", draft.order_id, draft.draft_token))
     assert "Not included yet: mystery" in confirmed.text
 
@@ -250,6 +250,35 @@ def test_not_included_is_read_from_the_log_when_no_line_is_priced(bot, db, reade
     run(bot.on_text(CAFE, CHAT, "oat milk and oatsyde"))
     order(reader, monkeypatch, unknown_line("kimchi"), edit_draft=True)
     assert "Not included yet: oatsyde, kimchi" in run(bot.on_text(CAFE, CHAT, "add kimchi")).text
+
+
+def did_you_mean_oat_edit(quantity):
+    line = unknown_line("oatsyde")
+    return {**line, "sku": OAT, "quantity": quantity, "unit": "CTN12", "raw_text": f"change the oatsyde to {quantity}"}
+
+
+def test_edit_naming_a_draft_product_by_unknown_word_keeps_it_without_asking(bot, db, reader, monkeypatch):
+    order(reader, monkeypatch, known_line())
+    draft = run(bot.on_text(CAFE, CHAT, "2 ctn oat milk"))
+    assert draft.draft_token
+
+    order(reader, monkeypatch, did_you_mean_oat_edit(3), edit_draft=True)
+    edited = run(bot.on_text(CAFE, CHAT, "change the oatsyde to 3"))
+    assert "Oat Milk" in edited.text
+    assert "3" in edited.text
+    assert edited.follow_ups == []
+    assert pending_count(db) == 0
+
+
+def test_edit_naming_another_product_by_unknown_word_still_asks(bot, db, reader, monkeypatch):
+    order(reader, monkeypatch, known_line(ALMOND))
+    run(bot.on_text(CAFE, CHAT, "2 ctn almond"))
+
+    order(reader, monkeypatch, known_line(ALMOND), did_you_mean_oat_edit(3), edit_draft=True)
+    edited = run(bot.on_text(CAFE, CHAT, "change the oatsyde to 3"))
+    assert "Almond" in edited.text
+    assert len(edited.follow_ups) == 1
+    assert pending_count(db) == 1
 
 
 def test_two_items_in_one_sheet_cell_stay_apart():
@@ -443,3 +472,10 @@ def test_a_word_staff_decided_stays_listed(bot, db, reader, monkeypatch):
     confirmed = run(bot.on_button(CAFE, CHAT, "confirm", draft.order_id, draft.draft_token))
     assert "confirmed" in confirmed.text
     assert listed in confirmed.text
+
+
+@pytest.mark.parametrize("word", ["mystery", 'the "dark" one', "crème brûlée {x}", "ココア"])
+def test_unmatched_question_text_is_the_sorry_sentence(word):
+    assert learning.question_text("general_word", word, []) == (
+        f'Sorry, I don\'t quite get "{word}". Could you say it a bit more clearly?'
+    )

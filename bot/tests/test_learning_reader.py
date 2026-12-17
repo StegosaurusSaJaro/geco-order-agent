@@ -32,6 +32,7 @@ CHAT = 555
 OAT = "DRY-OAT-1L"
 WHOLE_MILK = "DRY-WHL-1L"
 FLOUR = "DRG-FLR-5K"
+ALMOND = "DRY-ALM-1L"
 ARABICA = "COF-ARB-1K"
 
 
@@ -542,8 +543,8 @@ def test_which_one_not_overridden_by_different_product_and_matched_line_not_logg
     assert reading.lines[0].sku == NO_MATCH
     assert reading.lines[0].question == "which_one"
     logged = unmatched_suggestions(reading.lines, reader.catalog_by_sku)
-    assert len(logged) == 1
-    assert logged[0]["question_kind"] == "general_word"
+    assert [item["question_kind"] for item in logged] == ["general_word", "did_you_mean"]
+    assert logged[1]["offered_skus"] == [OAT]
 
 
 def test_account_word_overrides_shared_word_and_suggestions_capped_at_three(db, reader):
@@ -647,3 +648,133 @@ def test_unit_name_without_container_word_accepts_none_and_refuses_bottle():
     assert kept == [{"sku": "MISC-1", "quantity": Decimal("2"), "unit_code": "EA"}]
     assert dropped == []
     assert refused == [{"sku": "MISC-1", "label": "2 bottles misc"}]
+
+
+def _read_line(reader, monkeypatch, known=None, **fields):
+    line = {
+        "raw_text": "3 thing",
+        "product_words": "thing",
+        "customer_wants": "thing",
+        "closest_product": OAT,
+        "difference": "x",
+        "difference_kind": "brand_or_nickname",
+        "question": "none",
+        "sku": NO_MATCH,
+        "quantity": 3,
+        "unit": "CTN12",
+        "suggestions": [],
+    }
+    line.update(fields)
+    answer(reader, monkeypatch, intent="order", reply="ok", lines=[line])
+    return run(reader.read(line["raw_text"], known_words=known)).lines[0]
+
+
+def test_did_you_mean_with_sku_asks_and_puts_it_first(reader, monkeypatch):
+    line = _read_line(
+        reader,
+        monkeypatch,
+        question="did_you_mean",
+        sku=OAT,
+        suggestions=[WHOLE_MILK, OAT, FLOUR],
+    )
+    assert line.sku == NO_MATCH
+    assert line.question == "did_you_mean"
+    assert line.suggestions == [OAT, WHOLE_MILK, FLOUR]
+
+
+def test_did_you_mean_with_no_other_suggestions_offers_the_sku(reader, monkeypatch):
+    line = _read_line(reader, monkeypatch, question="did_you_mean", sku=OAT, suggestions=[])
+    assert line.sku == NO_MATCH
+    assert line.suggestions == [OAT]
+
+
+def test_learned_word_does_not_ask(db, reader, monkeypatch):
+    _insert_alias(db, "thing", OAT, CUSTOMER_1, "buyer")
+    line = _read_line(
+        reader,
+        monkeypatch,
+        known=db.known_words(CUSTOMER_1),
+        question="did_you_mean",
+        sku=OAT,
+        suggestions=[OAT],
+    )
+    assert line.sku == OAT
+    assert line.question == "none"
+    assert line.suggestions == []
+
+
+def test_unclear_not_sold_line_becomes_sorry(reader, monkeypatch):
+    line = _read_line(
+        reader,
+        monkeypatch,
+        difference_kind="unclear",
+        question="not_sold",
+        sku=OAT,
+        suggestions=[OAT, WHOLE_MILK],
+    )
+    assert line.sku == NO_MATCH
+    assert line.question == "none"
+    assert line.suggestions == []
+
+
+def test_unclear_which_one_keeps_its_question(reader, monkeypatch):
+    line = _read_line(
+        reader,
+        monkeypatch,
+        difference_kind="unclear",
+        question="which_one",
+        sku=WHOLE_MILK,
+        suggestions=[WHOLE_MILK, OAT],
+    )
+    assert line.sku == NO_MATCH
+    assert line.question == "which_one"
+    assert line.suggestions == [WHOLE_MILK, OAT]
+
+
+def test_different_product_still_wins_over_did_you_mean(reader, monkeypatch):
+    line = _read_line(
+        reader,
+        monkeypatch,
+        difference_kind="different_product",
+        question="did_you_mean",
+        sku=OAT,
+        suggestions=[OAT],
+    )
+    assert line.sku == NO_MATCH
+    assert line.question == "not_sold"
+    assert line.suggestions == [OAT]
+
+
+@pytest.mark.parametrize("difference_kind", ["same_words", "spelling_or_language", "brand_or_nickname"])
+def test_not_sold_with_a_sku_filled_becomes_no_match(reader, monkeypatch, difference_kind):
+    line = _read_line(
+        reader,
+        monkeypatch,
+        difference_kind=difference_kind,
+        question="not_sold",
+        sku=OAT,
+        suggestions=[WHOLE_MILK, FLOUR],
+    )
+    assert line.sku == NO_MATCH
+    assert line.question == "not_sold"
+    assert line.suggestions == [WHOLE_MILK, FLOUR]
+
+
+def test_did_you_mean_sku_outside_three_suggestions_is_first_and_list_is_capped(reader, monkeypatch):
+    line = _read_line(
+        reader,
+        monkeypatch,
+        question="did_you_mean",
+        sku=OAT,
+        suggestions=[WHOLE_MILK, FLOUR, ALMOND],
+    )
+    assert line.sku == NO_MATCH
+    assert line.suggestions == [OAT, WHOLE_MILK, FLOUR]
+
+
+def test_did_you_mean_with_no_match_sku_keeps_its_three_suggestions_in_order(reader, monkeypatch):
+    suggestions = [WHOLE_MILK, FLOUR, ALMOND]
+    line = _read_line(reader, monkeypatch, question="did_you_mean", sku=NO_MATCH, suggestions=suggestions)
+    assert line.sku == NO_MATCH
+    assert line.question == "did_you_mean"
+    assert line.suggestions == suggestions

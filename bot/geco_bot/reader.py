@@ -98,6 +98,7 @@ WHICH = """
 - question is which_one when the words name a general kind of product and two or more catalog products fit, such as a bare category with no type, flavour or size. Suggestions are the ones that fit. Never pick one of them yourself.
 - closest_product is the catalog SKU nearest to what the customer wants. difference says how customer_wants differs from it in source, plant, animal, flavour, variety, size or material, or says "same".
 - difference_kind is same_words, spelling_or_language, or brand_or_nickname when it is the same product; different_product when a difference in source, plant, animal, flavour, variety or material means the customer would receive something else; unclear when the words do not say what the product is.
+- Words that describe a product instead of naming it, such as a colour, "the dark one", "the usual" or a code the catalog does not list, are difference_kind unclear with sku NO_MATCH, never a guess.
 """
 
 ANSWERS = """
@@ -326,6 +327,7 @@ class Reader:
         knowledge_entries: list[dict] | None = None,
     ):
         hist = history or []
+        draft_skus = frozenset(line["sku"] for line in draft["lines"]) if draft and draft["lines"] else None
         known_words = (
             {
                 normalize_word(word): sku
@@ -396,7 +398,9 @@ class Reader:
         for model in self.models:
             try:
                 output = await self.run_agent(model, parts)
-                return resolve_output(output, known_words=known_words, catalog_by_sku=self.catalog_by_sku)
+                return resolve_output(
+                    output, known_words=known_words, catalog_by_sku=self.catalog_by_sku, draft_skus=draft_skus
+                )
             except Exception:
                 log.exception("model %s failed", model)
         return None
