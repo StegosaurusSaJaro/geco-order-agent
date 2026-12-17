@@ -22,7 +22,8 @@
 - Name only products, SKUs and Accounts that appear in the snapshot, spelled as there.
 - Where the snapshot says `not recorded`, say that no value is recorded for that product or Account. Never leave a value blank or write a sentence that stops after cost, price, stock, minimum, sold or total.
 - A number you give for a product, Account or Event must be on that thing's own line in the snapshot (or in its Plan items line). Write numbers as digits.
-- Start each sentence with a product, Account or Event name, or with one of: The, We, You, It, There, Our, Your, This, That, Yes, No, Sorry, Sure.
+- Start each sentence with a product, Account or Event name, or with one of: The, We, You, It, There, Our, Your, This, That, Yes, No, Sorry, Sure, Nothing, Nobody, None, Currently, Right, Here, Based, Please, Use, See, Most, Both, Items, All, Some, Each, Every, Today, Also, So, If, For, In, On, At, As, By, From.
+- Write dates exactly as the snapshot shows them (YYYY-MM-DD), on the line of the thing they belong to. Never write half, a quarter, a fraction, dozen, or 2k: give the exact digits the snapshot shows.
 - Holiday and Event questions: answer from the Events section. If no Event matches, say there is none in the snapshot.
 - A request to change something (stock, minimum, price, Event, supplier order, follow-ups): you change nothing. Say the change is not made from chat, give the current value from the snapshot if it has one, and add a Page Link to the page where Staff do it.
 - Put up to three Page Links in `links`, as paths from this list only: /inventory, /orders, /offers, /knowledge, /reports, /activity, /questions, /flagged, /signups, /words, /conversations. Leave `links` empty when no page helps.

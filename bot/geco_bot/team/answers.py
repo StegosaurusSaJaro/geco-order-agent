@@ -41,6 +41,28 @@ PAGE_LINKS = {
 
 SKU_PATTERN = re.compile(r"\b[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+\b")
 THOUSANDS_PATTERN = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
+SPACE_THOUSANDS_PATTERN = re.compile(r"(?<![\d.,])[1-9]\d{0,2}(?: \d{3})+(?!\d)")
+DOT_THOUSANDS_PATTERN = re.compile(r"(?<![\d.,])[1-9]\d{0,2}(?:\.\d{3})+(?!\d)")
+K_SUFFIX_PATTERN = re.compile(r"(?<![\w.-])(\d+(?:\.\d+)?)\s?[kK]\b")
+ISO_DATE_PATTERN = re.compile(r"(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)")
+MONTH_NAMES = (
+    "january february march april may june july august september october november december".split()
+)
+MONTH_NAME_PATTERN = (
+    r"(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|June?|July?|Aug(?:ust)?|"
+    r"Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+)
+MONTH_DAY_PATTERN = re.compile(
+    rf"\b{MONTH_NAME_PATTERN}\.?\s+(\d{{1,2}})(?:st|nd|rd|th)?\b(?:,?\s+(\d{{4}})\b)?"
+)
+DAY_MONTH_PATTERN = re.compile(
+    rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+(?:of\s+)?{MONTH_NAME_PATTERN}\b(?:,?\s+(\d{{4}})\b)?"
+)
+FRACTION_SIGN_PATTERN = re.compile(r"[\u00bc-\u00be\u2150-\u215f\u2189]|\d\s*/\s*\d")
+FRACTION_WORD_PATTERN = re.compile(
+    r"\b(?:halves|half|(?:a|an|one|two|three|four|five|six|seven|eight|nine|ten|\d+)[\s-]+"
+    r"(?:thirds?|fourths?|quarters?|fifths?|sixths?|sevenths?|eighths?|ninths?|tenths?))\b"
+)
 COMMA_DECIMAL_PATTERN = re.compile(r"(?<=\d),(?=\d{1,2}(?!\d))")
 CAPITALISED_WORD_PATTERN = re.compile(r"(?<![\w'])[^\W\d_]+(?:['-][^\W\d_]+)*")
 SENTENCE_START_PATTERN = re.compile(r"(?:^|[.!?:\n]\s*|[-*]\s+)$")
@@ -52,7 +74,11 @@ SECTION_HEADING_PATTERN = re.compile(r"^## (.+)$")
 TIER_PRICE_PATTERN = re.compile(r"(.+) price (?:not recorded|\S+)")
 FIELD_SEPARATOR = " | "
 CONTRACTION_PARTS = frozenset({"s", "m", "re", "ll", "d", "t", "ve"})
-SENTENCE_OPENERS = frozenset("the we you it there our your this that yes no sorry sure".split())
+SENTENCE_OPENERS = frozenset(
+    "the we you it there our your this that yes no sorry sure "
+    "nothing nobody none currently right here based please use see most both items all some each every "
+    "today also so if for in on at as by from".split()
+)
 ALLOWED_CAPITALISED_WORDS = frozenset(
     "i january february march april may june july august september october november december "
     "monday tuesday wednesday thursday friday saturday sunday "
@@ -70,14 +96,26 @@ NUMBER_TENS = {
     word: value * 10
     for value, word in enumerate("twenty thirty forty fifty sixty seventy eighty ninety".split(), start=2)
 }
+NUMBER_MULTIPLIERS = {"dozen": 12, "score": 20, "gross": 144}
+NUMBER_COUPLE = "couple"
+GATED_NUMBER_WORDS = frozenset({"score", "gross", NUMBER_COUPLE})
+ARTICLE_WORDS = frozenset({"a", "an"})
 NUMBER_HUNDRED = "hundred"
 NUMBER_SCALES = {"thousand": 1000, "million": 1000000}
-NUMBER_WORDS = frozenset(NUMBER_UNITS) | frozenset(NUMBER_TENS) | {NUMBER_HUNDRED} | frozenset(NUMBER_SCALES)
+NUMBER_WORDS_FOR_VALUES = (
+    frozenset(NUMBER_UNITS) | frozenset(NUMBER_TENS) | frozenset(NUMBER_SCALES) | frozenset(NUMBER_MULTIPLIERS) | {NUMBER_HUNDRED, "a", "an"}
+)
 LONE_ONE_PREVIOUS_WORDS = frozenset("the this that no any each every which another".split())
 LONE_ONE_NEXT_WORDS = frozenset("of that which who".split())
 MISSING_VALUE_WORDS = ("cost", "costs", "price", "prices", "stock", "minimum", "sold", "total")
-MISSING_VALUE_PATTERN = re.compile(r"\b(" + "|".join(MISSING_VALUE_WORDS) + r")\s*(?:[.,;:!?)]|$)", re.IGNORECASE | re.MULTILINE)
+MISSING_VALUE_PATTERN = re.compile(r"\b(" + "|".join(MISSING_VALUE_WORDS) + r")\b", re.IGNORECASE)
 MISSING_VALUE_SAFE_PREVIOUS_WORDS = {"stock": frozenset({"of", "in", "on"}), "total": frozenset({"in"})}
+MISSING_VALUE_ANY_SAFE_PREVIOUS_WORDS = frozenset(
+    "the its their our your a an this that of per no any each every than above below under over with without".split()
+)
+MISSING_VALUE_ENDERS = ".!?;)\n"
+MISSING_VALUE_SEPARATORS = ",:"
+VALUE_FOLLOWERS = frozenset({"not", "no", "none", "unknown"})
 HONEST_REPLY = "I could not answer that from what I have in front of me. Try asking it another way."
 
 _WHICH_PRODUCT_REPLY = (
@@ -454,6 +492,7 @@ class _Entity:
     kind: str
     terms: tuple[str, ...]
     numbers: frozenset[str]
+    dates: frozenset[str]
 
 
 @dataclass(frozen=True, eq=False)
@@ -529,7 +568,12 @@ def _build_catalog(snapshot: Snapshot) -> _Catalog:
     for kind, terms, lines in entity_terms:
         merged.setdefault((kind, terms), set()).update(lines)
     entities = [
-        _Entity(kind=kind, terms=terms, numbers=frozenset().union(*(extract_numbers(line) for line in lines)))
+        _Entity(
+            kind=kind,
+            terms=terms,
+            numbers=frozenset().union(*(extract_numbers(_blank_dates(line)) for line in lines)),
+            dates=frozenset().union(*(snapshot_dates(line) for line in lines)),
+        )
         for (kind, terms), lines in merged.items()
     ]
     phrases = frozenset(tokens for tokens in (_name_tokens(text) for text in phrase_texts) if tokens)
@@ -543,7 +587,65 @@ def _build_catalog(snapshot: Snapshot) -> _Catalog:
     )
 
 
-def _clean_number_text(text: str) -> str:
+def _month_number(name: str) -> int:
+    lowered = name.lower()
+    return next(index for index, month in enumerate(MONTH_NAMES, start=1) if month.startswith(lowered[:3]))
+
+
+def _reply_date_matches(text: str) -> list[tuple[tuple[str | None, str, str], tuple[int, int]]]:
+    found: list[tuple[tuple[str | None, str, str], tuple[int, int]]] = []
+    for match in ISO_DATE_PATTERN.finditer(text):
+        found.append(((match.group(1), match.group(2), match.group(3)), match.span()))
+    taken = [span for _, span in found]
+    for pattern, month_group, day_group in ((MONTH_DAY_PATTERN, 1, 2), (DAY_MONTH_PATTERN, 2, 1)):
+        for match in pattern.finditer(text):
+            day = int(match.group(day_group))
+            span = match.span()
+            if not 1 <= day <= 31 or any(span[0] < end and start < span[1] for start, end in taken):
+                continue
+            key = (match.group(3), f"{_month_number(match.group(month_group)):02d}", f"{day:02d}")
+            found.append((key, span))
+            taken.append(span)
+    return found
+
+
+def reply_dates(text: str) -> list[tuple[str | None, str, str]]:
+    return [key for key, _ in _reply_date_matches(text)]
+
+
+def _blank_dates(text: str) -> str:
+    for _, (start, end) in sorted(_reply_date_matches(text), key=lambda item: item[1], reverse=True):
+        text = text[:start] + " " + text[end:]
+    return text
+
+
+def snapshot_dates(text: str) -> frozenset[str]:
+    return frozenset(match.group(0) for match in ISO_DATE_PATTERN.finditer(text))
+
+
+def _date_is_held(key: tuple[str | None, str, str], held: frozenset[str]) -> bool:
+    year, month, day = key
+    return any(
+        value[5:7] == month and value[8:10] == day and (year is None or value[:4] == year) for value in held
+    )
+
+
+def _date_problems(reply_keys: list[tuple[str | None, str, str]], held: frozenset[str]) -> list[str]:
+    return sorted({"-".join(part for part in key if part) for key in reply_keys if not _date_is_held(key, held)})
+
+
+def _clean_number_text(text: str, allowed: frozenset[str] | None = None) -> str:
+    text = K_SUFFIX_PATTERN.sub(lambda match: normalize_number(str(Decimal(match.group(1)) * 1000)), text)
+    text = SPACE_THOUSANDS_PATTERN.sub(lambda match: match.group(0).replace(" ", ""), text)
+
+    def join_dots(match: re.Match) -> str:
+        raw = match.group(0)
+        groups = raw.split(".")
+        if len(groups) == 2 and groups[1][-1] != "0" and allowed is not None and normalize_number(raw) in allowed:
+            return raw
+        return "".join(groups)
+
+    text = DOT_THOUSANDS_PATTERN.sub(join_dots, text)
     return COMMA_DECIMAL_PATTERN.sub(".", THOUSANDS_PATTERN.sub("", text))
 
 
@@ -557,6 +659,11 @@ def _number_run_value(tokens: list[str]) -> Decimal:
             current += NUMBER_UNITS[token]
         elif token in NUMBER_TENS:
             current += NUMBER_TENS[token]
+        elif token == NUMBER_COUPLE:
+            current += 2
+        elif token in NUMBER_MULTIPLIERS:
+            total += (current or Decimal(1)) * NUMBER_MULTIPLIERS[token]
+            current = Decimal(0)
         elif token == NUMBER_HUNDRED:
             current = (current or Decimal(1)) * 100
         elif token in NUMBER_SCALES:
@@ -574,21 +681,35 @@ def _number_kind(token: str) -> str | None:
         return "hundred"
     if token in NUMBER_SCALES:
         return "scale"
-    if token in NUMBER_UNITS:
+    if token in NUMBER_UNITS or token == NUMBER_COUPLE:
         return "unit"
+    if token in NUMBER_MULTIPLIERS:
+        return "multiplier"
     return None
 
 
 JOINS_AFTER = {
-    "digit": frozenset({"hundred", "scale"}),
-    "unit": frozenset({"hundred", "scale"}),
-    "tens": frozenset({"unit", "scale"}),
+    "digit": frozenset({"hundred", "scale", "multiplier"}),
+    "unit": frozenset({"hundred", "scale", "multiplier"}),
+    "tens": frozenset({"unit", "scale", "multiplier"}),
     "hundred": frozenset({"unit", "tens", "scale"}),
     "scale": frozenset({"unit", "tens", "hundred"}),
 }
 JOINS_WITH_AND_AFTER = frozenset({"hundred", "scale"})
 GLUE_PATTERN = re.compile(r"[\s-]+")
 AND_PATTERN = re.compile(r"\s+and\s+")
+
+
+def _gate_open(lowered: str, matches: list, index: int) -> bool:
+    if index == 0:
+        return False
+    previous = matches[index - 1]
+    if GLUE_PATTERN.fullmatch(lowered[previous.end() : matches[index].start()]) is None:
+        return False
+    word = previous.group(0)
+    if word in ARTICLE_WORDS:
+        return True
+    return matches[index].group(0) != NUMBER_COUPLE and _number_kind(word) in {"digit", "unit", "tens", "hundred", "scale"}
 
 
 def _number_word_values(text: str) -> frozenset[str]:
@@ -598,6 +719,8 @@ def _number_word_values(text: str) -> frozenset[str]:
     previous_index = -1
     for index, match in enumerate(matches):
         kind = _number_kind(match.group(0))
+        if kind is not None and match.group(0) in GATED_NUMBER_WORDS and not _gate_open(lowered, matches, index):
+            kind = None
         if kind is None:
             previous_index = -1
             continue
@@ -629,8 +752,8 @@ def _number_word_values(text: str) -> frozenset[str]:
     return frozenset(values)
 
 
-def reply_numbers(text: str, catalog: _Catalog) -> frozenset[str]:
-    cleaned = _clean_number_text(text)
+def reply_numbers(text: str, catalog: _Catalog, allowed: frozenset[str] | None = None) -> frozenset[str]:
+    cleaned = _clean_number_text(_blank_dates(text), allowed)
     if catalog.name_pattern is not None:
         words_text = catalog.name_pattern.sub(" ", cleaned.lower())
     else:
@@ -706,10 +829,22 @@ def _entity_number_problems(reply: str, catalog: _Catalog, plan: PlanFigures, al
             continue
         entity = entities[0]
         allowed = entity.numbers.union(*(plan.by_name.get(term, frozenset()) for term in entity.terms))
-        wrong = sorted(reply_numbers(sentence, catalog) - allowed - already_unknown)
+        wrong = sorted(reply_numbers(sentence, catalog, allowed) - allowed - already_unknown)
         if wrong:
             problems.append(f"numbers that are not on the snapshot line for {entity.terms[-1]}: {', '.join(wrong[:MAX_REASON_ITEMS])}")
+        wrong_dates = _date_problems(reply_dates(sentence), entity.dates)
+        if wrong_dates:
+            problems.append(f"dates that are not on the snapshot line for {entity.terms[-1]}: {', '.join(wrong_dates[:MAX_REASON_ITEMS])}")
     return problems
+
+
+def _starts_with_value(text: str) -> bool:
+    if not text:
+        return False
+    if text[0].isdigit():
+        return True
+    first = WORD_PATTERN.match(text.lower())
+    return first is not None and (first.group(0) in NUMBER_WORDS_FOR_VALUES or first.group(0) in VALUE_FOLLOWERS)
 
 
 def _missing_value_words(reply: str) -> list[str]:
@@ -717,11 +852,27 @@ def _missing_value_words(reply: str) -> list[str]:
     for match in MISSING_VALUE_PATTERN.finditer(reply):
         word = match.group(1).lower()
         previous = reply[: match.start()].split()
-        if previous and previous[-1].lower() in MISSING_VALUE_SAFE_PREVIOUS_WORDS.get(word, frozenset()):
+        if previous:
+            previous_word = previous[-1].lower()
+            if previous_word in MISSING_VALUE_SAFE_PREVIOUS_WORDS.get(word, frozenset()) or previous_word in MISSING_VALUE_ANY_SAFE_PREVIOUS_WORDS:
+                continue
+        rest = reply[match.end() :].lstrip(" \t")
+        if rest and rest[0] not in MISSING_VALUE_ENDERS + MISSING_VALUE_SEPARATORS:
+            continue
+        if rest and rest[0] in MISSING_VALUE_SEPARATORS and _starts_with_value(rest[1:].lstrip(" \t")):
             continue
         if word not in missing:
             missing.append(word)
     return missing
+
+
+def _fraction_words(reply: str, catalog: _Catalog) -> list[str]:
+    lowered = reply.lower()
+    if catalog.name_pattern is not None:
+        lowered = catalog.name_pattern.sub(" ", lowered)
+    found = [match.group(0) for match in FRACTION_WORD_PATTERN.finditer(lowered)]
+    found.extend(match.group(0) for match in FRACTION_SIGN_PATTERN.finditer(lowered))
+    return list(dict.fromkeys(found))
 
 
 def check_reply(reply: str | None, snapshot: Snapshot, plan: PlanFigures = NO_PLAN_FIGURES) -> str | None:
@@ -729,10 +880,17 @@ def check_reply(reply: str | None, snapshot: Snapshot, plan: PlanFigures = NO_PL
         return "The reply is empty"
     catalog = _build_catalog(snapshot)
     problems: list[str] = []
-    unknown_numbers = sorted(reply_numbers(reply, catalog) - snapshot.numbers - plan.all_numbers)
+    held_numbers = snapshot.numbers | plan.all_numbers
+    unknown_numbers = sorted(reply_numbers(reply, catalog, held_numbers) - held_numbers)
     if unknown_numbers:
         problems.append(f"numbers that are not in the snapshot: {', '.join(unknown_numbers[:MAX_REASON_ITEMS])}")
+    unknown_dates = _date_problems(reply_dates(reply), snapshot_dates(snapshot.text))
+    if unknown_dates:
+        problems.append(f"dates that are not in the snapshot: {', '.join(unknown_dates[:MAX_REASON_ITEMS])}")
     problems.extend(_entity_number_problems(reply, catalog, plan, set(unknown_numbers)))
+    fractions = _fraction_words(reply, catalog)
+    if fractions:
+        problems.append(f"a fraction used as an amount: {', '.join(fractions[:MAX_REASON_ITEMS])}. Give the exact figure the snapshot shows")
     unknown_skus = sorted({sku for sku in SKU_PATTERN.findall(reply) if sku not in snapshot.skus})
     if unknown_skus:
         problems.append(f"SKUs that are not in the snapshot: {', '.join(unknown_skus[:MAX_REASON_ITEMS])}")
