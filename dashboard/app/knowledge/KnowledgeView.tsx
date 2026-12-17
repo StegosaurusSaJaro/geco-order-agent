@@ -29,6 +29,8 @@ const PANEL_SCROLL_MAX_WIDTH = '(max-width: 899px)';
 const PANEL_SCROLLS_AFTER_CONFIRM_NEXT = 2;
 const FOOD_SAFETY_NOTE = 'Food safety: check it against the latest supplier spec sheet before you confirm.';
 const REQUEST_FAILED_MESSAGE = 'Request failed. Please try again.';
+const ROUTER_COMMIT_NUDGE_MS = 250;
+const ROUTER_COMMIT_NUDGE_LIMIT = 20;
 
 export type KnowledgeHistoryItem = {
   id: number;
@@ -182,6 +184,8 @@ export function KnowledgeView({
   const panelRef = useRef<HTMLDivElement | null>(null);
   const panelScrollsLeft = useRef(0);
   const [panelScrollTick, setPanelScrollTick] = useState(0);
+  const routerCommitNudgesLeft = useRef(0);
+  const [routerCommitNudge, setRouterCommitNudge] = useState(0);
 
   useEffect(() => {
     try {
@@ -263,6 +267,24 @@ export function KnowledgeView({
     panelRef.current?.scrollIntoView({ block: 'start' });
   }, [panelScrollTick, selectedItem?.key, entries, facts]);
 
+  useEffect(() => {
+    routerCommitNudgesLeft.current = 0;
+  }, [entries, facts]);
+
+  useEffect(() => {
+    if (routerCommitNudgesLeft.current <= 0) return;
+    const timer = window.setTimeout(() => {
+      routerCommitNudgesLeft.current -= 1;
+      setRouterCommitNudge((tick) => tick + 1);
+    }, ROUTER_COMMIT_NUDGE_MS);
+    return () => window.clearTimeout(timer);
+  }, [routerCommitNudge]);
+
+  const nudgeUntilServerDataArrives = () => {
+    routerCommitNudgesLeft.current = ROUTER_COMMIT_NUDGE_LIMIT;
+    setRouterCommitNudge((tick) => tick + 1);
+  };
+
   const chooseItem = (key: string) => {
     setSelectedKey(key);
     setNotice(null);
@@ -293,6 +315,7 @@ export function KnowledgeView({
           requestPanelScroll(PANEL_SCROLLS_AFTER_CONFIRM_NEXT);
         }
         router.refresh();
+        nudgeUntilServerDataArrives();
       } else {
         setNotice({ tone: 'error', text: result.message });
       }
