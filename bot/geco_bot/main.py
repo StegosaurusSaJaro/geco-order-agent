@@ -5,9 +5,10 @@ import io
 import logging
 import threading
 import time
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
@@ -21,6 +22,7 @@ from telegram import (
     Update,
 )
 from telegram.error import BadRequest, Forbidden, TelegramError, TimedOut
+from telegram.warnings import PTBDeprecationWarning
 from telegram.ext import Application, CallbackQueryHandler, ContextTypes, MessageHandler, filters
 
 from geco_bot import answers, curator, followups, learning, onboarding, orders
@@ -51,6 +53,9 @@ DRAFT_REMINDER_INTENTS = ("question", "chit-chat")
 STALE_DRAFT_REPLY = "This draft has changed. Here is the latest one:"
 STALE_EDIT_NOT_SAVED = "Your last change was not saved. Send it again if you still need it."
 REFUSED_EDIT_UNCHANGED = "Your draft is unchanged. To change anything else, send that part again."
+VOICE_MAX_SECONDS = 60
+VOICE_TOO_LONG = "That voice note is over a minute long. Please send a shorter one, split it into parts, or type your order."
+VOICE_DRAFT_HEADING = "Draft order from your voice note. Please check every line before you tap Confirm, in case I misheard."
 CURATION_SHUTDOWN_TIMEOUT_SECONDS = curator.CURATION_TIMEOUT_SECONDS + 5
 STAFF_ENTRIES_PER_PASS = 5
 STAFF_ENTRY_RETRY_SECONDS = 300
@@ -393,6 +398,7 @@ class OrderBot:
                     products,
                     total,
                     dropped,
+                    heading=VOICE_DRAFT_HEADING if source == "voice" else orders.DRAFT_HEADING,
                     not_included=self.db.listed_words(order_id),
                     refused_note=refused_note,
                 ),
@@ -595,6 +601,7 @@ class OrderBot:
         file_mime: str | None,
         file_bytes: bytes,
         telegram_message_id=None,
+        duration_seconds: float | None = None,
     ) -> Reply:
         customer = self.db.customer_by_telegram_id(user_id)
         if customer is None:
@@ -624,6 +631,9 @@ class OrderBot:
         if source is None:
             self.db.save_message(conversation_id, "out", "bot", "text", READ_FAILED)
             return Reply(READ_FAILED)
+        if source == "voice" and (duration_seconds is None or duration_seconds > VOICE_MAX_SECONDS):
+            self.db.save_message(conversation_id, "out", "bot", "text", VOICE_TOO_LONG)
+            return Reply(VOICE_TOO_LONG)
         reading = await self.reader.read(
             caption or "",
             history,
@@ -647,6 +657,8 @@ class OrderBot:
 
 
 def file_source(kind: str, file_name: str | None, file_mime: str | None) -> str | None:
+    if kind == "voice":
+        return "voice"
     if kind == "photo" or (file_mime or "").startswith("image/") or (file_name or "").lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
         return "photo"
     if file_mime == "application/pdf" or (file_name or "").lower().endswith(".pdf"):
@@ -656,6 +668,15 @@ def file_source(kind: str, file_name: str | None, file_mime: str | None) -> str 
     if file_mime == "application/vnd.ms-excel" or (file_name or "").lower().endswith(".xls"):
         return "xls"
     return None
+
+
+def voice_seconds(voice) -> float | None:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", PTBDeprecationWarning)
+        duration = voice.duration
+    if isinstance(duration, timedelta):
+        return duration.total_seconds()
+    return duration
 
 
 def sort_lines(lines, catalog_by_sku: dict[str, dict]) -> tuple[list[dict], list[str], list[dict], list[dict]]:
@@ -1226,6 +1247,7 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0, team_seconds
             reply = bot.on_unknown_file(user_id, msg.chat_id)
             await msg.reply_text(reply.text, reply_markup=reply.reply_markup)
             return
+        duration_seconds = None
         if msg.document:
             doc = msg.document
             kind = "file"
@@ -1237,11 +1259,25 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0, team_seconds
             tg_file = await msg.photo[-1].get_file()
             file_name = None
             file_mime = "image/jpeg"
+        elif msg.voice:
+            kind = "voice"
+            tg_file = await msg.voice.get_file()
+            file_name = None
+            file_mime = msg.voice.mime_type or "audio/ogg"
+            duration_seconds = voice_seconds(msg.voice)
         else:
             return
         file_bytes = bytes(await tg_file.download_as_bytearray())
         reply = await bot.on_file(
-            user_id, msg.chat_id, kind, msg.caption, file_name, file_mime, file_bytes, msg.message_id
+            user_id,
+            msg.chat_id,
+            kind,
+            msg.caption,
+            file_name,
+            file_mime,
+            file_bytes,
+            msg.message_id,
+            duration_seconds=duration_seconds,
         )
         await msg.reply_text(
             reply.text,
@@ -1407,7 +1443,7 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0, team_seconds
     app.add_handler(CallbackQueryHandler(button_handler, pattern=f"^{learning.WORD_CALLBACK}:"))
     app.add_handler(CallbackQueryHandler(button_handler, pattern=f"^{answers.FACT_CALLBACK}:"))
     app.add_handler(CallbackQueryHandler(followup_handler, pattern=rf"^{followups.STOP_CALLBACK}:\d+$"))
-    app.add_handler(MessageHandler((filters.Document.ALL | filters.PHOTO) & not_edited, file_handler))
+    app.add_handler(MessageHandler((filters.Document.ALL | filters.PHOTO | filters.VOICE) & not_edited, file_handler))
     return app
 
 
