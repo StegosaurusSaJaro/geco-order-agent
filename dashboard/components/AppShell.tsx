@@ -100,7 +100,6 @@ const SECTIONS: Section[] = [
         key: 'supplier-orders',
         label: 'Supplier orders',
         href: '/supplier-orders',
-        hidden: true,
       },
       { key: 'offers', label: 'Offers', href: '/offers' },
     ],
