@@ -17,6 +17,7 @@ from geco_bot.receipt import order_ref
 RECENT_MESSAGE_COUNT = 6
 LINE_VERSION = 1
 UC31_STOP_ORDERS = 2
+TAPPED_STATUSES = ("chosen", "taught", "shared")
 _EXCLUDED_FLAGGED_SQL = (
     " and not exists (select 1 from screening_log s"
     " where s.message_id = messages.id and s.status in ('held', 'dismissed'))"
@@ -380,7 +381,8 @@ class Database:
             after[line["sku"]] = after.get(line["sku"], Decimal(0)) + line["quantity"]
         raised = {sku for sku, quantity in after.items() if quantity > before.get(sku, Decimal(0))}
         held = conn.execute(
-            "select id, word, chosen_sku from word_log where order_id = %s and listed order by id for update",
+            "select id, word, chosen_sku, status::text from word_log"
+            " where order_id = %s and listed order by id for update",
             (order_id,),
         ).fetchall()
         self._clear_listed(
@@ -388,7 +390,8 @@ class Database:
             [
                 row["id"]
                 for row in held
-                if normalize_word(row["word"]) in ordered_words or row["chosen_sku"] in raised
+                if normalize_word(row["word"]) in ordered_words
+                or (row["status"] in TAPPED_STATUSES and row["chosen_sku"] in raised)
             ],
         )
 
@@ -607,6 +610,10 @@ class Database:
         ordered_words: frozenset[str] = frozenset(),
     ) -> str:
         with self.pool.connection() as conn, conn.transaction():
+            conn.execute(
+                "select id from word_log where customer_id = %s and listed order by id for update",
+                (customer_id,),
+            )
             order = conn.execute(
                 "select status::text, conversation_id from orders where id = %s and customer_id = %s for update",
                 (order_id, customer_id),

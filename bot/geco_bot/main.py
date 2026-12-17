@@ -711,7 +711,7 @@ def ordered_words(lines, catalog_by_sku: dict[str, dict], priced_skus: set[str])
     for line in lines:
         if line.sku in priced_skus and learning.unknown_item(line, catalog_by_sku) is None:
             if check_lines([line], catalog_by_sku)[0]:
-                words.add(learning.normalize_word(line.product_words))
+                words.add(learning.normalize_word(learning.capped_text(line.product_words)))
     words.discard("")
     return frozenset(words)
 
