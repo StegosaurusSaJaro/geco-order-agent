@@ -40,23 +40,19 @@ export default async function ActivityPage({
   const { supabase, user } = await requireUser();
   const requestedPage = parsePage(await searchParams);
 
-  const fetchActions = (page: number) =>
-    supabase
-      .from('agent_actions')
-      .select('id, agent, action, reason, result, created_at', { count: 'exact' })
-      .order('created_at', { ascending: false })
-      .order('id', { ascending: false })
-      .range((page - 1) * LIST_PAGE_SIZE, page * LIST_PAGE_SIZE - 1);
-
-  const [settingsRes, firstActionsRes] = await Promise.all([
+  const [settingsRes, countRes] = await Promise.all([
     supabase.from('team_settings').select('agents_paused').limit(1),
-    fetchActions(requestedPage),
+    supabase.from('agent_actions').select('id', { count: 'exact', head: true }),
   ]);
-  const pages = pageWindow(requestedPage, firstActionsRes.count ?? 0, LIST_PAGE_SIZE);
-  const actionsRes =
-    pages.page === requestedPage || firstActionsRes.error
-      ? firstActionsRes
-      : await fetchActions(pages.page);
+  const pages = pageWindow(requestedPage, countRes.count ?? 0, LIST_PAGE_SIZE);
+  const actionsRes = countRes.error
+    ? { data: null, error: countRes.error }
+    : await supabase
+        .from('agent_actions')
+        .select('id, agent, action, reason, result, created_at')
+        .order('created_at', { ascending: false })
+        .order('id', { ascending: false })
+        .range((pages.page - 1) * LIST_PAGE_SIZE, pages.page * LIST_PAGE_SIZE - 1);
 
   const settingsRow = (settingsRes.data as Array<{ agents_paused?: boolean }> | null)?.[0];
   const settingsOk = !settingsRes.error && settingsRow != null;
