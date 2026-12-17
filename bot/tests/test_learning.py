@@ -28,7 +28,11 @@ def run(coro):
     return asyncio.run(coro)
 
 
-def known_line(sku=OAT, words=""):
+LISTED_WORDS = {OAT: "oat milk", ALMOND: "almond milk"}
+
+
+def known_line(sku=OAT, words=None):
+    words = LISTED_WORDS[sku] if words is None else words
     return {"sku": sku, "quantity": 2, "unit": "CTN12", "raw_text": f"2 ctn {words}", "product_words": words}
 
 
