@@ -16,6 +16,7 @@ declare
   v_staff_id uuid := auth.uid();
   v_keep public.knowledge_entries%rowtype;
   v_other public.knowledge_entries%rowtype;
+  v_moved_ids bigint[];
 begin
   if v_staff_id is null then
     raise exception using errcode = '42501', message = 'sign-in required to settle answers';
@@ -51,15 +52,6 @@ begin
     raise exception using errcode = '22023', message = 'answer not found';
   end if;
 
-  if (p_keep_status is not null and v_keep.status is distinct from p_keep_status)
-     or (p_other_status is not null and v_other.status is distinct from p_other_status)
-     or (p_keep_answer is not null and v_keep.answer is distinct from p_keep_answer)
-     or (p_other_answer is not null and v_other.answer is distinct from p_other_answer)
-     or v_keep.replaced_by is not null
-     or v_other.replaced_by is not null then
-    raise exception using errcode = '22023', message = 'an answer changed since the page loaded, read it again';
-  end if;
-
   delete from public.knowledge_links
   where kind = 'conflicts_with'
     and ((from_id = p_keep_id and to_id = p_other_id)
@@ -69,6 +61,15 @@ begin
     return 'handled';
   end if;
 
+  if (p_keep_status is not null and v_keep.status is distinct from p_keep_status)
+     or (p_other_status is not null and v_other.status is distinct from p_other_status)
+     or (p_keep_answer is not null and v_keep.answer is distinct from p_keep_answer)
+     or (p_other_answer is not null and v_other.answer is distinct from p_other_answer)
+     or v_keep.replaced_by is not null
+     or v_other.replaced_by is not null then
+    raise exception using errcode = '22023', message = 'an answer changed since the page loaded, read it again';
+  end if;
+
   if v_keep.status = 'undone'
      or v_other.status = 'undone'
      or v_keep.replaced_by is not null
@@ -76,48 +77,65 @@ begin
     raise exception using errcode = '22023', message = 'an answer is no longer active, read it again';
   end if;
 
-  if p_mode = 'keep' then
-    if v_keep.status = 'unconfirmed' then
-      update public.knowledge_entries
-      set status = 'approved', approved_by = v_staff_id
-      where id = p_keep_id;
-    else
-      insert into public.knowledge_log (entry_id, action, actor, details)
-      values (
-        p_keep_id,
-        'confirm',
-        v_staff_id::text,
-        jsonb_build_object('settled_with', p_other_id, 'mode', p_mode)
-      );
-    end if;
-
+  if v_keep.status = 'unconfirmed' then
     update public.knowledge_entries
-    set status = 'undone'
-    where id = p_other_id and status <> 'undone';
+    set status = 'approved', approved_by = v_staff_id
+    where id = p_keep_id;
 
+    update public.knowledge_log
+    set details = details || jsonb_build_object('settled_with', p_other_id, 'mode', p_mode)
+    where id = (
+      select id
+      from public.knowledge_log
+      where entry_id = p_keep_id and action = 'confirm'
+      order by id desc
+      limit 1
+    );
+  else
+    insert into public.knowledge_log (entry_id, action, actor, details)
+    values (
+      p_keep_id,
+      'confirm',
+      v_staff_id::text,
+      jsonb_build_object('settled_with', p_other_id, 'mode', p_mode)
+    );
+  end if;
+
+  update public.knowledge_entries
+  set status = 'undone'
+  where id = p_other_id and status <> 'undone';
+
+  if found then
+    update public.knowledge_log
+    set details = details || jsonb_build_object('settled_with', p_keep_id, 'mode', p_mode)
+    where id = (
+      select id
+      from public.knowledge_log
+      where entry_id = p_other_id and action = 'undo'
+      order by id desc
+      limit 1
+    );
+  end if;
+
+  with moved as (
     update public.knowledge_entries
-    set replaced_by = null
-    where replaced_by = p_other_id;
-  elsif p_mode = 'still_correct' then
-    if v_keep.status = 'unconfirmed' then
-      update public.knowledge_entries
-      set status = 'approved', approved_by = v_staff_id
-      where id = p_keep_id;
-    else
-      insert into public.knowledge_log (entry_id, action, actor, details)
-      values (
-        p_keep_id,
-        'confirm',
-        v_staff_id::text,
-        jsonb_build_object('settled_with', p_other_id, 'mode', p_mode)
-      );
-    end if;
+    set replaced_by = p_keep_id
+    where replaced_by = p_other_id
+    returning id
+  )
+  select coalesce(array_agg(id), '{}')
+  into v_moved_ids
+  from moved;
 
-    if v_other.status = 'unconfirmed' then
-      update public.knowledge_entries
-      set status = 'approved', approved_by = v_staff_id
-      where id = p_other_id;
-    end if;
+  if coalesce(array_length(v_moved_ids, 1), 0) > 0 then
+    update public.knowledge_log
+    set details = details || jsonb_build_object('settled_with', p_keep_id, 'mode', p_mode)
+    where id in (
+      select distinct on (entry_id) id
+      from public.knowledge_log
+      where entry_id = any(v_moved_ids) and action = 'replace'
+      order by entry_id, id desc
+    );
   end if;
 
   return 'settled';

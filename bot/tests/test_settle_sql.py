@@ -72,16 +72,26 @@ def test_keep_this_one_confirms_kept_and_stops_other(db, keep_status):
 
     assert entry_status(db, kept) == "approved"
     assert entry_status(db, other) == "undone"
-    assert scalar(db, "select replaced_by from knowledge_entries where id = %s", older) is None
+    assert scalar(db, "select replaced_by from knowledge_entries where id = %s", older) == kept
     assert conflict_count(db) == 0
 
     kept_logs = log_rows(db, kept)
-    assert any(action == "confirm" and actor == STAFF_ID for action, actor, _ in kept_logs)
+    assert any(
+        action == "confirm" and actor == STAFF_ID and details == {"settled_with": other, "mode": "keep"}
+        for action, actor, details in kept_logs
+    )
     other_logs = log_rows(db, other)
-    assert any(action == "undo" and actor == STAFF_ID for action, actor, _ in other_logs)
+    assert any(
+        action == "undo"
+        and actor == STAFF_ID
+        and isinstance(details, dict)
+        and details.get("settled_with") == kept
+        and details.get("mode") == "keep"
+        for action, actor, details in other_logs
+    )
 
 
-def test_still_correct_clears_conflict_and_keeps_both_approved(db):
+def test_still_correct_confirms_kept_and_stops_other(db):
     kept = add_entry(db, "Delivery cutoff", answer="2pm for next day", status="approved")
     other = add_entry(db, "Saturday cutoff", answer="12pm on Saturday", status="unconfirmed")
     add_conflict(db, other, kept)
@@ -89,13 +99,17 @@ def test_still_correct_clears_conflict_and_keeps_both_approved(db):
     assert as_staff(db, "select settle_answers(%s, %s, 'still_correct')", kept, other) == "settled"
 
     assert entry_status(db, kept) == "approved"
-    assert entry_status(db, other) == "approved"
+    assert entry_status(db, other) == "undone"
     assert conflict_count(db) == 0
 
     kept_logs = log_rows(db, kept)
     assert kept_logs[-1] == ("confirm", STAFF_ID, {"settled_with": other, "mode": "still_correct"})
     other_logs = log_rows(db, other)
-    assert any(action == "confirm" and actor == STAFF_ID for action, actor, _ in other_logs)
+    assert other_logs[-1] == (
+        "undo",
+        STAFF_ID,
+        {"previous_status": "unconfirmed", "settled_with": kept, "mode": "still_correct"},
+    )
 
 
 @pytest.mark.parametrize("role", ["anon", "service_role"])
@@ -165,15 +179,21 @@ def test_settling_same_pair_twice_is_idempotent(db, mode):
     other = add_entry(db, "Delivery days", answer="Mon to Fri", status="unconfirmed")
     add_conflict(db, kept, other)
 
-    assert as_staff(db, "select settle_answers(%s, %s, %s)", kept, other, mode) == "settled"
-    expected_other_status = "undone" if mode == "keep" else "approved"
+    sql = (
+        "select settle_answers(%s, %s, %s,"
+        " p_keep_status => 'approved',"
+        " p_other_status => 'unconfirmed',"
+        " p_keep_answer => 'Tue to Sat',"
+        " p_other_answer => 'Mon to Fri')"
+    )
+    assert as_staff(db, sql, kept, other, mode) == "settled"
     assert entry_status(db, kept) == "approved"
-    assert entry_status(db, other) == expected_other_status
+    assert entry_status(db, other) == "undone"
     logs_after_first = scalar(db, "select count(*) from knowledge_log")
 
-    assert as_staff(db, "select settle_answers(%s, %s, %s)", kept, other, mode) == "handled"
+    assert as_staff(db, sql, kept, other, mode) == "handled"
     assert entry_status(db, kept) == "approved"
-    assert entry_status(db, other) == expected_other_status
+    assert entry_status(db, other) == "undone"
     assert scalar(db, "select count(*) from knowledge_log") == logs_after_first
 
 
