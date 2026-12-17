@@ -16,6 +16,7 @@ NONE_CHOICE = "none"
 NONE_LABEL = "None of these"
 TEACHABLE_KIND = "did_you_mean"
 MAX_LOG_ID_DIGITS = 18
+UNCLEAR_WORD_TEXT = 'Sorry, I don\'t quite get "{word}". Could you say it a bit more clearly?'
 NONE_REPLY = "Okay. Our team will look at it."
 UNAVAILABLE_REPLY = "Sorry, that product isn't available, so I didn't add it."
 NEW_DRAFT_NOTE = "You had no open draft, so I started a new one."
@@ -82,6 +83,14 @@ def resolve_line(
         updates["question"] = "not_sold"
     elif line.question == "which_one" and line.sku != NO_MATCH:
         updates["sku"] = NO_MATCH
+    elif line.question == "did_you_mean" and line.sku != NO_MATCH:
+        others = [sku for sku in line.suggestions if sku != line.sku]
+        updates["sku"] = NO_MATCH
+        updates["suggestions"] = [line.sku, *others][:MAX_SUGGESTIONS]
+    elif getattr(line, "difference_kind", None) == "unclear" and line.question not in ("which_one", "did_you_mean"):
+        updates["sku"] = NO_MATCH
+        updates["question"] = "none"
+        updates["suggestions"] = []
 
     effective_sku = updates.get("sku", line.sku)
     if effective_sku == NO_MATCH and known_words:
@@ -160,7 +169,7 @@ def question_text(question_kind: str, word: str, names: list[str]) -> str:
         offer = f" Would you like {' or '.join(names)} instead?" if names else ""
         return f"We don't have {word}.{offer}"
     if not names:
-        return f'We couldn\'t match "{word}".'
+        return UNCLEAR_WORD_TEXT.format(word=word)
     ask = "Which one?" if question_kind == "general_word" else "Did you mean\u2026?"
     return f'You asked for "{word}". {ask}'
 

@@ -237,7 +237,7 @@ def test_unmatched_line_with_no_question_is_logged_and_stays_listed(bot, db, rea
     draft = run(bot.on_text(CAFE, CHAT, "order"))
     assert "Not included yet: mystery" in draft.text
     assert "I couldn't match" not in draft.text
-    assert [q.text for q in draft.follow_ups] == ['We couldn\'t match "mystery".']
+    assert [q.text for q in draft.follow_ups] == ['Sorry, I don\'t quite get "mystery". Could you say it a bit more clearly?']
     confirmed = run(bot.on_button(CAFE, CHAT, "confirm", draft.order_id, draft.draft_token))
     assert "Not included yet: mystery" in confirmed.text
 
@@ -443,3 +443,10 @@ def test_a_word_staff_decided_stays_listed(bot, db, reader, monkeypatch):
     confirmed = run(bot.on_button(CAFE, CHAT, "confirm", draft.order_id, draft.draft_token))
     assert "confirmed" in confirmed.text
     assert listed in confirmed.text
+
+
+@pytest.mark.parametrize("word", ["mystery", 'the "dark" one', "crème brûlée {x}", "ココア"])
+def test_unmatched_question_text_is_the_sorry_sentence(word):
+    assert learning.question_text("general_word", word, []) == (
+        f'Sorry, I don\'t quite get "{word}". Could you say it a bit more clearly?'
+    )
