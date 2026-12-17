@@ -317,7 +317,13 @@ class Database:
                 return None, None, []
             if not word["listed"]:
                 return "used", None, []
+            listed_here = [
+                row for row in rows
+                if row["listed"] and (row["conversation_id"] == conversation_id or row["id"] == log_id)
+            ]
+            key = normalize_word(word["word"])
             if choice == NONE_CHOICE:
+                self._clear_listed(conn, [row["id"] for row in listed_here if normalize_word(row["word"]) == key])
                 return "none", None, []
             product = self.price_and_stock(customer.tier_id, [choice], conn, customer_id=customer.id).get(choice)
             if product is None:
@@ -331,10 +337,6 @@ class Database:
                         " where id = %s and status = 'pending'",
                         (choice, log_id),
                     )
-            listed_here = [
-                row for row in rows
-                if row["listed"] and (row["conversation_id"] == conversation_id or row["id"] == log_id)
-            ]
             latest = {
                 normalize_word(row["word"]): row
                 for row in sorted(
@@ -345,7 +347,6 @@ class Database:
                     ),
                 )
             }
-            key = normalize_word(word["word"])
             quantity = latest[key]["quantity"]
             if (
                 not unit_allowed(latest[key]["buyer_unit"], product)
@@ -354,10 +355,7 @@ class Database:
             ):
                 return "ask_amount", product, []
             order_id, started, removed = self._add_to_draft(conn, customer, conversation_id, product, quantity)
-            conn.execute(
-                "update word_log set listed = false where id = any(%s)",
-                ([row["id"] for row in listed_here if normalize_word(row["word"]) == key],),
-            )
+            self._clear_listed(conn, [row["id"] for row in listed_here if normalize_word(row["word"]) == key])
             if started and word["message_id"] is not None:
                 missing = {
                     normalize_word(row["word"]) for row in listed_here if row["message_id"] == word["message_id"]
@@ -367,6 +365,32 @@ class Database:
                     (order_id, [latest[other]["id"] for other in missing]),
                 )
         return ("started" if started else "added"), product, removed
+
+    def _clear_listed(self, conn, word_ids: list[int]):
+        conn.execute("update word_log set listed = false where id = any(%s)", (word_ids,))
+
+    def _clear_ordered_words(
+        self, conn, order_id: str, saved: list[dict], lines: list[dict], ordered_words: frozenset[str]
+    ):
+        before: dict[str, Decimal] = {}
+        for row in saved:
+            before[row["sku"]] = before.get(row["sku"], Decimal(0)) + row["quantity"]
+        after: dict[str, Decimal] = {}
+        for line in lines:
+            after[line["sku"]] = after.get(line["sku"], Decimal(0)) + line["quantity"]
+        raised = {sku for sku, quantity in after.items() if quantity > before.get(sku, Decimal(0))}
+        held = conn.execute(
+            "select id, word, chosen_sku from word_log where order_id = %s and listed order by id for update",
+            (order_id,),
+        ).fetchall()
+        self._clear_listed(
+            conn,
+            [
+                row["id"]
+                for row in held
+                if normalize_word(row["word"]) in ordered_words or row["chosen_sku"] in raised
+            ],
+        )
 
     def _add_to_draft(
         self, conn, customer: Customer, conversation_id: str, product: dict, quantity: Decimal
@@ -580,6 +604,7 @@ class Database:
         total: Decimal,
         expected_token: str,
         po_number: str | None = None,
+        ordered_words: frozenset[str] = frozenset(),
     ) -> str:
         with self.pool.connection() as conn, conn.transaction():
             order = conn.execute(
@@ -617,6 +642,7 @@ class Database:
                     (order_id, LINE_VERSION, line_no, line["sku"], line["quantity"], line["unit_code"],
                      line["unit_price"], line["line_total"], line.get("offer_id")),
                 )
+            self._clear_ordered_words(conn, order_id, saved, lines, ordered_words)
             saved_skus = {row["sku"] for row in saved}
             new_skus = {line["sku"] for line in lines}
             removed = []

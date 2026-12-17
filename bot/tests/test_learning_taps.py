@@ -123,6 +123,31 @@ def test_tap_refuses_a_unit_we_do_not_sell(bot, db, reader, monkeypatch):
     assert word_value(db, "asukal puti", "chosen_sku") == SUGAR
 
 
+def test_leave_it_out(bot, db, reader, monkeypatch):
+    say(bot, reader, monkeypatch, known_line(), unknown_line("oatsyde", 3))
+    row_id = log_id(db, "oatsyde")
+    taught_before = taught_count(db)
+    query = tap(bot, row_id, learning.NONE_CHOICE)
+    assert reply_of(query) == learning.LEFT_OUT_REPLY
+    query.edit_message_reply_markup.assert_awaited_once()
+    assert word_value(db, "oatsyde", "listed") is False
+    assert word_value(db, "oatsyde", "status") == "pending"
+    assert scalar(db, LINES_SQL) == {EGGS: 1}
+    assert taught_count(db) == taught_before
+    again = tap(bot, row_id, learning.NONE_CHOICE)
+    assert reply_of(again) == main.ALREADY_HANDLED
+
+
+def test_ordering_the_chosen_product_clears_the_word(bot, db, reader, monkeypatch):
+    say(bot, reader, monkeypatch, known_line(), sugar_by_weight(5))
+    tap(bot, log_id(db, "asukal puti"), SUGAR)
+    assert word_value(db, "asukal puti", "listed") is True
+    by_name = {**known_line(SUGAR, "SACK5KG", 1), "product_words": "fine caster sugar"}
+    say(bot, reader, monkeypatch, known_line(), by_name, edit_draft=True)
+    assert scalar(db, LINES_SQL) == {EGGS: 1, SUGAR: 1}
+    assert word_value(db, "asukal puti", "listed") is False
+
+
 def test_tap_reply_never_suggests_an_amount(bot, db, reader, monkeypatch):
     say(bot, reader, monkeypatch, known_line(), sugar_by_weight(3))
     text = reply_of(tap(bot, log_id(db, "asukal puti"), SUGAR))
