@@ -5,8 +5,14 @@ import { LiveRefresh } from '@/components/LiveRefresh';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { one } from '@/lib/format';
 import { getSupabaseConfig, requireUser } from '@/lib/supabase';
-import { KnowledgeView, type KnowledgeEntryItem, type KnowledgeHistoryItem, type KnowledgeLink } from './KnowledgeView';
-import { normalizeTopic } from './topics';
+import {
+  KnowledgeView,
+  type KnowledgeEntryItem,
+  type KnowledgeFactItem,
+  type KnowledgeHistoryItem,
+  type KnowledgeLink,
+} from './KnowledgeView';
+import { FACT_LABELS, normalizeTopic, type ProductFactKey } from './topics';
 
 export const dynamic = 'force-dynamic';
 
@@ -39,6 +45,13 @@ type RawChangeRow = {
   knowledge_entries: { title: string } | { title: string }[] | null;
 };
 
+type RawFactRow = {
+  sku: string;
+  fact: ProductFactKey;
+  value: 'yes' | 'no';
+  products: { name: string } | { name: string }[] | null;
+};
+
 type RawHistoryRow = {
   id: number;
   entry_id: number;
@@ -50,7 +63,7 @@ type RawHistoryRow = {
 export default async function KnowledgePage() {
   const { supabase, user } = await requireUser();
 
-  const [entriesRes, linksRes, changesRes] = await Promise.all([
+  const [entriesRes, linksRes, changesRes, factsRes] = await Promise.all([
     supabase
       .from('knowledge_entries')
       .select('id, title, topic, answer, wordings, source, status, check_again_on, created_at')
@@ -68,6 +81,13 @@ export default async function KnowledgePage() {
       .order('at', { ascending: false })
       .order('id', { ascending: false })
       .limit(RECENT_CHANGES_LIMIT),
+    supabase
+      .from('product_facts')
+      .select('sku, fact, value, products(name)')
+      .neq('value', 'unknown')
+      .is('confirmed_at', null)
+      .order('sku', { ascending: true })
+      .order('fact', { ascending: true }),
   ]);
 
   const rawEntries = (entriesRes.data ?? []) as unknown as RawEntryRow[];
@@ -83,12 +103,21 @@ export default async function KnowledgePage() {
           .order('id', { ascending: false })
       : { data: [], error: null };
 
-  const pageError = entriesRes.error ?? linksRes.error ?? changesRes.error ?? historyRes.error;
+  const pageError = entriesRes.error ?? linksRes.error ?? changesRes.error ?? factsRes.error ?? historyRes.error;
 
   const entries: KnowledgeEntryItem[] = rawEntries.map((row) => ({
     ...row,
     topic: normalizeTopic(row.topic),
   }));
+
+  const waitingFacts: KnowledgeFactItem[] = ((factsRes.data ?? []) as unknown as RawFactRow[]).map(
+    (row) => ({
+      sku: row.sku,
+      fact: row.fact,
+      value: row.value,
+      title: `${one(row.products)?.name ?? row.sku} · ${FACT_LABELS[row.fact]}`,
+    })
+  );
 
   const entryIdSet = new Set(entryIds);
   const links: KnowledgeLink[] = ((linksRes.data ?? []) as unknown as RawLinkRow[]).filter(
@@ -127,6 +156,7 @@ export default async function KnowledgePage() {
         channelName="knowledge"
         subscriptions={[
           { table: 'knowledge_entries', event: '*' },
+          { table: 'product_facts', event: '*' },
         ]}
       />
       <AppShell email={user.email} active="knowledge" breadcrumb={[{ label: 'Knowledge' }]}>
@@ -148,6 +178,7 @@ export default async function KnowledgePage() {
         ) : (
           <KnowledgeView
             entries={entries}
+            waitingFacts={waitingFacts}
             links={links}
             historyByEntry={historyByEntry}
             recentChanges={recentChanges}

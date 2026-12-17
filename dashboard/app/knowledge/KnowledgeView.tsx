@@ -1,6 +1,7 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, useTransition } from 'react';
+import { useRouter } from 'next/navigation';
 import {
   ACTION_LABELS,
   RecentChanges,
@@ -8,14 +9,25 @@ import {
   type Change,
   type ChangeAction,
 } from '@/app/questions/RecentChanges';
+import {
+  confirmAnswerAction,
+  undoSaveAction,
+  type ConfirmTarget,
+  type QuestionActionResult,
+  type UndoTarget,
+} from '@/app/questions/actions';
 import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
 import { formatDateTime } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { KnowledgeGraph } from './KnowledgeGraph';
-import { TOPICS, TOPIC_LABELS, type KnowledgeTopic } from './topics';
+import { TOPICS, TOPIC_LABELS, type KnowledgeTopic, type ProductFactKey } from './topics';
 
 const VIEW_STORAGE_KEY = 'kbView';
+const PANEL_SCROLL_MAX_WIDTH = '(max-width: 899px)';
+const FOOD_SAFETY_NOTE = 'Food safety: check it against the latest supplier spec sheet before you confirm.';
+const REQUEST_FAILED_MESSAGE = 'Request failed. Please try again.';
 
 export type KnowledgeHistoryItem = {
   id: number;
@@ -43,13 +55,55 @@ export type KnowledgeLink = {
   kind: 'conflicts_with' | 'related_to';
 };
 
+export type KnowledgeFactItem = {
+  sku: string;
+  fact: ProductFactKey;
+  value: 'yes' | 'no';
+  title: string;
+};
+
+type ListItem =
+  | { key: string; kind: 'entry'; entry: KnowledgeEntryItem }
+  | { key: string; kind: 'fact'; fact: KnowledgeFactItem };
+
+type ListGroup = { label: string; items: ListItem[] };
+
+type ListMode = 'waiting' | 'all';
+
+type Notice = { tone: 'ok' | 'error'; text: string };
+
 export type KnowledgeViewProps = {
   entries: KnowledgeEntryItem[];
+  waitingFacts: KnowledgeFactItem[];
   links: KnowledgeLink[];
   historyByEntry: Record<number, KnowledgeHistoryItem[]>;
   recentChanges: Change[];
   lastChangeAt: string | null;
 };
+
+const entryKey = (id: number) => `entry-${id}`;
+
+const factKey = (fact: KnowledgeFactItem) => `fact-${fact.sku}-${fact.fact}`;
+
+const isWaiting = (item: ListItem) => item.kind === 'fact' || item.entry.status === 'unconfirmed';
+
+const isFoodSafety = (item: ListItem) => item.kind === 'fact' || item.entry.topic === 'food_safety';
+
+function itemTitle(item: ListItem) {
+  return item.kind === 'entry' ? item.entry.title : item.fact.title;
+}
+
+function confirmTargetOf(item: ListItem): ConfirmTarget {
+  return item.kind === 'entry'
+    ? { kind: 'entry', entryId: item.entry.id }
+    : { kind: 'fact', sku: item.fact.sku, fact: item.fact.fact, value: item.fact.value };
+}
+
+function undoTargetOf(item: ListItem): UndoTarget {
+  return item.kind === 'entry'
+    ? { kind: 'entry', entryId: item.entry.id }
+    : { kind: 'fact', sku: item.fact.sku, fact: item.fact.fact };
+}
 
 function formatCheckAgainDate(value: string | null | undefined): string {
   if (!value) return '—';
@@ -65,6 +119,7 @@ function formatCheckAgainDate(value: string | null | undefined): string {
 
 export function KnowledgeView({
   entries,
+  waitingFacts,
   links,
   historyByEntry,
   recentChanges,
@@ -113,14 +168,16 @@ export function KnowledgeView({
     return { conflictsByEntry: conflicts, relatedByEntry: related, conflictPairCount: conflictPairs, linkCount: totalLinks };
   }, [links, entryById]);
 
-  const initialSelectedId = useMemo(
-    () => orderedEntries.find((e) => (conflictsByEntry.get(e.id) ?? []).length > 0)?.id ?? orderedEntries[0]?.id ?? null,
-    [orderedEntries, conflictsByEntry]
-  );
-
   const [view, setView] = useState<'map' | 'graph'>('map');
   const [selectedTopic, setSelectedTopic] = useState<KnowledgeTopic | null>(null);
-  const [selectedId, setSelectedId] = useState<number | null>(initialSelectedId);
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [listMode, setListMode] = useState<ListMode>(
+    waitingFacts.length + entries.filter((e) => e.status === 'unconfirmed').length > 0 ? 'waiting' : 'all'
+  );
+  const [notice, setNotice] = useState<Notice | null>(null);
+  const [pending, startTransition] = useTransition();
+  const router = useRouter();
+  const panelRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     try {
@@ -136,15 +193,8 @@ export function KnowledgeView({
     } catch {}
   };
 
-  const activeSelectedId = selectedId !== null && entryById.has(selectedId) ? selectedId : initialSelectedId;
-  const selectedEntry = activeSelectedId !== null ? (entryById.get(activeSelectedId) ?? null) : null;
-  const filteredEntries = useMemo(
-    () => (selectedTopic ? orderedEntries.filter((e) => e.topic === selectedTopic) : orderedEntries),
-    [orderedEntries, selectedTopic]
-  );
-
   const confirmedCount = orderedEntries.filter((e) => e.status === 'approved').length;
-  const waitingCount = orderedEntries.length - confirmedCount;
+  const waitingCount = orderedEntries.length - confirmedCount + waitingFacts.length;
 
   const entriesByTopic = useMemo(() => {
     const grouped = new Map<KnowledgeTopic, KnowledgeEntryItem[]>(TOPICS.map((t) => [t, []]));
@@ -152,9 +202,102 @@ export function KnowledgeView({
     return grouped;
   }, [orderedEntries]);
 
+  const itemByKey = useMemo(() => {
+    const map = new Map<string, ListItem>();
+    for (const entry of orderedEntries) map.set(entryKey(entry.id), { key: entryKey(entry.id), kind: 'entry', entry });
+    for (const fact of waitingFacts) map.set(factKey(fact), { key: factKey(fact), kind: 'fact', fact });
+    return map;
+  }, [orderedEntries, waitingFacts]);
+
+  const groups = useMemo<ListGroup[]>(() => {
+    const entryItems = (list: KnowledgeEntryItem[]): ListItem[] =>
+      list.map((entry) => ({ key: entryKey(entry.id), kind: 'entry', entry }));
+    const factItems: ListItem[] = waitingFacts.map((fact) => ({ key: factKey(fact), kind: 'fact', fact }));
+    const waitingFirst = (list: KnowledgeEntryItem[]) => [
+      ...list.filter((e) => e.status === 'unconfirmed'),
+      ...list.filter((e) => e.status === 'approved'),
+    ];
+    let result: ListGroup[];
+    if (selectedTopic) {
+      const inTopic = entriesByTopic.get(selectedTopic) ?? [];
+      result = [{ label: TOPIC_LABELS[selectedTopic], items: entryItems(listMode === 'waiting' ? waitingFirst(inTopic) : inTopic) }];
+    } else if (listMode === 'waiting') {
+      result = [
+        { label: 'Waiting for you', items: entryItems(orderedEntries.filter((e) => e.status === 'unconfirmed')) },
+        { label: 'Product facts', items: factItems },
+        { label: 'Confirmed', items: entryItems(orderedEntries.filter((e) => e.status === 'approved')) },
+      ];
+    } else {
+      result = [
+        ...TOPICS.map((topic) => ({ label: TOPIC_LABELS[topic], items: entryItems(entriesByTopic.get(topic) ?? []) })),
+        { label: 'Product facts', items: factItems },
+      ];
+    }
+    return result.filter((group) => group.items.length > 0);
+  }, [orderedEntries, entriesByTopic, waitingFacts, selectedTopic, listMode]);
+
+  const flatItems = useMemo(() => groups.flatMap((group) => group.items), [groups]);
+  const selectedItem = (selectedKey ? itemByKey.get(selectedKey) : undefined) ?? flatItems[0] ?? null;
+  const selectedEntry = selectedItem?.kind === 'entry' ? selectedItem.entry : null;
+  const selectedFact = selectedItem?.kind === 'fact' ? selectedItem.fact : null;
+  const activeSelectedId = selectedEntry?.id ?? null;
+  const selectedWaiting = selectedItem ? isWaiting(selectedItem) : false;
+  const listTitle = selectedTopic ? TOPIC_LABELS[selectedTopic] : listMode === 'waiting' ? 'Waiting first' : 'All answers';
+
+  const chooseItem = (key: string) => {
+    setSelectedKey(key);
+    setNotice(null);
+    if (window.matchMedia(PANEL_SCROLL_MAX_WIDTH).matches) {
+      panelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  };
+
   const selectEntry = (id: number) => {
-    setSelectedId(id);
+    setSelectedKey(entryKey(id));
     setSelectedTopic(null);
+    setNotice(null);
+  };
+
+  const nextWaitingKey = (currentKey: string): string | null => {
+    const index = flatItems.findIndex((item) => item.key === currentKey);
+    const others = index < 0 ? flatItems : [...flatItems.slice(index + 1), ...flatItems.slice(0, index)];
+    return others.find((item) => item !== undefined && isWaiting(item) && item.key !== currentKey)?.key ?? null;
+  };
+
+  const runAction = (run: () => Promise<QuestionActionResult>, successText: string, moveToKey: string | null) => {
+    setNotice(null);
+    startTransition(async () => {
+      try {
+        const result = await run();
+        if (result.outcome === 'ok' || result.outcome === 'handled' || result.outcome === 'stale') {
+          setNotice({ tone: 'ok', text: result.outcome === 'ok' ? successText : result.message });
+          if (moveToKey && result.outcome !== 'stale') setSelectedKey(moveToKey);
+          router.refresh();
+          return;
+        }
+        setNotice({ tone: 'error', text: result.message });
+      } catch (err) {
+        setNotice({ tone: 'error', text: err instanceof Error && err.message ? err.message : REQUEST_FAILED_MESSAGE });
+      }
+    });
+  };
+
+  const confirmSelected = (andNext: boolean) => {
+    if (!selectedItem) return;
+    runAction(
+      () => confirmAnswerAction(confirmTargetOf(selectedItem)),
+      `Confirmed: ${itemTitle(selectedItem)}`,
+      andNext ? nextWaitingKey(selectedItem.key) : null
+    );
+  };
+
+  const undoSelected = () => {
+    if (!selectedItem) return;
+    runAction(
+      () => undoSaveAction(undoTargetOf(selectedItem)),
+      selectedWaiting ? `Stopped using: ${itemTitle(selectedItem)}` : `Undid: ${itemTitle(selectedItem)}`,
+      null
+    );
   };
 
   const toEntries = (ids: number[]) =>
@@ -176,8 +319,8 @@ export function KnowledgeView({
         <span>Last change <b className="font-mono text-[13px] font-semibold text-foreground tabular-nums">{formatDateTime(lastChangeAt)}</b></span>
       </div>
 
-      <div className="hidden min-[900px]:flex items-center gap-3 flex-wrap">
-        <div className="inline-flex rounded-lg bg-sidebar p-[3px]" role="tablist" aria-label="View">
+      <div className="flex items-center gap-3 flex-wrap">
+        <div className="hidden min-[900px]:inline-flex rounded-lg bg-sidebar p-[3px]" role="tablist" aria-label="View">
           {(['map', 'graph'] as const).map((tab) => (
             <button
               key={tab}
@@ -194,7 +337,27 @@ export function KnowledgeView({
             </button>
           ))}
         </div>
-        <span className="text-xs text-muted-foreground">Your choice is remembered on this device</span>
+        <div className="inline-flex gap-2" role="group" aria-label="List order">
+          {([
+            { mode: 'waiting', label: 'Waiting first' },
+            { mode: 'all', label: 'All answers' },
+          ] as const).map((option) => (
+            <button
+              key={option.mode}
+              type="button"
+              aria-pressed={listMode === option.mode}
+              onClick={() => setListMode(option.mode)}
+              className={cn(
+                'inline-flex h-[30px] cursor-pointer items-center gap-1.5 rounded-full border border-border bg-card px-3 text-[13px] font-medium transition-colors hover:bg-sidebar/70',
+                listMode === option.mode && 'border-foreground ring-1 ring-foreground'
+              )}
+            >
+              {option.mode === 'waiting' ? <span aria-hidden="true" className="size-2 shrink-0 rounded-full bg-[var(--dot-amber)]" /> : null}
+              {option.label}
+            </button>
+          ))}
+        </div>
+        <span className="text-xs text-muted-foreground">Buyers' unanswered questions stay on Inbox › Questions.</span>
       </div>
 
       {view === 'map' ? (
@@ -256,58 +419,87 @@ export function KnowledgeView({
       <div className="grid grid-cols-1 min-[900px]:grid-cols-[minmax(0,1fr)_380px] gap-5 items-start">
         <Card className="py-0 gap-0 overflow-hidden" aria-label="Answers">
           <CardHeader className="flex flex-row items-center justify-between gap-2 border-b border-border px-4 py-3">
-            <CardTitle className="text-[13.5px] font-semibold">{selectedTopic ? TOPIC_LABELS[selectedTopic] : 'All answers'}</CardTitle>
-            <span className="text-xs text-muted-foreground tabular-nums">{filteredEntries.length} {filteredEntries.length === 1 ? 'answer' : 'answers'}</span>
+            <CardTitle className="text-[13.5px] font-semibold">{listTitle}</CardTitle>
+            <span className="text-xs text-muted-foreground tabular-nums">{flatItems.length} {flatItems.length === 1 ? 'answer' : 'answers'}</span>
           </CardHeader>
-          {filteredEntries.length === 0 ? (
+          {flatItems.length === 0 ? (
             <div className="px-4 py-8 text-center text-sm text-muted-foreground">No answers yet.</div>
           ) : (
             <div>
-              {filteredEntries.map((entry, index) => {
-                const prev = index > 0 ? filteredEntries[index - 1] : null;
-                const showTopic = selectedTopic === null && (!prev || prev.topic !== entry.topic);
-                const hasConflict = (conflictsByEntry.get(entry.id) ?? []).length > 0;
-                const relatedCount = (relatedByEntry.get(entry.id) ?? []).length;
-                return (
-                  <div key={entry.id}>
-                    {showTopic ? <div className="border-t border-border bg-sidebar px-4 py-1.5 text-[11px] font-medium text-muted-foreground">{TOPIC_LABELS[entry.topic]}</div> : null}
-                    <button
-                      type="button"
-                      onClick={() => setSelectedId(entry.id)}
-                      className={cn('block w-full border-t border-border px-4 py-3 text-left transition-colors cursor-pointer hover:bg-sidebar/70', selectedEntry?.id === entry.id && 'bg-sidebar')}
-                    >
-                      <div className="flex items-center gap-2 font-medium">
-                        <span className="min-w-0 break-words">{entry.title}</span>
-                        {entry.status === 'unconfirmed' ? (
-                          <Badge variant="outline" className="ml-auto border-amber-300 bg-amber-50 text-amber-950">
-                            <span aria-hidden="true" className="size-1.5 rounded-full bg-[var(--dot-amber)]" />
-                            Waiting
-                          </Badge>
-                        ) : null}
-                      </div>
-                      <div className="mt-0.5 text-xs text-muted-foreground">
-                        {hasConflict ? <span className="text-destructive">Conflicts with an answer · </span> : null}
-                        {relatedCount} related
-                      </div>
-                    </button>
-                  </div>
-                );
-              })}
+              {groups.map((group) => (
+                <div key={group.label}>
+                  <div className="border-t border-border bg-sidebar px-4 py-1.5 text-[11px] font-medium text-muted-foreground">{group.label}</div>
+                  {group.items.map((item) => {
+                    const waiting = isWaiting(item);
+                    const entry = item.kind === 'entry' ? item.entry : null;
+                    const hasConflict = entry ? (conflictsByEntry.get(entry.id) ?? []).length > 0 : false;
+                    const relatedCount = entry ? (relatedByEntry.get(entry.id) ?? []).length : 0;
+                    return (
+                      <button
+                        key={item.key}
+                        type="button"
+                        aria-current={selectedItem?.key === item.key ? 'true' : undefined}
+                        onClick={() => chooseItem(item.key)}
+                        className={cn('block w-full border-t border-border px-4 py-3 text-left transition-colors cursor-pointer hover:bg-sidebar/70', selectedItem?.key === item.key && 'bg-sidebar')}
+                      >
+                        <div className="flex items-center gap-2 font-medium">
+                          <span className="min-w-0 break-words">{itemTitle(item)}</span>
+                          {waiting ? (
+                            <Badge variant="outline" className="ml-auto border-amber-300 bg-amber-50 text-amber-950">
+                              <span aria-hidden="true" className="size-1.5 rounded-full bg-[var(--dot-amber)]" />
+                              Waiting
+                            </Badge>
+                          ) : (
+                            <Badge variant="outline" className="ml-auto border-green-200 bg-green-50 text-green-900">
+                              <span aria-hidden="true" className="size-1.5 rounded-full bg-[var(--dot-green)]" />
+                              Confirmed
+                            </Badge>
+                          )}
+                        </div>
+                        <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-xs text-muted-foreground">
+                          {entry ? (
+                            <span>
+                              {hasConflict ? <span className="text-destructive">Conflicts with an answer · </span> : null}
+                              {TOPIC_LABELS[entry.topic]} · {relatedCount} related
+                            </span>
+                          ) : (
+                            <span>Product fact · {item.kind === 'fact' && item.fact.value === 'yes' ? 'Yes' : 'No'}</span>
+                          )}
+                          {isFoodSafety(item) ? (
+                            <span className="rounded-full border border-red-200 bg-[var(--destructive-soft)] px-2 text-[11px] font-semibold text-destructive">Food safety</span>
+                          ) : null}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              ))}
             </div>
           )}
         </Card>
 
-        <Card className="py-0 gap-0 overflow-hidden min-[900px]:sticky min-[900px]:top-5" aria-label="Answer detail">
-          {!selectedEntry ? (
+        <div ref={panelRef} className="scroll-mt-4 min-[900px]:sticky min-[900px]:top-5">
+        <Card className="py-0 gap-0 overflow-hidden" aria-label="Answer detail">
+          {!selectedItem ? (
             <div className="px-4 py-8 text-center text-sm text-muted-foreground">Select an answer to view details.</div>
           ) : (
             <>
               <CardHeader className="flex flex-row items-center justify-between gap-2 border-b border-border px-4 py-3">
-                <CardTitle className="text-[13.5px] font-semibold">{selectedEntry.title}</CardTitle>
-                <span className="shrink-0 text-xs text-muted-foreground">{TOPIC_LABELS[selectedEntry.topic]}</span>
+                <CardTitle className="text-[13.5px] font-semibold">{itemTitle(selectedItem)}</CardTitle>
+                <span className="shrink-0 text-xs text-muted-foreground">{selectedEntry ? TOPIC_LABELS[selectedEntry.topic] : 'Product fact'}</span>
               </CardHeader>
               <div className="flex flex-col gap-3.5 p-4">
-                <div className="rounded-md border border-border bg-sidebar/60 px-3 py-2 text-sm break-words">“{selectedEntry.answer}”</div>
+                <div>
+                  <div className="mb-1.5 text-xs font-semibold uppercase tracking-[0.04em] text-muted-foreground">Buyers get this answer</div>
+                  <div className="rounded-md border border-border bg-sidebar/60 px-3 py-2 text-sm break-words">
+                    {selectedEntry ? <>“{selectedEntry.answer}”</> : selectedFact?.value === 'yes' ? 'Yes' : 'No'}
+                  </div>
+                </div>
+                {selectedWaiting && isFoodSafety(selectedItem) ? (
+                  <div role="note" className="rounded-lg border border-red-200 bg-[var(--destructive-soft)] px-3 py-2.5 text-[13px] text-red-900">
+                    {FOOD_SAFETY_NOTE}
+                  </div>
+                ) : null}
                 {selectedConflicts.map((other) => (
                   <div key={other.id} className="rounded-lg border border-red-200 bg-[var(--destructive-soft)] px-3 py-2.5 text-[13px] text-red-900">
                     <div>
@@ -315,9 +507,11 @@ export function KnowledgeView({
                       <button type="button" onClick={() => selectEntry(other.id)} className="font-medium text-red-900 underline underline-offset-2 cursor-pointer">{other.title}</button>
                     </div>
                     <p className="mt-1 break-words">“{other.answer}”</p>
-                    <p className="mt-1 text-red-950/80">Settle it on Questions before you confirm.</p>
+                    <p className="mt-1 text-red-950/80">Settle it before you confirm.</p>
                   </div>
                 ))}
+                {selectedEntry ? (
+                  <>
                 <div>
                   <div className="mb-1.5 text-xs text-muted-foreground">Other ways Buyers ask</div>
                   {selectedWordings.length === 0 ? (
@@ -366,13 +560,50 @@ export function KnowledgeView({
                     </ul>
                   )}
                 </div>
+                  </>
+                ) : (
+                  <dl className="grid grid-cols-[110px_1fr] gap-x-3 gap-y-1.5 text-[13px]">
+                    <dt className="text-muted-foreground">Status</dt>
+                    <dd>Already answered. Other Buyers get it only after you confirm it.</dd>
+                  </dl>
+                )}
               </div>
+              <div className="flex flex-wrap gap-2 border-t border-border bg-sidebar/60 px-4 py-3.5">
+                {selectedWaiting ? (
+                  <>
+                    <Button type="button" disabled={pending} onClick={() => confirmSelected(true)}>
+                      {pending ? 'Working…' : 'Confirm and next'}
+                    </Button>
+                    <Button type="button" variant="outline" disabled={pending} onClick={() => confirmSelected(false)}>
+                      Confirm
+                    </Button>
+                    <Button type="button" variant="outline" disabled={pending} onClick={undoSelected} className="ml-auto border-red-200 text-destructive hover:text-destructive">
+                      Stop using
+                    </Button>
+                  </>
+                ) : (
+                  <Button type="button" variant="outline" disabled={pending} onClick={undoSelected} className="ml-auto border-red-200 text-destructive hover:text-destructive">
+                    {pending ? 'Working…' : 'Undo'}
+                  </Button>
+                )}
+              </div>
+              {notice ? (
+                <p
+                  role={notice.tone === 'error' ? 'alert' : 'status'}
+                  className={cn('border-t border-border px-4 py-2.5 text-[13px] break-words', notice.tone === 'error' ? 'text-destructive' : 'text-foreground')}
+                >
+                  {notice.text}
+                </p>
+              ) : null}
+              <p className="border-t border-border bg-sidebar/60 px-4 py-2.5 text-xs text-muted-foreground tabular-nums">
+                {waitingCount > 0 ? `${waitingCount} left to confirm. Buyers get an answer only after you confirm it.` : 'Everything is confirmed.'}
+              </p>
             </>
           )}
         </Card>
+        </div>
       </div>
 
-      <p className="text-xs text-muted-foreground">Read only. Confirm and Undo stay on Inbox › Questions.</p>
       <RecentChanges changes={recentChanges} />
     </>
   );
