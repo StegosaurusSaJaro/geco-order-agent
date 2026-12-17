@@ -551,3 +551,48 @@ def test_a_suggestion_named_twice_is_offered_once(bot, reader, monkeypatch):
     reply = run(bot.on_text(CAFE, CHAT, "order"))
     skus = [b.callback_data.rsplit(":", 1)[1] for b in button_rows(reply.follow_ups[0].reply_markup)]
     assert skus == [OAT, ALMOND, "none"]
+
+
+def test_a_fact_question_offers_each_suggestion_once(bot, reader, monkeypatch):
+    answer(
+        reader,
+        monkeypatch,
+        intent="question",
+        fact_name="gluten_free",
+        fact_sku=learning.NO_MATCH,
+        fact_suggestions=[OAT, OAT, ALMOND],
+    )
+    reply = run(bot.on_text(CAFE, CHAT, "is your milk gluten free"))
+    skus = [b.callback_data.rsplit(":", 1)[1] for b in button_rows(reply.reply_markup)]
+    assert skus == [OAT, ALMOND, "none"]
+
+
+def dropped_line(raw_text):
+    return {**known_line(), "quantity": 1.5, "raw_text": raw_text}
+
+
+def test_long_dropped_labels_stay_under_the_message_limit_in_a_draft(bot, reader, monkeypatch):
+    lines = [dropped_line(f"{n:02d}" + "x" * 500) for n in range(12)]
+    order(reader, monkeypatch, known_line(), *lines)
+    reply = run(bot.on_text(CAFE, CHAT, "order"))
+    assert "I couldn't match: " in reply.text
+    assert len(reply.text) < 4096
+    assert "x" * (learning.MAX_WORD_LENGTH + 1) not in reply.text
+
+
+def test_long_dropped_labels_stay_under_the_message_limit_when_nothing_is_kept(bot, reader, monkeypatch):
+    lines = [dropped_line(f"{n:02d}" + "x" * 500) for n in range(12)]
+    order(reader, monkeypatch, *lines)
+    reply = run(bot.on_text(CAFE, CHAT, "order"))
+    assert "I couldn't match: " in reply.text
+    assert len(reply.text) < 4096
+    assert "x" * (learning.MAX_WORD_LENGTH + 1) not in reply.text
+
+
+def test_a_dropped_label_is_listed_and_counted_once(bot, reader, monkeypatch):
+    lines = [dropped_line("oatsyde")] * 3 + [dropped_line(f"word{n:02d}") for n in range(10)]
+    order(reader, monkeypatch, *lines)
+    reply = run(bot.on_text(CAFE, CHAT, "order"))
+    assert reply.text.count("oatsyde") == 1
+    assert "I couldn't match: oatsyde (whole units only), word00 (whole units only), " in reply.text
+    assert "and 1 more" in reply.text

@@ -71,6 +71,7 @@ def unique_skus(skus) -> list[str]:
 
 
 def listed_words(words: list[str]) -> str:
+    words = unique_skus(words)
     shown = ", ".join(words[:MAX_LISTED_WORDS])
     hidden = len(words) - MAX_LISTED_WORDS
     return f"{shown} and {hidden} more" if hidden > 0 else shown
