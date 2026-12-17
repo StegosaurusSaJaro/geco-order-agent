@@ -15,7 +15,7 @@ from google.adk.sessions import InMemorySessionService
 from google.genai import types
 from pydantic import BaseModel, Field
 
-from geco_bot.learning import NO_MATCH, clean_text, known_words_text, normalize_word, resolve_output
+from geco_bot.learning import NO_MATCH, NUL, clean_text, known_words_text, normalize_word, resolve_output
 
 log = logging.getLogger(__name__)
 
@@ -452,7 +452,7 @@ class Reader:
         parts = [types.Part.from_bytes(data=audio, mime_type=mime), types.Part(text=TRANSCRIBE_PROMPT)]
         for model in self.models:
             try:
-                return (await self.run_transcript(model, parts)).strip()
+                return (await self.run_transcript(model, parts)).replace(NUL, "").strip()
             except Exception:
                 log.exception("transcribe model %s failed", model)
         return ""

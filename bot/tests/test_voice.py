@@ -226,11 +226,75 @@ def test_failed_transcribe_gets_the_type_it_reply_and_no_order(bot, db, reader, 
     assert scalar(db, "select count(*) from orders") == before
 
 
-def test_unregistered_sender_voice_follows_the_typed_sign_up_path(bot, db, reader, monkeypatch):
+def test_group_stranger_voice_gets_the_group_reply_with_no_download_or_model(bot, reader, monkeypatch):
+    calls = fake_transcript(reader, monkeypatch)
+    voice = FakeVoice(5)
+    msg = FakeMessage(voice=voice, chat_id=-5001)
+    run(voice_handler(bot).callback(update_for(msg, STRANGER), None))
+    assert msg.replies == [(onboarding.GROUP_SIGNUP_REPLY, None)]
+    assert voice.fetches == 0 and voice.downloads == 0 and calls == []
+
+
+def test_private_stranger_voice_is_asked_to_type_with_no_download_or_model(bot, db, reader, monkeypatch):
+    calls = fake_transcript(reader, monkeypatch)
+    msg, voice = send_voice(bot, 5, user_id=STRANGER)
+    assert msg.replies == [(main.VOICE_SIGN_UP_FIRST, None)]
+    assert voice.fetches == 0 and voice.downloads == 0 and calls == []
+    assert scalar(db, "select count(*) from signups where telegram_user_id = %s", STRANGER) == 0
+
+
+def test_voice_notes_past_the_flood_limit_get_the_typed_reply_with_no_download_or_model(bot, reader, monkeypatch):
+    oat_order(reader, monkeypatch)
+    calls = fake_transcript(reader, monkeypatch)
+    voices = []
+    for _ in range(bot.flood_max_messages + 4):
+        msg, voice = send_voice(bot, 5)
+        voices.append((msg, voice))
+    past = voices[bot.flood_max_messages:]
+    assert all(m.replies == [(main.FLAGGED_REPLY, None)] for m, _ in past)
+    assert all(v.fetches == 0 and v.downloads == 0 for _, v in past)
+    assert len(calls) == bot.flood_max_messages
+
+
+def test_blank_failed_and_too_long_notes_count_toward_the_flood_limit(bot, reader, monkeypatch):
+    calls = fake_transcript(reader, monkeypatch, text="")
+    for _ in range(3):
+        send_voice(bot, 5)
+    for _ in range(3):
+        send_voice(bot, main.VOICE_MAX_SECONDS + 1)
+    fake_transcript(reader, monkeypatch, fail=True)
+    for _ in range(2):
+        send_voice(bot, 5)
+    msg, voice = send_voice(bot, 5)
+    assert msg.replies == [(main.FLAGGED_REPLY, None)]
+    assert voice.fetches == 0
+
+
+def test_voice_and_typed_messages_share_one_flood_count(bot, reader, monkeypatch):
     oat_order(reader, monkeypatch)
     fake_transcript(reader, monkeypatch)
-    before = scalar(db, "select count(*) from orders")
-    msg, _ = send_voice(bot, 5, user_id=STRANGER)
-    assert msg.replies[0][0] == onboarding.WELCOME
-    assert scalar(db, "select count(*) from signups where telegram_user_id = %s and status = 'collecting'", STRANGER) == 1
-    assert scalar(db, "select count(*) from orders") == before
+    for number in range(bot.flood_max_messages - 2):
+        send_text(bot, f"hello {number}")
+    for _ in range(2):
+        msg, _ = send_voice(bot, 5)
+        assert msg.replies[0][0] != main.FLAGGED_REPLY
+    msg, voice = send_voice(bot, 5)
+    assert msg.replies == [(main.FLAGGED_REPLY, None)] and voice.fetches == 0
+
+
+def test_long_transcript_is_cut_to_the_telegram_limit(bot, reader, monkeypatch):
+    fake_transcript(reader, monkeypatch, text="a " * 5000)
+    seen = []
+
+    async def spy(*args, **kwargs):
+        seen.append(args[2])
+        return main.Reply("ok")
+
+    monkeypatch.setattr(bot, "on_text", spy)
+    send_voice(bot, 5)
+    assert len(seen[0]) <= main.TELEGRAM_TEXT_LIMIT == 4096
+
+
+def test_nul_in_a_transcript_is_stripped(reader, monkeypatch):
+    fake_transcript(reader, monkeypatch, text="3 ctn\x00 oat milk")
+    assert run(reader.transcribe(AUDIO, "audio/ogg")) == "3 ctn oat milk"
