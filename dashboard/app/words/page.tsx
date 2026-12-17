@@ -4,6 +4,7 @@ import { LiveRefresh } from '@/components/LiveRefresh';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
+import { Pagination } from '@/components/Pagination';
 import {
   Table,
   TableBody,
@@ -13,6 +14,8 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { one } from '@/lib/format';
+import { LIST_PAGE_SIZE } from '@/lib/list-page-size';
+import { pageWindow, parsePage, slicePage } from '@/lib/pagination';
 import { getSupabaseConfig, requireUser } from '@/lib/supabase';
 import { cn } from '@/lib/utils';
 import { WordActions, WordOutcome, type ProductOption } from './WordActions';
@@ -196,8 +199,13 @@ function learnedNote(
   };
 }
 
-export default async function WordsPage() {
+export default async function WordsPage({
+  searchParams,
+}: {
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
+}) {
   const { supabase, user } = await requireUser();
+  const requestedPage = parsePage(await searchParams);
   const columns =
     'id, customer_id, word, question_kind, offered_skus, chosen_sku, status, customers(name)';
 
@@ -307,6 +315,7 @@ export default async function WordsPage() {
     ])
   );
   const unresolved = groupRows(unresolvedRows, wordKey).sort((a, b) => b.length - a.length);
+  const pages = pageWindow(requestedPage, unresolved.length, LIST_PAGE_SIZE);
   const learnedNoteFor = (group: WordLogRow[]) => {
     const key = normalizedWord(group[0].word);
     return learnedNote(
@@ -361,7 +370,7 @@ export default async function WordsPage() {
             </div>
           ) : (
             <ul className="divide-y divide-border">
-              {unresolved.map((group) => {
+              {slicePage(unresolved, pages).map((group) => {
                 const { word, question_kind: kind } = group[0];
                 const options = rankedSkus(group)
                   .flatMap((sku) => products.get(sku) ?? [])
@@ -423,6 +432,7 @@ export default async function WordsPage() {
               })}
             </ul>
           )}
+          <Pagination pages={pages} basePath="/words" itemLabel="words" />
         </Card>
 
         <p className="text-xs text-muted-foreground">

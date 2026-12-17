@@ -4,6 +4,7 @@ import { LiveRefresh } from '@/components/LiveRefresh';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
+import { Pagination } from '@/components/Pagination';
 import {
   Table,
   TableBody,
@@ -13,14 +14,14 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { formatDateTime } from '@/lib/format';
+import { LIST_PAGE_SIZE } from '@/lib/list-page-size';
+import { pageWindow, parsePage } from '@/lib/pagination';
 import { getSupabaseConfig, requireUser } from '@/lib/supabase';
 import { cn } from '@/lib/utils';
 import { AGENT_NAMES } from '../team/TeamPanel';
 import { PauseSwitch } from './PauseSwitch';
 
 export const dynamic = 'force-dynamic';
-
-const ACTIVITY_PAGE_SIZE = 50;
 
 type AgentActionRow = {
   id: number;
@@ -31,18 +32,50 @@ type AgentActionRow = {
   created_at: string;
 };
 
-export default async function ActivityPage() {
+export default async function ActivityPage({
+  searchParams,
+}: {
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
+}) {
   const { supabase, user } = await requireUser();
+  const requestedPage = parsePage(await searchParams);
 
-  const [settingsRes, actionsRes] = await Promise.all([
+  const [settingsRes, countRes] = await Promise.all([
     supabase.from('team_settings').select('agents_paused').limit(1),
+    supabase.from('agent_actions').select('id', { count: 'exact', head: true }),
+  ]);
+  const fetchActions = (page = 1) =>
     supabase
       .from('agent_actions')
       .select('id, agent, action, reason, result, created_at')
       .order('created_at', { ascending: false })
       .order('id', { ascending: false })
-      .limit(ACTIVITY_PAGE_SIZE),
-  ]);
+      .range((page - 1) * LIST_PAGE_SIZE, page * LIST_PAGE_SIZE - 1);
+  let pages = pageWindow(requestedPage, countRes.count ?? 0, LIST_PAGE_SIZE);
+  let actionsRes = countRes.error
+    ? {
+        data: null,
+        error: {
+          ...countRes.error,
+          message: countRes.error.message || 'Could not load the activity list. Reload the page to try again.',
+        },
+      }
+    : await fetchActions(pages.page);
+  if (actionsRes.error?.code === 'PGRST103') {
+    const recountRes = await supabase
+      .from('agent_actions')
+      .select('id', { count: 'exact', head: true });
+    pages = pageWindow(requestedPage, recountRes.count ?? 0, LIST_PAGE_SIZE);
+    actionsRes = recountRes.error
+      ? {
+        data: null,
+        error: {
+          ...recountRes.error,
+          message: recountRes.error.message || 'Could not load the activity list. Reload the page to try again.',
+        },
+      }
+      : await fetchActions(pages.page);
+  }
 
   const settingsRow = (settingsRes.data as Array<{ agents_paused?: boolean }> | null)?.[0];
   const settingsOk = !settingsRes.error && settingsRow != null;
@@ -148,6 +181,7 @@ export default async function ActivityPage() {
               </TableBody>
             </Table>
           )}
+          <Pagination pages={pages} basePath="/activity" itemLabel="actions" />
         </Card>
       )}
     </AppShell>

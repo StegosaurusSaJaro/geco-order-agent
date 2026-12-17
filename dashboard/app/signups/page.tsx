@@ -4,6 +4,7 @@ import { LiveRefresh } from '@/components/LiveRefresh';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
+import { Pagination } from '@/components/Pagination';
 import {
   Table,
   TableBody,
@@ -13,7 +14,9 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { formatDateTime, one, statusLabel } from '@/lib/format';
+import { LIST_PAGE_SIZE } from '@/lib/list-page-size';
 import { formatWaitingAge } from '@/lib/orders';
+import { pageWindow, parsePage, slicePage } from '@/lib/pagination';
 import { getSupabaseConfig, requireUser } from '@/lib/supabase';
 import { cn } from '@/lib/utils';
 import { SignupActions, SignupOutcome, type TierOption } from './SignupActions';
@@ -93,8 +96,13 @@ function outcomeLabel(status: string): string {
   return statusLabel(status);
 }
 
-export default async function SignupsPage() {
+export default async function SignupsPage({
+  searchParams,
+}: {
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
+}) {
   const { supabase, user } = await requireUser();
+  const requestedPage = parsePage(await searchParams);
   const nowMs = Date.now();
 
   const [pendingRes, recentRes, tiersRes] = await Promise.all([
@@ -125,6 +133,7 @@ export default async function SignupsPage() {
   const pendingSignups = (pendingRes.data ?? []) as unknown as PendingSignupRow[];
   const recentDecisions = (recentRes.data ?? []) as unknown as DecidedSignupRow[];
   const tiers = (tiersRes.data ?? []) as unknown as TierOption[];
+  const pages = pageWindow(requestedPage, pendingSignups.length, LIST_PAGE_SIZE);
 
   return (
     <>
@@ -177,7 +186,7 @@ export default async function SignupsPage() {
             </div>
           ) : (
             <ul className="divide-y divide-border">
-              {pendingSignups.map((row) => {
+              {slicePage(pendingSignups, pages).map((row) => {
                 const businessName = row.business_name?.trim() || 'Unnamed business';
                 const telegram = telegramIdentity(row);
                 const submittedTime = formatDateTime(row.submitted_at);
@@ -246,6 +255,7 @@ export default async function SignupsPage() {
               })}
             </ul>
           )}
+          <Pagination pages={pages} basePath="/signups" itemLabel="sign-ups" />
         </Card>
 
         <Card className="py-0 gap-0 overflow-hidden">

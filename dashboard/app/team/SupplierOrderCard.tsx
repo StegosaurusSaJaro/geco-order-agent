@@ -42,7 +42,7 @@ function buildInitialReceived(lines: SupplierOrderLineView[]): Record<string, st
   );
 }
 
-export function SupplierOrderCard({ order }: { order: SupplierOrderView }) {
+export function SupplierOrderCard({ order, isLate = false }: { order: SupplierOrderView; isLate?: boolean }) {
   const router = useRouter();
   const [packsBySku, setPacksBySku] = useState<Record<string, number>>(() => buildInitialPacks(order.lines));
   const [counting, setCounting] = useState(false);
@@ -230,7 +230,11 @@ export function SupplierOrderCard({ order }: { order: SupplierOrderView }) {
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-baseline gap-2">
               <strong className="text-sm tabular-nums">{totalLabel}</strong>
-              <span className="text-xs font-medium text-[var(--dot-green)]">On the way</span>
+              {isLate ? (
+                <span className="text-xs font-medium text-muted-foreground">Late</span>
+              ) : (
+                <span className="text-xs font-medium text-[var(--dot-green)]">On the way</span>
+              )}
               <span className="text-xs text-muted-foreground">No real supplier is contacted</span>
             </div>
             <Button type="button" variant="outline" size="sm" disabled={pending} onClick={() => { setError(null); setReceivedBySku(buildInitialReceived(order.lines)); setCounting(true); }}>
