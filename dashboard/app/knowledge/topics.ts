@@ -33,3 +33,11 @@ export const TOPIC_COLORS: Record<KnowledgeTopic, string> = {
 export function normalizeTopic(topic: string): KnowledgeTopic {
   return (TOPICS as readonly string[]).includes(topic) ? (topic as KnowledgeTopic) : 'general';
 }
+
+export type ProductFactKey = 'gluten_free' | 'contains_nuts' | 'halal';
+
+export const FACT_LABELS: Record<ProductFactKey, string> = {
+  gluten_free: 'Gluten-free',
+  contains_nuts: 'Contains nuts',
+  halal: 'Halal',
+};
