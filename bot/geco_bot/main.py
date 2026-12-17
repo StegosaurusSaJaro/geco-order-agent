@@ -172,6 +172,7 @@ class OrderBot:
         last_name: str | None = None,
         username: str | None = None,
     ) -> Reply:
+        text = learning.without_nul(text)
         customer = self.db.customer_by_telegram_id(user_id)
         if customer is None:
             if chat_id < 0:
@@ -367,7 +368,7 @@ class OrderBot:
         if refused_edit:
             kept = []
         refused_note = orders.refused_text(refused, self.reader.catalog_by_sku)
-        po_number = learning.clean_text(reading.po_number) or None
+        po_number = learning.capped_po_number(reading.po_number)
         products = self.db.price_and_stock(customer.tier_id, [line["sku"] for line in kept], customer_id=customer.id)
         lines, unpriced, total = orders.price_lines(kept, products)
         dropped += unpriced
@@ -630,6 +631,7 @@ class OrderBot:
         file_bytes: bytes,
         telegram_message_id=None,
     ) -> Reply:
+        caption = learning.without_nul(caption)
         customer = self.db.customer_by_telegram_id(user_id)
         if customer is None:
             return self.on_unknown_file(user_id, chat_id)
