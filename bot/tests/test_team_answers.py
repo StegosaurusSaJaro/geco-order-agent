@@ -3,8 +3,8 @@ from decimal import Decimal
 
 import pytest
 
-from conftest import scalar
-from geco_bot.team import agents, answers, calc, runner, store
+from conftest import REPO, scalar
+from geco_bot.team import agents, answers, calc, context, runner, snapshot, store
 from test_team_sql import staff_call
 from test_team_store import AS_OF, _seed_prototype
 
@@ -210,3 +210,158 @@ def test_offer_recipients_skips_unreachable_buyers(db):
     assert "Corner Cafe" in reply
     for unreachable_name in ("Sunrise Bakery", "Tea House", "Night Diner"):
         assert unreachable_name not in reply
+
+
+def _scripted_model(monkeypatch, decisions):
+    prompts = []
+    queue = list(decisions)
+
+    def fake_invoke(agent_name, model, instruction, prompt, schema):
+        prompts.append(prompt)
+        return queue.pop(0)
+
+    monkeypatch.setattr(agents, "invoke_llm", fake_invoke)
+    return prompts
+
+
+def _ask(db, text):
+    goal_id = staff_call(db, "select create_goal('question', %s)", text)
+    return runner.handle_goal(db, goal_id, AS_OF)
+
+
+def _reply(text, links=None):
+    return context.ChatDecision(answer="reply", reply=text, links=links or [])
+
+
+GOOD_REPLY = "Oat Milk has stock 60 and a minimum of 20."
+
+
+def test_good_reply_is_shown_with_snapshot_in_prompt(db, monkeypatch):
+    _seed_prototype(db)
+    prompts = _scripted_model(monkeypatch, [_reply(GOOD_REPLY, ["/inventory"])])
+
+    result = _ask(db, "how much oat milk do we have?")
+
+    assert result["reply"] == GOOD_REPLY
+    assert "Advice only" not in result["reply"]
+    assert result["reply_view"]["links"] == [{"label": "Inventory", "href": "/inventory"}]
+    assert snapshot.build_snapshot(db, AS_OF).text in prompts[0]
+    assert len(prompts) == 1
+
+
+def test_reply_with_number_not_in_snapshot_is_retried_with_reason(db, monkeypatch):
+    _seed_prototype(db)
+    prompts = _scripted_model(monkeypatch, [_reply("Oat Milk has stock 7777."), _reply(GOOD_REPLY)])
+
+    result = _ask(db, "how much oat milk do we have?")
+
+    assert result["reply"] == GOOD_REPLY
+    assert len(prompts) == answers.MAX_REPLY_RETRIES + 1
+    assert "Previous check failed" in prompts[1]
+    assert "7777" in prompts[1]
+
+
+def test_second_failure_gets_the_honest_line(db, monkeypatch):
+    _seed_prototype(db)
+    prompts = _scripted_model(monkeypatch, [_reply("Oat Milk has stock 7777."), _reply("Oat Milk has stock 8888.")])
+
+    result = _ask(db, "how much oat milk do we have?")
+
+    assert result["reply"] == answers.HONEST_REPLY
+    assert "7777" not in result["reply"] and "8888" not in result["reply"]
+    assert result["reply_view"]["key"] == "could_not_answer"
+    assert result["reply_view"]["links"] == []
+    assert len(prompts) == answers.MAX_REPLY_RETRIES + 1
+
+
+@pytest.mark.parametrize(
+    "bad_reply, named",
+    [
+        ("We also sell Coconut Milk with stock 60.", "Coconut"),
+        ("The top Account is Maple Diner with 60 units.", "Maple"),
+        ("Stock for DRY-XYZ-9L is 60.", "DRY-XYZ-9L"),
+    ],
+)
+def test_reply_naming_unknown_product_or_account_is_refused(db, monkeypatch, bad_reply, named):
+    _seed_prototype(db)
+    prompts = _scripted_model(monkeypatch, [_reply(bad_reply), _reply(bad_reply)])
+
+    result = _ask(db, "who is our top account?")
+
+    assert result["reply"] == answers.HONEST_REPLY
+    assert named in prompts[1]
+
+
+def test_reply_naming_known_account_and_product_passes(db):
+    _seed_prototype(db)
+    snap = snapshot.build_snapshot(db, AS_OF)
+
+    assert answers.check_reply("Corner Cafe orders Whipping Cream and Butter. Oat Milk is DRY-OAT-1L.", snap) is None
+
+
+def test_thousands_separator_cannot_hide_a_number(db):
+    _seed_prototype(db)
+    snap = snapshot.build_snapshot(db, AS_OF)
+
+    assert answers.check_reply("Oat Milk sold 6,000 units.", snap) is not None
+
+
+def test_four_page_links_keep_three_and_unknown_route_is_dropped(db, monkeypatch):
+    _seed_prototype(db)
+    links = ["/nope", "/inventory", "/orders", "/offers", "/reports"]
+    _scripted_model(monkeypatch, [_reply(GOOD_REPLY, links)])
+
+    result = _ask(db, "where do I see this?")
+
+    assert [item["href"] for item in result["reply_view"]["links"]] == ["/inventory", "/orders", "/offers"]
+    assert len(result["reply_view"]["links"]) == answers.MAX_PAGE_LINKS
+
+
+def test_every_page_link_route_exists_in_the_dashboard():
+    app = REPO / "dashboard/app"
+    for href in answers.PAGE_LINKS:
+        assert (app / href.lstrip("/") / "page.tsx").is_file(), href
+
+
+def test_event_question_is_answered_from_snapshot_events(db, monkeypatch):
+    _seed_prototype(db)
+
+    def fake_invoke(agent_name, model, instruction, prompt, schema):
+        assert "Christmas | dates 2026-12-25 to 2026-12-26" in prompt
+        return _reply("Christmas runs from 2026-12-25 to 2026-12-26. Whipping Cream and Butter are affected.")
+
+    monkeypatch.setattr(agents, "invoke_llm", fake_invoke)
+
+    result = _ask(db, "any upcoming holidays we need to prepare for?")
+
+    assert "Christmas" in result["reply"]
+    assert result["reply_view"]["advice_only"] is True
+
+
+def test_change_request_gets_an_answer_and_changes_nothing(db, monkeypatch):
+    _seed_prototype(db)
+    _scripted_model(
+        monkeypatch,
+        [_reply("I cannot change that from chat. The minimum for Oat Milk is 20 now.", ["/inventory"])],
+    )
+    before = scalar(db, "select min_stock from products where sku = 'DRY-OAT-1L'")
+    jobs_before = scalar(db, "select count(*) from jobs")
+
+    result = _ask(db, "set oat milk minimum to 10")
+
+    assert "20" in result["reply"]
+    assert result["reply_view"]["links"] == [{"label": "Inventory", "href": "/inventory"}]
+    assert scalar(db, "select min_stock from products where sku = 'DRY-OAT-1L'") == before
+    assert scalar(db, "select count(*) from jobs") == jobs_before
+    assert scalar(db, "select count(*) from supplier_orders") == 0
+
+
+def test_reply_does_not_start_with_advice_only_text():
+    for reply in (
+        answers.point_to_button("Approve")[0],
+        answers.ask_what_meant()[0],
+        answers.cannot_help()[0],
+        answers.ai_failure_reply()[0],
+        answers.answer_prepare({"items": []})[0],
+    ):
+        assert "Advice only" not in reply

@@ -5,7 +5,7 @@ from typing import Literal, NotRequired, TypedDict
 from zoneinfo import ZoneInfo
 
 from geco_bot.db import Database
-from geco_bot.team import agents, answers, calc, context, store
+from geco_bot.team import agents, answers, calc, context, snapshot, store
 
 log = logging.getLogger(__name__)
 
@@ -120,6 +120,27 @@ def _apply_operations_items(output: agents.OperationsOutput, fixed_plan: ReplyVi
     return ReplyView(advice_only=True, items=selected_items, missed_work=fixed_plan["missed_work"], refused_items=[])
 
 
+def _answer_from_snapshot(
+    db: Database,
+    goal: dict,
+    as_of: date,
+    snap: snapshot.Snapshot,
+    decision: context.ChatDecision,
+) -> tuple[str, dict]:
+    current = decision
+    for attempt in range(answers.MAX_REPLY_RETRIES + 1):
+        problem = answers.check_reply(current.reply, snap) if current.answer == "reply" else "Answer with answer set to reply"
+        if problem is None and current.reply is not None:
+            return answers.answer_from_snapshot(current.reply, current.links)
+        if attempt == answers.MAX_REPLY_RETRIES:
+            break
+        try:
+            current = context.decide_chat(db, goal, as_of, failure_reason=problem, snapshot_text=snap.text)
+        except Exception:
+            break
+    return answers.could_not_answer()
+
+
 def handle_goal(db: Database, goal_id: int, as_of: date | None = None) -> dict:
     effective_date = _default_as_of(as_of)
     goal = store.load_goal(db, goal_id)
@@ -141,7 +162,8 @@ def handle_goal(db: Database, goal_id: int, as_of: date | None = None) -> dict:
                 reply, reply_view = answers.answer_question(db, key, effective_date, inputs=inputs)
         else:
             try:
-                decision = context.decide_chat(db, goal, effective_date)
+                snap = snapshot.build_snapshot(db, effective_date)
+                decision = context.decide_chat(db, goal, effective_date, snapshot_text=snap.text)
             except Exception:
                 reply, reply_view = answers.ai_failure_reply()
             else:
@@ -163,6 +185,8 @@ def handle_goal(db: Database, goal_id: int, as_of: date | None = None) -> dict:
                     else:
                         plan_view = _apply_operations_items(output, fixed_plan)
                     reply, reply_view = answers.answer_prepare(plan_view, fixed_omitted)
+                elif decision.answer == "reply":
+                    reply, reply_view = _answer_from_snapshot(db, goal, effective_date, snap, decision)
                 elif decision.answer == "why_amount":
                     reply, reply_view = answers.answer_question(db, "why_amount", effective_date, inputs=inputs, sku=decision.sku, staff_text=goal.get("staff_text") or "")
                 elif decision.answer in ("running_low", "gone_quiet", "offer_recipients", "saved_offers", "progress"):

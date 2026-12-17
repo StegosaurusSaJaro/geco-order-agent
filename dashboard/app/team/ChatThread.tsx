@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/button';
 import { formatDateTime } from '@/lib/format';
 import { PauseSwitch } from '../activity/PauseSwitch';
 import { PlanCard, type ReplyView } from './PlanCard';
+import { PageLinks, type PageLink } from './PageLinks';
 import { JobList, type JobRow } from './JobList';
 import { SupplierOrderCard, type SupplierOrderView } from './SupplierOrderCard';
 
@@ -18,7 +19,7 @@ export type GoalRow = {
   suggested_question: string | null;
   picked_items: string[] | null;
   reply: string | null;
-  reply_view: ReplyView | null;
+  reply_view: (ReplyView & { links?: PageLink[] }) | null;
   goal_id: number | null;
   created_at: string;
   picked_up_at: string | null;
@@ -198,6 +199,7 @@ export function ChatThread({
                     alreadyStarted={isPlanStarted(goals, index)}
                   />
                 )}
+                <PageLinks links={goal.reply_view?.links} />
                 <JobList jobs={jobs} />
                 {orders.map((order) => (
                   <SupplierOrderCard key={order.id} order={order} />
