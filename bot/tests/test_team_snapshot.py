@@ -355,7 +355,7 @@ def test_tier_prices_and_unit_per_product(db):
     assert " | Café price 10.5 | Restaurant Group price 20.25 | Hotel Chain price 30 | " in first
     second = _product_line(snap, SECOND_SKU)
     assert " | Café price 7.75 | " in second
-    assert " | Hotel Chain price none | " in second
+    assert " | Hotel Chain price not recorded | " in second
 
 
 def test_stock_minimum_cost_and_inactive_flag(db):
@@ -418,7 +418,7 @@ def test_account_line_figures(db):
         "Crestview Grand Hotels | tier Hotel Chain | Telegram linked yes | last order 2026-06-01 | 90 day total 0 | top products 90 days none | follow-ups on"
     )
     assert _line_for(lines, "Kapé Corner |") == (
-        "Kapé Corner | tier Café | Telegram linked no | last order none | 90 day total 0 | top products 90 days none | follow-ups on"
+        "Kapé Corner | tier Café | Telegram linked no | last order not recorded | 90 day total 0 | top products 90 days none | follow-ups on"
     )
 
 

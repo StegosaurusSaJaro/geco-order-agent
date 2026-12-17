@@ -126,10 +126,14 @@ def _answer_from_snapshot(
     as_of: date,
     snap: snapshot.Snapshot,
     decision: context.ChatDecision,
-) -> tuple[str, dict]:
+    inputs: store.TeamInputs,
+) -> tuple[str, dict] | context.ChatDecision:
+    plan = answers.plan_figures(inputs, as_of)
     current = decision
     for attempt in range(answers.MAX_REPLY_RETRIES + 1):
-        problem = answers.check_reply(current.reply, snap) if current.answer == "reply" else "Answer with answer set to reply"
+        if current.answer != "reply":
+            return current
+        problem = answers.check_reply(current.reply, snap, plan)
         if problem is None and current.reply is not None:
             return answers.answer_from_snapshot(current.reply, current.links)
         if attempt == answers.MAX_REPLY_RETRIES:
@@ -167,7 +171,16 @@ def handle_goal(db: Database, goal_id: int, as_of: date | None = None) -> dict:
             except Exception:
                 reply, reply_view = answers.ai_failure_reply()
             else:
-                if decision.answer == "prepare":
+                if decision.answer == "reply":
+                    settled = _answer_from_snapshot(db, goal, effective_date, snap, decision, inputs)
+                    if isinstance(settled, context.ChatDecision):
+                        decision = settled
+                    else:
+                        reply, reply_view = settled
+                        decision = None
+                if decision is None:
+                    pass
+                elif decision.answer == "prepare":
                     fixed_plan, fixed_omitted = _build_plan(inputs, effective_date)
                     output = agents.OperationsOutput(items=decision.items)
                     reason = _validate_operations_output(output, fixed_plan)
@@ -185,8 +198,6 @@ def handle_goal(db: Database, goal_id: int, as_of: date | None = None) -> dict:
                     else:
                         plan_view = _apply_operations_items(output, fixed_plan)
                     reply, reply_view = answers.answer_prepare(plan_view, fixed_omitted)
-                elif decision.answer == "reply":
-                    reply, reply_view = _answer_from_snapshot(db, goal, effective_date, snap, decision)
                 elif decision.answer == "why_amount":
                     reply, reply_view = answers.answer_question(db, "why_amount", effective_date, inputs=inputs, sku=decision.sku, staff_text=goal.get("staff_text") or "")
                 elif decision.answer in ("running_low", "gone_quiet", "offer_recipients", "saved_offers", "progress"):

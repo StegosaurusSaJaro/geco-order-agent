@@ -1,10 +1,12 @@
 from collections import Counter
+from dataclasses import dataclass
 from datetime import date, datetime
+from decimal import Decimal
 import re
 
 from geco_bot.db import Database
 from geco_bot.team import calc, store
-from geco_bot.team.snapshot import Snapshot, extract_numbers
+from geco_bot.team.snapshot import Snapshot, extract_numbers, normalize_number
 
 SUGGESTED_QUESTIONS = {
     "running_low": "What is running low?",
@@ -39,17 +41,43 @@ PAGE_LINKS = {
 
 SKU_PATTERN = re.compile(r"\b[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+\b")
 THOUSANDS_PATTERN = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
-CAPITALISED_WORD_PATTERN = re.compile(r"(?<![A-Za-z0-9'])[A-Z][A-Za-z]*(?:[-'][A-Za-z]+)*")
+COMMA_DECIMAL_PATTERN = re.compile(r"(?<=\d),(?=\d{1,2}(?!\d))")
+CAPITALISED_WORD_PATTERN = re.compile(r"(?<![\w'])[^\W\d_]+(?:['-][^\W\d_]+)*")
 SENTENCE_START_PATTERN = re.compile(r"(?:^|[.!?:\n]\s*|[-*]\s+)$")
-WORD_PATTERN = re.compile(r"[a-z]+")
+SENTENCE_SPLIT_PATTERN = re.compile(r"(?<=[.!?;])\s+|\n")
+WORD_PATTERN = re.compile(r"[^\W\d_]+")
 WORD_PART_SPLIT_PATTERN = re.compile(r"[-']")
+NUMBER_TOKEN_PATTERN = re.compile(r"\d+(?:\.\d+)?|[^\W\d_]+")
+SECTION_HEADING_PATTERN = re.compile(r"^## (.+)$")
+TIER_PRICE_PATTERN = re.compile(r"(.+) price (?:not recorded|\S+)")
+FIELD_SEPARATOR = " | "
 CONTRACTION_PARTS = frozenset({"s", "m", "re", "ll", "d", "t", "ve"})
+SENTENCE_OPENERS = frozenset("the we you it there our your this that yes no sorry sure".split())
 ALLOWED_CAPITALISED_WORDS = frozenset(
     "i january february march april may june july august september october november december "
     "monday tuesday wednesday thursday friday saturday sunday "
     "staff account accounts event events page link links offer offers buyer buyers operations assistant "
     "telegram geco php manila philippines do all approve reject".split()
 )
+NUMBER_UNITS = {
+    word: value
+    for value, word in enumerate(
+        "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen "
+        "sixteen seventeen eighteen nineteen".split()
+    )
+}
+NUMBER_TENS = {
+    word: value * 10
+    for value, word in enumerate("twenty thirty forty fifty sixty seventy eighty ninety".split(), start=2)
+}
+NUMBER_HUNDRED = "hundred"
+NUMBER_SCALES = {"thousand": 1000, "million": 1000000}
+NUMBER_WORDS = frozenset(NUMBER_UNITS) | frozenset(NUMBER_TENS) | {NUMBER_HUNDRED} | frozenset(NUMBER_SCALES)
+LONE_ONE_PREVIOUS_WORDS = frozenset("the this that no any each every which another".split())
+LONE_ONE_NEXT_WORDS = frozenset("of that which who".split())
+MISSING_VALUE_WORDS = ("cost", "costs", "price", "prices", "stock", "minimum", "sold", "total")
+MISSING_VALUE_PATTERN = re.compile(r"\b(" + "|".join(MISSING_VALUE_WORDS) + r")\s*(?:[.,;:!?)]|$)", re.IGNORECASE | re.MULTILINE)
+MISSING_VALUE_SAFE_PREVIOUS_WORDS = {"stock": frozenset({"of", "in", "on"}), "total": frozenset({"in"})}
 HONEST_REPLY = "I could not answer that from what I have in front of me. Try asking it another way."
 
 _WHICH_PRODUCT_REPLY = (
@@ -383,34 +411,337 @@ def clean_page_links(links: list[str]) -> list[dict[str, str]]:
     return kept
 
 
+@dataclass(frozen=True, eq=False)
+class PlanFigures:
+    all_numbers: frozenset[str]
+    by_name: dict[str, frozenset[str]]
+
+
+NO_PLAN_FIGURES = PlanFigures(frozenset(), {})
+
+
+def plan_figures(inputs: store.TeamInputs, as_of: date) -> PlanFigures:
+    orders = calc.order_suggestions(inputs.products, inputs.events, as_of)
+    follow_ups = store.eligible_follow_ups(inputs, as_of, require_deliverable=True)
+    missed = calc.missed_work(orders, follow_ups, inputs.drafted_skus, inputs.sent_customer_ids)
+    by_name: dict[str, frozenset[str]] = {}
+    shown = [
+        (
+            (order.sku, order.name),
+            f"{order.sku} {order.name} {order.packs} {order.quantity} {order.stock_qty} "
+            f"{order.on_the_way_qty} {order.expected_sales} {order.min_stock}",
+        )
+        for order in orders
+    ] + [
+        (
+            (follow_up.name,),
+            f"{follow_up.sku or ''} {follow_up.offer_id if follow_up.offer_id is not None else ''} "
+            f"{follow_up.discount_pct if follow_up.offer_id is not None else ''}",
+        )
+        for follow_up in follow_ups
+    ]
+    for names, text in shown[:MAX_PLAN_ITEMS]:
+        numbers = extract_numbers(text)
+        for name in names:
+            key = name.strip().lower()
+            by_name[key] = by_name.get(key, frozenset()) | numbers
+    all_numbers = frozenset().union(*by_name.values(), *(extract_numbers(item.reason) for item in missed))
+    return PlanFigures(all_numbers=all_numbers, by_name=by_name)
+
+
+@dataclass(frozen=True, eq=False)
+class _Entity:
+    kind: str
+    terms: tuple[str, ...]
+    numbers: frozenset[str]
+
+
+@dataclass(frozen=True, eq=False)
+class _Catalog:
+    phrases: frozenset[tuple[str, ...]]
+    max_phrase_length: int
+    entities: list[_Entity]
+    name_pattern: re.Pattern | None
+
+
+def _name_tokens(text: str) -> tuple[str, ...]:
+    tokens: list[str] = []
+    for word in CAPITALISED_WORD_PATTERN.findall(text):
+        parts = WORD_PART_SPLIT_PATTERN.split(word.lower())
+        if "'" in word:
+            parts = [part for part in parts if part not in CONTRACTION_PARTS]
+        tokens.extend(parts)
+    return tuple(tokens)
+
+
+def _term_pattern(term: str) -> re.Pattern:
+    return re.compile(rf"(?<!\w){re.escape(term)}(?!\w)")
+
+
+def _snapshot_sections(text: str) -> dict[str, list[str]]:
+    sections: dict[str, list[str]] = {}
+    current: list[str] | None = None
+    for line in text.split("\n"):
+        heading = SECTION_HEADING_PATTERN.match(line)
+        if heading:
+            current = sections.setdefault(heading.group(1), [])
+        elif current is not None and line and line != "none" and not line.startswith("Cut to fit:"):
+            current.append(line)
+    return sections
+
+
+def _build_catalog(snapshot: Snapshot) -> _Catalog:
+    sections = _snapshot_sections(snapshot.text)
+    phrase_texts: set[str] = set(sections) | set(PAGE_LINKS.values())
+    entity_terms: list[tuple[str, tuple[str, ...], list[str]]] = []
+    offer_like_lines = [*sections.get("Offers", []), *sections.get("Supplier orders", [])]
+    for line in sections.get("Products", []):
+        fields = line.split(FIELD_SEPARATOR)
+        sku = fields[0].removeprefix("SKU ").strip().lower()
+        name = fields[1].strip().lower() if len(fields) > 1 else ""
+        terms = tuple(term for term in (sku, name) if term)
+        if name:
+            phrase_texts.add(name)
+        for field in fields[2:]:
+            tier = TIER_PRICE_PATTERN.fullmatch(field)
+            if tier:
+                phrase_texts.add(tier.group(1))
+        patterns = [_term_pattern(term) for term in terms]
+        lines = [line] + [other for other in offer_like_lines if any(p.search(other.lower()) for p in patterns)]
+        entity_terms.append(("product", terms, lines))
+    recent = sections.get("Recent orders", [])
+    for line in sections.get("Accounts", []):
+        name = line.split(FIELD_SEPARATOR)[0].strip().lower()
+        if not name:
+            continue
+        phrase_texts.add(name)
+        lines = [line] + [other for other in recent if other.split(FIELD_SEPARATOR)[0].strip().lower() == name]
+        entity_terms.append(("account", (name,), lines))
+    for line in sections.get("Events", []):
+        name = line.split(FIELD_SEPARATOR)[0].strip().lower()
+        if name:
+            phrase_texts.add(name)
+            entity_terms.append(("event", (name,), [line]))
+    for line in sections.get("Supplier orders", []):
+        first = line.split(FIELD_SEPARATOR)[0]
+        phrase_texts.add(first.removeprefix("supplier ").strip().lower())
+    merged: dict[tuple[str, tuple[str, ...]], set[str]] = {}
+    for kind, terms, lines in entity_terms:
+        merged.setdefault((kind, terms), set()).update(lines)
+    entities = [
+        _Entity(kind=kind, terms=terms, numbers=frozenset().union(*(extract_numbers(line) for line in lines)))
+        for (kind, terms), lines in merged.items()
+    ]
+    phrases = frozenset(tokens for tokens in (_name_tokens(text) for text in phrase_texts) if tokens)
+    name_texts = sorted({term for _, terms, _ in entity_terms for term in terms} | phrase_texts, key=len, reverse=True)
+    name_pattern = re.compile("|".join(rf"(?<!\w){re.escape(text)}(?!\w)" for text in name_texts if text)) if any(name_texts) else None
+    return _Catalog(
+        phrases=phrases,
+        max_phrase_length=max((len(tokens) for tokens in phrases), default=1),
+        entities=entities,
+        name_pattern=name_pattern,
+    )
+
+
+def _clean_number_text(text: str) -> str:
+    return COMMA_DECIMAL_PATTERN.sub(".", THOUSANDS_PATTERN.sub("", text))
+
+
+def _number_run_value(tokens: list[str]) -> Decimal:
+    total = Decimal(0)
+    current = Decimal(0)
+    for token in tokens:
+        if token[0].isdigit():
+            current += Decimal(token)
+        elif token in NUMBER_UNITS:
+            current += NUMBER_UNITS[token]
+        elif token in NUMBER_TENS:
+            current += NUMBER_TENS[token]
+        elif token == NUMBER_HUNDRED:
+            current = (current or Decimal(1)) * 100
+        elif token in NUMBER_SCALES:
+            total += (current or Decimal(1)) * NUMBER_SCALES[token]
+            current = Decimal(0)
+    return total + current
+
+
+def _number_kind(token: str) -> str | None:
+    if token[0].isdigit():
+        return "digit"
+    if token in NUMBER_TENS:
+        return "tens"
+    if token == NUMBER_HUNDRED:
+        return "hundred"
+    if token in NUMBER_SCALES:
+        return "scale"
+    if token in NUMBER_UNITS:
+        return "unit"
+    return None
+
+
+JOINS_AFTER = {
+    "digit": frozenset({"hundred", "scale"}),
+    "unit": frozenset({"hundred", "scale"}),
+    "tens": frozenset({"unit", "scale"}),
+    "hundred": frozenset({"unit", "tens", "scale"}),
+    "scale": frozenset({"unit", "tens", "hundred"}),
+}
+JOINS_WITH_AND_AFTER = frozenset({"hundred", "scale"})
+GLUE_PATTERN = re.compile(r"[\s-]+")
+AND_PATTERN = re.compile(r"\s+and\s+")
+
+
+def _number_word_values(text: str) -> frozenset[str]:
+    lowered = text.lower()
+    matches = list(NUMBER_TOKEN_PATTERN.finditer(lowered))
+    runs: list[list[int]] = []
+    previous_index = -1
+    for index, match in enumerate(matches):
+        kind = _number_kind(match.group(0))
+        if kind is None:
+            previous_index = -1
+            continue
+        if previous_index >= 0 and runs:
+            previous = matches[previous_index]
+            previous_kind = _number_kind(previous.group(0))
+            gap = lowered[previous.end() : match.start()]
+            joins = kind in JOINS_AFTER.get(previous_kind, frozenset()) and (
+                GLUE_PATTERN.fullmatch(gap) is not None
+                or (AND_PATTERN.fullmatch(gap) is not None and previous_kind in JOINS_WITH_AND_AFTER)
+            )
+            if joins:
+                runs[-1].append(index)
+                previous_index = index
+                continue
+        runs.append([index])
+        previous_index = index
+    values: set[str] = set()
+    for run in runs:
+        tokens = [matches[i].group(0) for i in run]
+        if all(token[0].isdigit() for token in tokens):
+            continue
+        if tokens == ["one"]:
+            before = matches[run[0] - 1].group(0) if run[0] > 0 else ""
+            after = matches[run[0] + 1].group(0) if run[0] + 1 < len(matches) else ""
+            if before in LONE_ONE_PREVIOUS_WORDS or after in LONE_ONE_NEXT_WORDS:
+                continue
+        values.add(normalize_number(str(_number_run_value(tokens))))
+    return frozenset(values)
+
+
+def reply_numbers(text: str, catalog: _Catalog) -> frozenset[str]:
+    cleaned = _clean_number_text(text)
+    if catalog.name_pattern is not None:
+        words_text = catalog.name_pattern.sub(" ", cleaned.lower())
+    else:
+        words_text = cleaned
+    return extract_numbers(cleaned) | _number_word_values(words_text)
+
+
 def _allowed_words(snapshot: Snapshot) -> frozenset[str]:
     page_words = {word for label in PAGE_LINKS.values() for word in WORD_PATTERN.findall(label.lower())}
     return frozenset(WORD_PATTERN.findall(snapshot.text.lower())) | ALLOWED_CAPITALISED_WORDS | page_words
 
 
-def check_reply(reply: str | None, snapshot: Snapshot) -> str | None:
+def _run_is_known(tokens: tuple[str, ...], starts_sentence: bool, catalog: _Catalog, allowed: frozenset[str]) -> bool:
+    if len(tokens) == 1:
+        return tokens[0] in allowed or (starts_sentence and tokens[0] in SENTENCE_OPENERS)
+    reachable = [False] * (len(tokens) + 1)
+    reachable[0] = True
+    for start in range(len(tokens)):
+        if not reachable[start]:
+            continue
+        token = tokens[start]
+        if token in ALLOWED_CAPITALISED_WORDS or (start == 0 and starts_sentence and token in SENTENCE_OPENERS):
+            reachable[start + 1] = True
+        for length in range(2, min(catalog.max_phrase_length, len(tokens) - start) + 1):
+            if tokens[start : start + length] in catalog.phrases:
+                reachable[start + length] = True
+        if (token,) in catalog.phrases:
+            reachable[start + 1] = True
+    return reachable[len(tokens)]
+
+
+def _unknown_names(reply: str, catalog: _Catalog, allowed: frozenset[str]) -> list[str]:
+    masked = SKU_PATTERN.sub(lambda match: " " * len(match.group(0)), reply)
+    words = [match for match in CAPITALISED_WORD_PATTERN.finditer(masked) if match.group(0)[0].isupper()]
+    runs: list[list[re.Match]] = []
+    for match in words:
+        if runs and masked[runs[-1][-1].end() : match.start()] == " ":
+            runs[-1].append(match)
+        else:
+            runs.append([match])
+    unknown: list[str] = []
+    for run in runs:
+        starts_sentence = SENTENCE_START_PATTERN.search(masked[: run[0].start()]) is not None
+        tokens = _name_tokens(" ".join(match.group(0) for match in run))
+        if not tokens or _run_is_known(tokens, starts_sentence, catalog, allowed):
+            continue
+        phrase = " ".join(match.group(0) for match in run)
+        if phrase not in unknown:
+            unknown.append(phrase)
+    return unknown
+
+
+def _entities_in(sentence: str, catalog: _Catalog) -> list[_Entity]:
+    lowered = sentence.lower()
+    found: list[tuple[_Entity, list[tuple[int, int]]]] = []
+    for entity in catalog.entities:
+        spans = [m.span() for term in entity.terms for m in _term_pattern(term).finditer(lowered)]
+        if spans:
+            found.append((entity, spans))
+    kept: list[_Entity] = []
+    for index, (entity, spans) in enumerate(found):
+        others = [span for other, (_, other_spans) in enumerate(found) if other != index for span in other_spans]
+        if any(not any(os <= s and e <= oe and (s, e) != (os, oe) for os, oe in others) for s, e in spans):
+            kept.append(entity)
+    return kept
+
+
+def _entity_number_problems(reply: str, catalog: _Catalog, plan: PlanFigures, already_unknown: set[str]) -> list[str]:
+    problems: list[str] = []
+    for sentence in SENTENCE_SPLIT_PATTERN.split(reply):
+        entities = _entities_in(sentence, catalog)
+        if len(entities) != 1:
+            continue
+        entity = entities[0]
+        allowed = entity.numbers.union(*(plan.by_name.get(term, frozenset()) for term in entity.terms))
+        wrong = sorted(reply_numbers(sentence, catalog) - allowed - already_unknown)
+        if wrong:
+            problems.append(f"numbers that are not on the snapshot line for {entity.terms[-1]}: {', '.join(wrong[:MAX_REASON_ITEMS])}")
+    return problems
+
+
+def _missing_value_words(reply: str) -> list[str]:
+    missing: list[str] = []
+    for match in MISSING_VALUE_PATTERN.finditer(reply):
+        word = match.group(1).lower()
+        previous = reply[: match.start()].split()
+        if previous and previous[-1].lower() in MISSING_VALUE_SAFE_PREVIOUS_WORDS.get(word, frozenset()):
+            continue
+        if word not in missing:
+            missing.append(word)
+    return missing
+
+
+def check_reply(reply: str | None, snapshot: Snapshot, plan: PlanFigures = NO_PLAN_FIGURES) -> str | None:
     if reply is None or not reply.strip():
         return "The reply is empty"
+    catalog = _build_catalog(snapshot)
     problems: list[str] = []
-    unknown_numbers = sorted(extract_numbers(THOUSANDS_PATTERN.sub("", reply)) - snapshot.numbers)
+    unknown_numbers = sorted(reply_numbers(reply, catalog) - snapshot.numbers - plan.all_numbers)
     if unknown_numbers:
         problems.append(f"numbers that are not in the snapshot: {', '.join(unknown_numbers[:MAX_REASON_ITEMS])}")
+    problems.extend(_entity_number_problems(reply, catalog, plan, set(unknown_numbers)))
     unknown_skus = sorted({sku for sku in SKU_PATTERN.findall(reply) if sku not in snapshot.skus})
     if unknown_skus:
         problems.append(f"SKUs that are not in the snapshot: {', '.join(unknown_skus[:MAX_REASON_ITEMS])}")
-    allowed = _allowed_words(snapshot)
-    unknown_names: list[str] = []
-    for match in CAPITALISED_WORD_PATTERN.finditer(reply):
-        word = match.group(0)
-        if SENTENCE_START_PATTERN.search(reply[: match.start()]):
-            continue
-        parts = WORD_PART_SPLIT_PATTERN.split(word.lower())
-        if all(part in allowed or part in CONTRACTION_PARTS for part in parts) or SKU_PATTERN.fullmatch(word):
-            continue
-        if word not in unknown_names:
-            unknown_names.append(word)
+    unknown_names = _unknown_names(reply, catalog, _allowed_words(snapshot))
     if unknown_names:
         problems.append(f"product or Account names that are not in the snapshot: {', '.join(unknown_names[:MAX_REASON_ITEMS])}")
+    missing_values = _missing_value_words(reply)
+    if missing_values:
+        problems.append(f"a value left blank after: {', '.join(missing_values)}. If the snapshot says not recorded, say no value is recorded")
     if not problems:
         return None
     return "The reply names " + "; ".join(problems) + ". Use only what the snapshot holds."

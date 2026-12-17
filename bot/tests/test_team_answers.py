@@ -365,3 +365,79 @@ def test_reply_does_not_start_with_advice_only_text():
         answers.answer_prepare({"items": []})[0],
     ):
         assert "Advice only" not in reply
+
+
+@pytest.mark.parametrize(
+    "bad_reply",
+    [
+        "Oat Milk stock is seven thousand units.",
+        "Oat Milk stock is 2 thousand units.",
+        "Oat Milk costs about forty pesos a carton.",
+        "Oat Milk stock is one hundred and five units.",
+        "Maple Diner is our top Account with 60 units.",
+        "Our top Account is Corner Bakery with 60 units.",
+        "Oat Milk costs 5 for the Café tier.",
+        "Christmas runs from 2026-12-31 to 2026-12-31.",
+        "Oat Milk costs 28,5 for the Café tier and 60,5 units are in stock.",
+        "Arabica Beans cost .",
+        "Oat Milk minimum, stock 60.",
+    ],
+)
+def test_check_refuses_made_up_or_misplaced_values(db, bad_reply):
+    _seed_prototype(db)
+    snap = snapshot.build_snapshot(db, AS_OF)
+
+    assert answers.check_reply(bad_reply, snap) is not None
+
+
+@pytest.mark.parametrize(
+    "good_reply",
+    [
+        "Oat Milk has stock 60 and a minimum of 20.",
+        "The stock of Oat Milk is sixty and the minimum is twenty.",
+        "Christmas runs from 2026-12-25 to 2026-12-26.",
+        "We have no cost recorded for Arabica Beans.",
+        "Corner Cafe orders Whipping Cream and Butter.",
+        "Account Corner Cafe buys Whipping Cream. Yes, Hotel Chain prices are shown on the Inventory page.",
+        "Oat Milk is out of stock.",
+        "Oat Milk is the one with stock 60.",
+    ],
+)
+def test_check_accepts_what_the_snapshot_holds(db, good_reply):
+    _seed_prototype(db)
+    snap = snapshot.build_snapshot(db, AS_OF)
+
+    assert answers.check_reply(good_reply, snap) is None
+
+
+def test_missing_value_is_written_as_not_recorded(db):
+    _seed_prototype(db)
+    db_text = snapshot.build_snapshot(db, AS_OF).text
+
+    assert "not recorded" in db_text
+    assert " none |" not in db_text.split("## Accounts")[0]
+
+
+def test_plan_figures_the_model_was_shown_are_allowed(db):
+    _seed_prototype(db)
+    snap = snapshot.build_snapshot(db, AS_OF)
+    inputs = store.load_team_inputs(db, AS_OF)
+    plan = answers.plan_figures(inputs, AS_OF)
+    reply = "Fresh Milk: expected sales 35, so order 2 packs."
+
+    assert answers.check_reply(reply, snap) is not None
+    assert answers.check_reply(reply, snap, plan) is None
+    assert answers.check_reply("Oat Milk: expected sales 35.", snap, plan) is not None
+
+
+def test_retry_that_switches_to_a_button_answer_is_kept(db, monkeypatch):
+    _seed_prototype(db)
+    _scripted_model(
+        monkeypatch,
+        [_reply("Approved order 999999."), context.ChatDecision(answer="point_to_button", button="Approve")],
+    )
+
+    result = _ask(db, "approve it")
+
+    assert result["reply_view"]["key"] == "point_to_button"
+    assert "Approve" in result["reply"]
