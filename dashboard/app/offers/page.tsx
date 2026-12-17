@@ -4,6 +4,7 @@ import { LiveRefresh } from '@/components/LiveRefresh';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
+import { Pagination } from '@/components/Pagination';
 import {
   Table,
   TableBody,
@@ -13,6 +14,8 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { one } from '@/lib/format';
+import { LIST_PAGE_SIZE } from '@/lib/list-page-size';
+import { pageWindow, parsePage, slicePage } from '@/lib/pagination';
 import { getSupabaseConfig, requireUser } from '@/lib/supabase';
 import { cn } from '@/lib/utils';
 import { OfferForm } from './OfferForm';
@@ -57,8 +60,13 @@ function formatOfferDates(offer: OfferRow): string {
   return `${start} to ${end}`;
 }
 
-export default async function OffersPage() {
+export default async function OffersPage({
+  searchParams,
+}: {
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
+}) {
   const { supabase, user } = await requireUser();
+  const requestedPage = parsePage(await searchParams);
   const now = new Date();
 
   const [productsRes, tiersRes, pricesRes, offersRes] = await Promise.all([
@@ -92,6 +100,7 @@ export default async function OffersPage() {
     unitPrice: Number(row.unit_price),
   }));
   const offers = (offersRes.data ?? []) as unknown as OfferRow[];
+  const pages = pageWindow(requestedPage, offers.length, LIST_PAGE_SIZE);
 
   return (
     <>
@@ -150,7 +159,7 @@ export default async function OffersPage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {offers.map((offer) => {
+                {slicePage(offers, pages).map((offer) => {
                   const isActive = new Date(offer.starts_at) <= now;
                   const dates = formatOfferDates(offer);
 
@@ -188,6 +197,7 @@ export default async function OffersPage() {
               </TableBody>
             </Table>
           )}
+          <Pagination pages={pages} basePath="/offers" itemLabel="offers" />
         </Card>
 
         <p className="text-xs text-muted-foreground">

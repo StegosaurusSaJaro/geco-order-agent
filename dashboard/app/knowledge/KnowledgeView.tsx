@@ -19,11 +19,15 @@ import {
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
+import { Pagination } from '@/components/Pagination';
 import { formatDateTime } from '@/lib/format';
+import { LIST_PAGE_SIZE } from '@/lib/list-page-size';
+import { pageWindow, slicePage } from '@/lib/pagination';
 import { cn } from '@/lib/utils';
 import { KnowledgeGraph } from './KnowledgeGraph';
 import { TOPICS, TOPIC_LABELS, type KnowledgeTopic, type ProductFactKey } from './topics';
 
+const KNOWLEDGE_PATH = '/knowledge';
 const VIEW_STORAGE_KEY = 'kbView';
 const PANEL_SCROLL_MAX_WIDTH = '(max-width: 899px)';
 const PANEL_SCROLLS_AFTER_CONFIRM_NEXT = 2;
@@ -83,6 +87,7 @@ export type KnowledgeViewProps = {
   historyByEntry: Record<number, KnowledgeHistoryItem[]>;
   recentChanges: Change[];
   lastChangeAt: string | null;
+  requestedPage: number;
 };
 
 const entryKey = (id: number) => `entry-${id}`;
@@ -128,6 +133,7 @@ export function KnowledgeView({
   historyByEntry,
   recentChanges,
   lastChangeAt,
+  requestedPage,
 }: KnowledgeViewProps) {
   const orderedEntries = useMemo(() => {
     const rank = new Map<KnowledgeTopic, number>(TOPICS.map((t, i) => [t, i]));
@@ -184,6 +190,8 @@ export function KnowledgeView({
   const panelRef = useRef<HTMLDivElement | null>(null);
   const panelScrollsLeft = useRef(0);
   const [panelScrollTick, setPanelScrollTick] = useState(0);
+  const followKey = useRef<string | null>(null);
+  const shownPage = useRef(requestedPage);
   const routerCommitNudgesLeft = useRef(0);
   const [routerCommitNudge, setRouterCommitNudge] = useState(0);
 
@@ -248,12 +256,40 @@ export function KnowledgeView({
   }, [orderedEntries, entriesByTopic, facts, selectedTopic, listMode]);
 
   const flatItems = useMemo(() => groups.flatMap((group) => group.items), [groups]);
+  const pages = pageWindow(requestedPage, flatItems.length, LIST_PAGE_SIZE);
+  shownPage.current = pages.page;
+  const visibleGroups = useMemo(() => {
+    const visibleKeys = new Set(slicePage(flatItems, pages).map((item) => item.key));
+    return groups
+      .map((group) => ({ ...group, items: group.items.filter((item) => visibleKeys.has(item.key)) }))
+      .filter((group) => group.items.length > 0);
+  }, [groups, flatItems, pages]);
   const selectedItem = (selectedKey ? itemByKey.get(selectedKey) : undefined) ?? flatItems[0] ?? null;
   const selectedEntry = selectedItem?.kind === 'entry' ? selectedItem.entry : null;
   const selectedFact = selectedItem?.kind === 'fact' ? selectedItem.fact : null;
   const activeSelectedId = selectedEntry?.id ?? null;
   const selectedWaiting = selectedItem ? isWaiting(selectedItem) : false;
   const listTitle = selectedTopic ? TOPIC_LABELS[selectedTopic] : listMode === 'waiting' ? 'Waiting first' : 'All answers';
+
+  const showPage = (page: number) => {
+    router.replace(page > 1 ? `${KNOWLEDGE_PATH}?page=${page}` : KNOWLEDGE_PATH, { scroll: false });
+  };
+
+  const changeFilter = () => {
+    followKey.current = null;
+    if (shownPage.current > 1) showPage(1);
+  };
+
+  useEffect(() => {
+    const key = followKey.current;
+    if (!key) return;
+    const index = flatItems.findIndex((item) => item.key === key);
+    if (index < 0) return;
+    const targetPage = Math.floor(index / LIST_PAGE_SIZE) + 1;
+    if (targetPage !== shownPage.current) {
+      router.replace(targetPage > 1 ? `${KNOWLEDGE_PATH}?page=${targetPage}` : KNOWLEDGE_PATH, { scroll: false });
+    }
+  }, [flatItems, requestedPage, router]);
 
   const requestPanelScroll = (times: number) => {
     if (!window.matchMedia(PANEL_SCROLL_MAX_WIDTH).matches) return;
@@ -286,6 +322,7 @@ export function KnowledgeView({
   };
 
   const chooseItem = (key: string) => {
+    followKey.current = null;
     setSelectedKey(key);
     setNotice(null);
     requestPanelScroll(1);
@@ -311,7 +348,10 @@ export function KnowledgeView({
       if (result.outcome === 'ok' || result.outcome === 'handled' || result.outcome === 'stale') {
         setNotice({ tone: 'ok', text: result.outcome === 'ok' ? successText : result.message });
         if (moveToKey && result.outcome !== 'stale') {
+          followKey.current = moveToKey;
           setSelectedKey(moveToKey);
+          const moveIndex = flatItems.findIndex((item) => item.key === moveToKey);
+          if (moveIndex >= 0) showPage(Math.floor(moveIndex / LIST_PAGE_SIZE) + 1);
           requestPanelScroll(PANEL_SCROLLS_AFTER_CONFIRM_NEXT);
         }
         router.refresh();
@@ -390,7 +430,10 @@ export function KnowledgeView({
               key={option.mode}
               type="button"
               aria-pressed={listMode === option.mode}
-              onClick={() => setListMode(option.mode)}
+              onClick={() => {
+                changeFilter();
+                setListMode(option.mode);
+              }}
               className={cn(
                 'inline-flex h-[30px] cursor-pointer items-center gap-1.5 rounded-full border border-border bg-card px-3 text-[13px] font-medium transition-colors hover:bg-sidebar/70',
                 listMode === option.mode && 'border-foreground ring-1 ring-foreground'
@@ -422,7 +465,10 @@ export function KnowledgeView({
                   key={topic}
                   type="button"
                   aria-pressed={isActive}
-                  onClick={() => setSelectedTopic((cur) => (cur === topic ? null : topic))}
+                  onClick={() => {
+                    changeFilter();
+                    setSelectedTopic((cur) => (cur === topic ? null : topic));
+                  }}
                   className={cn(
                     'flex min-h-[138px] cursor-pointer flex-col gap-1.5 rounded-[10px] border border-border bg-card p-3 text-left transition-[box-shadow,border-color] hover:shadow-[0_2px_8px_rgba(0,0,0,0.08)]',
                     isActive && 'border-[#181b31] ring-1 ring-[#181b31]'
@@ -470,7 +516,7 @@ export function KnowledgeView({
             <div className="px-4 py-8 text-center text-sm text-muted-foreground">No answers yet.</div>
           ) : (
             <div>
-              {groups.map((group) => (
+              {visibleGroups.map((group) => (
                 <div key={group.label}>
                   <div className="border-t border-border bg-sidebar px-4 py-1.5 text-[11px] font-medium text-muted-foreground">{group.label}</div>
                   {group.items.map((item) => {
@@ -520,6 +566,9 @@ export function KnowledgeView({
               ))}
             </div>
           )}
+          <div onClickCapture={() => { followKey.current = null; }}>
+            <Pagination pages={pages} basePath={KNOWLEDGE_PATH} itemLabel="answers" />
+          </div>
         </Card>
 
         <div ref={panelRef} className="scroll-mt-4 min-[900px]:sticky min-[900px]:top-5">
