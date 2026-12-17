@@ -10,12 +10,12 @@ from geco_bot.team.agents import sanitize_prompt_name
 MAX_SNAPSHOT_CHARS = 40000
 RECENT_ORDER_COUNT = 20
 TOP_PRODUCT_COUNT = 5
-KEPT_ACCOUNT_COUNT = 50
+MAX_NAME_CHARS = 120
 SHORT_WINDOW_DAYS = 30
 LONG_WINDOW_DAYS = 90
 CLOSED_SUPPLIER_STATUSES = ("rejected", "received")
 SOLD_STATUSES = ("confirmed", "fulfilled")
-NUMBER_PATTERN = re.compile(r"(?<![\d.])\d+(?:\.\d+)?")
+NUMBER_PATTERN = re.compile(r"\d+(?:\.\d+)?")
 LOCAL_DATE_SQL = f"(coalesce(o.confirmed_at, o.created_at) at time zone '{store.MANILA_TZ}')::date"
 
 
@@ -40,7 +40,7 @@ def extract_numbers(text: str) -> frozenset[str]:
 
 
 def _clean(value: str | None) -> str:
-    return sanitize_prompt_name(value)
+    return sanitize_prompt_name(value)[:MAX_NAME_CHARS].strip()
 
 
 def _fmt(value) -> str:
@@ -90,9 +90,10 @@ def _product_lines(db: Database, as_of: date) -> tuple[list[str], set[str], set[
     }
     lines, skus, names = [], set(), set()
     for row in rows:
-        sku = row["sku"]
+        raw_sku = row["sku"]
+        sku = _clean(raw_sku)
         name = _clean(row["name"])
-        loaded = stock.get(sku)
+        loaded = stock.get(raw_sku)
         fields = [
             f"SKU {sku}",
             name,
@@ -102,15 +103,16 @@ def _product_lines(db: Database, as_of: date) -> tuple[list[str], set[str], set[
             f"cost {_fmt(loaded.cost if loaded else row['cost'])}",
         ]
         for tier in tiers:
-            fields.append(f"{_clean(tier['name'])} price {_fmt(prices.get((tier['id'], sku)))}")
-        fields.append(f"sold 30 days {_fmt(sold_short.get(sku, Decimal(0)))}")
-        fields.append(f"sold 90 days {_fmt(sold_long.get(sku, Decimal(0)))}")
-        fields.append(f"on the way {_fmt(loaded.on_the_way_qty if loaded else way.get(sku, Decimal(0)))}")
+            fields.append(f"{_clean(tier['name'])} price {_fmt(prices.get((tier['id'], raw_sku)))}")
+        fields.append(f"sold 30 days {_fmt(sold_short.get(raw_sku, Decimal(0)))}")
+        fields.append(f"sold 90 days {_fmt(sold_long.get(raw_sku, Decimal(0)))}")
+        fields.append(f"on the way {_fmt(loaded.on_the_way_qty if loaded else way.get(raw_sku, Decimal(0)))}")
         if not row["active"]:
             fields.append("inactive")
         lines.append(" | ".join(fields))
         skus.add(sku)
-        names.add(name.lower())
+        if name:
+            names.add(name.lower())
     return lines, skus, names
 
 
@@ -201,7 +203,7 @@ def _offer_lines(db: Database, as_of: date) -> list[str]:
     return [
         " | ".join(
             [
-                f"{_clean(row['name'])} (SKU {row['sku']})",
+                f"{_clean(row['name'])} (SKU {_clean(row['sku'])})",
                 f"discount {_fmt(row['discount_pct'])}%",
                 f"tiers {tiers}",
                 f"valid {row['start_date']} to {row['end_date']}",
@@ -225,7 +227,7 @@ def _event_lines(db: Database) -> list[str]:
             [
                 _clean(row["name"]),
                 f"dates {row['starts_on']} to {row['ends_on']}",
-                f"products {', '.join(names.get(sku, sku) for sku in (row['affected_skus'] or [])) or 'none'}",
+                f"products {', '.join(names.get(sku, _clean(sku)) for sku in (row['affected_skus'] or [])) or 'none'}",
                 f"sales rise x{_fmt(row['multiplier'])} from {row['sales_rise_from']} to {row['sales_rise_to']}",
             ]
         )
@@ -278,10 +280,11 @@ def _recent_order_lines(db: Database, as_of: date) -> list[str]:
     rows = _query(
         db,
         "select c.name, o.status, o.total, o.currency,"
-        f" (o.created_at at time zone '{store.MANILA_TZ}')::date as created_date"
+        f" {LOCAL_DATE_SQL} as created_date"
         " from orders o join customers c on c.id = o.customer_id"
-        " where o.status <> 'draft'"
-        " order by o.created_at desc, o.id desc limit %s",
+        f" where o.status <> 'draft' and {LOCAL_DATE_SQL} <= %s::date"
+        " order by coalesce(o.confirmed_at, o.created_at) desc, o.id desc limit %s",
+        as_of,
         RECENT_ORDER_COUNT,
     )
     return [
@@ -322,13 +325,24 @@ def build_snapshot(db: Database, as_of: date) -> Snapshot:
         text = render([a.line for a in kept], [], f"Cut to fit: {cut_recent} recent orders.")
     if len(text) > MAX_SNAPSHOT_CHARS:
         ranked = sorted(accounts, key=lambda a: (-a.total, a.name))
-        kept = sorted(ranked[:KEPT_ACCOUNT_COUNT], key=lambda a: (a.name))
-        cut_accounts = len(accounts) - len(kept)
-        text = render([a.line for a in kept], [], f"Cut to fit: {len(recent)} recent orders and {cut_accounts} Accounts with the lowest 90 day totals.")
+
+        def keep_top(count: int) -> tuple[list[_Account], str]:
+            top_accounts = sorted(ranked[:count], key=lambda a: a.name)
+            note = f"Cut to fit: {len(recent)} recent orders and {len(accounts) - count} Accounts with the lowest 90 day totals."
+            return top_accounts, render([a.line for a in top_accounts], [], note)
+
+        low, high = 0, len(accounts)
+        while low < high:
+            middle = (low + high + 1) // 2
+            if len(keep_top(middle)[1]) <= MAX_SNAPSHOT_CHARS:
+                low = middle
+            else:
+                high = middle - 1
+        kept, text = keep_top(low)
     return Snapshot(
         text=text,
         numbers=extract_numbers(text),
         skus=frozenset(skus),
         product_names=frozenset(product_names),
-        account_names=frozenset(a.name.lower() for a in kept),
+        account_names=frozenset(a.name.lower() for a in kept if a.name),
     )

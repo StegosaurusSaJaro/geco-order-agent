@@ -1,6 +1,8 @@
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+import itertools
 import re
+import uuid
 
 from conftest import REPO, scalar
 from geco_bot.team import snapshot
@@ -23,7 +25,6 @@ FIXTURE_TELEGRAM_ID = 987654321
 FIXTURE_PHONE = "+63917555019"
 FIXTURE_CONTACT = "Zed Contactperson"
 TEST_SKU_COUNT = 3
-SMALL_LIMIT = 6000
 DIRTY_NAME = "Bad|Name\nwith\x07control"
 
 
@@ -122,8 +123,13 @@ def test_numbers_cover_text_and_match_forms(db):
     _load(db)
     snap = build_snapshot(db, AS_OF)
 
-    for raw in re.findall(r"(?<![\d.])\d+(?:\.\d+)?", snap.text):
-        assert normalize_number(raw) in snap.numbers
+    for match in re.finditer(r"\d+", snap.text):
+        run = normalize_number(match.group())
+        after = snap.text[match.end() : match.end() + 2]
+        before = snap.text[max(match.start() - 2, 0) : match.start()]
+        is_fraction = re.fullmatch(r"\d\.", before) is not None
+        starts_decimal = re.fullmatch(r"\.\d", after) is not None
+        assert is_fraction or run in snap.numbers or (starts_decimal and any(n.startswith(run + ".") for n in snap.numbers))
     assert normalize_number("12") == normalize_number("12.0") == normalize_number("12.00") == "12"
     assert snapshot.extract_numbers("12 and 12.0 and 12.00") == frozenset({"12"})
     assert normalize_number("100") == "100"
@@ -186,7 +192,11 @@ def test_cut_then_trims_accounts_and_keeps_every_product(db, monkeypatch):
         conn.execute(
             "insert into customers (name, kind, tier_id) select 'Extra Account ' || g, 'cafe', 1 from generate_series(1, 60) g"
         )
-    monkeypatch.setattr(snapshot, "MAX_SNAPSHOT_CHARS", SMALL_LIMIT)
+    full = build_snapshot(db, AS_OF)
+    recent_chars = sum(len(line) + 1 for line in _section(full.text, "Recent orders"))
+    account_chars = sum(len(line) + 1 for line in _section(full.text, "Accounts"))
+    limit = len(full.text) - recent_chars - account_chars // 2
+    monkeypatch.setattr(snapshot, "MAX_SNAPSHOT_CHARS", limit)
     full_products = len(_rows(db, "select sku from products"))
 
     snap = build_snapshot(db, AS_OF)
@@ -196,8 +206,10 @@ def test_cut_then_trims_accounts_and_keeps_every_product(db, monkeypatch):
     assert "recent orders" in lines[-1] and "Accounts" in lines[-1]
     assert len(_section(snap.text, "Products")) == full_products
     assert len(snap.skus) == full_products
-    assert len(_section(snap.text, "Accounts")) == snapshot.KEPT_ACCOUNT_COUNT
-    assert len(snap.account_names) == snapshot.KEPT_ACCOUNT_COUNT
+    kept = len(_section(snap.text, "Accounts"))
+    assert 0 < kept < len(_rows(db, "select id from customers"))
+    assert len(snap.account_names) == kept
+    assert len(snap.text) <= limit
     assert snapshot.extract_numbers(snap.text) == snap.numbers
 
 
@@ -222,3 +234,391 @@ def test_sample_snapshot_size(db):
     assert "Cut to fit" not in snap.text
     assert [s for s in ("Products", "Accounts", "Offers", "Events", "Supplier orders", "Recent orders") if f"## {s}" not in snap.text] == []
     assert len(_section(snap.text, "Recent orders")) <= snapshot.RECENT_ORDER_COUNT
+
+
+MANILA = timezone(timedelta(hours=8))
+SUPPLIER_NAME = "Direct Co"
+FIRST_SKU = "DRY-OAT-1L"
+SECOND_SKU = "DRY-WHL-1L"
+THIRD_SKU = "DRY-ALM-1L"
+FOURTH_SKU = "DRY-SOY-1L"
+FIFTH_SKU = "DRY-CRM-1L"
+SIXTH_SKU = "DRY-BTR-250"
+SEVENTH_SKU = "DRY-EGG-30"
+KAPE = "10000000-0000-4000-8000-000000000001"
+BISTRO = "10000000-0000-4000-8000-000000000004"
+CRESTVIEW = "10000000-0000-4000-8000-000000000008"
+HEADINGS = ["Products", "Accounts", "Offers", "Events", "Supplier orders", "Recent orders"]
+
+
+def at(year, month, day, hour=12, minute=0):
+    return datetime(year, month, day, hour, minute, tzinfo=MANILA)
+
+
+def _clear_orders(db):
+    with db.pool.connection() as conn:
+        conn.execute("truncate orders, order_lines cascade")
+
+
+def _conversation(conn, customer_id):
+    found = conn.execute("select id from conversations where customer_id = %s limit 1", (customer_id,)).fetchone()
+    if found:
+        return found["id"]
+    return conn.execute(
+        "insert into conversations (customer_id, telegram_chat_id) values (%s, 1) returning id", (customer_id,)
+    ).fetchone()["id"]
+
+
+def _order(db, customer_id, status, when, total, lines=(), version=1, old_lines=()):
+    order_id = uuid.uuid4()
+    confirmed = when if status in ("confirmed", "fulfilled") else None
+    with db.pool.connection() as conn:
+        conversation_id = _conversation(conn, customer_id)
+        conn.execute(
+            "insert into orders (id, customer_id, conversation_id, status, source, version, currency, total, confirmed_at, created_at)"
+            " values (%s, %s, %s, %s, 'text', %s, 'USD', %s, %s, %s)",
+            (order_id, customer_id, conversation_id, status, version, Decimal(total), confirmed, when),
+        )
+        for line_version, group in ((1, old_lines), (version, lines)):
+            for index, (sku, quantity) in enumerate(group, start=1):
+                unit = conn.execute("select unit_code from products where sku = %s", (sku,)).fetchone()["unit_code"]
+                conn.execute(
+                    "insert into order_lines (order_id, version, line_no, sku, quantity, unit_code, unit_price, line_total)"
+                    " values (%s, %s, %s, %s, %s, %s, 1, 1)",
+                    (order_id, line_version, index, sku, Decimal(quantity), unit),
+                )
+    return order_id
+
+
+def _supplier_order(db, status, lines, supplier=SUPPLIER_NAME, decided=None):
+    with db.pool.connection() as conn:
+        goal_id = conn.execute("insert into goals (kind, staff_text) values ('question', 'Restock') returning id").fetchone()["id"]
+        job_id = conn.execute(
+            "insert into jobs (goal_id, agent, task, reason, status) values (%s, 'restock', 'draft_supplier_order', 'Low stock', 'completed') returning id",
+            (goal_id,),
+        ).fetchone()["id"]
+        decided_by = uuid.uuid4() if status != "waiting" else None
+        received = (decided, decided_by) if status == "received" else (None, None)
+        order_id = conn.execute(
+            "insert into supplier_orders (job_id, supplier, status, decided_at, decided_by, received_at, received_by)"
+            " values (%s, %s, %s, %s, %s, %s, %s) returning id",
+            (job_id, supplier, status, decided, decided_by, *received),
+        ).fetchone()["id"]
+        for sku, pack_size, drafted, approved in lines:
+            conn.execute(
+                "insert into supplier_order_lines (supplier_order_id, sku, pack_size, drafted_packs, approved_packs) values (%s, %s, %s, %s, %s)",
+                (order_id, sku, pack_size, drafted, approved),
+            )
+    return order_id
+
+
+def _product_line(snap, sku):
+    return _line_for(_section(snap.text, "Products"), f"SKU {sku} |")
+
+
+def test_sold_windows_edges_statuses_and_versions(db):
+    _clear_orders(db)
+    sold_30_and_90 = [
+        (at(2026, 12, 15, 23, 59), "confirmed", 1),
+        (at(2026, 11, 16, 0, 0), "confirmed", 4),
+        (at(2026, 12, 10), "fulfilled", 256),
+    ]
+    sold_90_only = [(at(2026, 11, 15, 23, 59), "confirmed", 8), (at(2026, 9, 17, 0, 0), "confirmed", 16)]
+    left_out = [
+        (at(2026, 12, 16, 0, 0), "confirmed", 2),
+        (at(2026, 9, 16, 23, 59), "confirmed", 32),
+        (at(2026, 12, 10), "cancelled", 64),
+        (at(2026, 12, 10), "draft", 128),
+        (at(2026, 12, 10), "needs_review", 2048),
+        (at(2026, 12, 10), "expired", 4096),
+    ]
+    for when, status, quantity in sold_30_and_90 + sold_90_only + left_out:
+        _order(db, KAPE, status, when, 10, lines=[(FIRST_SKU, quantity)])
+    _order(db, KAPE, "confirmed", at(2026, 12, 10), 10, lines=[(FIRST_SKU, 1024)], version=2, old_lines=[(FIRST_SKU, 512)])
+
+    snap = build_snapshot(db, AS_OF)
+
+    line = _product_line(snap, FIRST_SKU)
+    assert " | sold 30 days 1285 | sold 90 days 1309 | " in line
+    assert " | sold 30 days 0 | sold 90 days 0 | " in _product_line(snap, SECOND_SKU)
+
+
+def test_tier_prices_and_unit_per_product(db):
+    with db.pool.connection() as conn:
+        conn.execute("update tier_prices set unit_price = 10.5 where tier_id = 1 and sku = %s", (FIRST_SKU,))
+        conn.execute("update tier_prices set unit_price = 20.25 where tier_id = 2 and sku = %s", (FIRST_SKU,))
+        conn.execute("update tier_prices set unit_price = 30 where tier_id = 3 and sku = %s", (FIRST_SKU,))
+        conn.execute("delete from tier_prices where tier_id = 3 and sku = %s", (SECOND_SKU,))
+        conn.execute("update tier_prices set unit_price = 7.75 where tier_id = 1 and sku = %s", (SECOND_SKU,))
+    snap = build_snapshot(db, AS_OF)
+
+    first = _product_line(snap, FIRST_SKU)
+    assert " | unit Carton of 12 | " in first
+    assert " | Café price 10.5 | Restaurant Group price 20.25 | Hotel Chain price 30 | " in first
+    second = _product_line(snap, SECOND_SKU)
+    assert " | Café price 7.75 | " in second
+    assert " | Hotel Chain price none | " in second
+
+
+def test_stock_minimum_cost_and_inactive_flag(db):
+    with db.pool.connection() as conn:
+        conn.execute("update products set stock_qty = 7.5, min_stock = 3, cost = 4.25 where sku = %s", (FIRST_SKU,))
+        conn.execute("update products set stock_qty = 9, min_stock = 2, cost = 1.5, active = false where sku = %s", (SECOND_SKU,))
+    snap = build_snapshot(db, AS_OF)
+
+    active = _product_line(snap, FIRST_SKU)
+    assert " | stock 7.5 | minimum stock 3 | cost 4.25 | " in active
+    assert "inactive" not in active
+    inactive = _product_line(snap, SECOND_SKU)
+    assert " | stock 9 | minimum stock 2 | cost 1.5 | " in inactive
+    assert inactive.endswith(" | inactive")
+    assert snap.skus >= {FIRST_SKU, SECOND_SKU}
+
+
+def test_on_the_way_counts_approved_packs_of_sent_orders_only(db):
+    for sku in (FIRST_SKU, SECOND_SKU):
+        with db.pool.connection() as conn:
+            conn.execute("update products set supplier = %s, supplier_days = 4 where sku = %s", (SUPPLIER_NAME, sku))
+    with db.pool.connection() as conn:
+        conn.execute("update products set active = false where sku = %s", (SECOND_SKU,))
+    decided = at(2026, 12, 14)
+    _supplier_order(db, "sent", [(FIRST_SKU, 12, 9, 2), (SECOND_SKU, 6, 5, 3)], decided=decided)
+    _supplier_order(db, "sent", [(FIRST_SKU, 12, 7, None), (SECOND_SKU, 6, 8, None)], decided=decided)
+    _supplier_order(db, "waiting", [(FIRST_SKU, 12, 6, 5), (SECOND_SKU, 6, 6, 4)])
+    _supplier_order(db, "received", [(FIRST_SKU, 12, 4, 6), (SECOND_SKU, 6, 4, 6)], decided=decided)
+
+    snap = build_snapshot(db, AS_OF)
+
+    assert _product_line(snap, FIRST_SKU).endswith(" | on the way 24")
+    assert _product_line(snap, SECOND_SKU).endswith(" | on the way 18 | inactive")
+    assert _product_line(snap, THIRD_SKU).endswith(" | on the way 0")
+
+
+def test_account_line_figures(db):
+    _clear_orders(db)
+    with db.pool.connection() as conn:
+        conn.execute("update customers set follow_ups_stopped_at = now() where id = %s", (BISTRO,))
+    skus = [FIRST_SKU, SECOND_SKU, THIRD_SKU, FOURTH_SKU, FIFTH_SKU, SIXTH_SKU]
+    quantities = [10, 7, 7, 4, 2, 1]
+    _order(db, BISTRO, "confirmed", at(2026, 12, 15, 23, 59), 100, lines=list(zip(skus, quantities)))
+    _order(db, BISTRO, "fulfilled", at(2026, 9, 17, 0, 0), 5, lines=[(SEVENTH_SKU, 1)])
+    _order(db, BISTRO, "cancelled", at(2026, 12, 10), 1000, lines=[(SIXTH_SKU, 50)])
+    _order(db, BISTRO, "draft", at(2026, 12, 11), 2000, lines=[(SIXTH_SKU, 60)])
+    _order(db, BISTRO, "confirmed", at(2026, 12, 16, 0, 0), 10000, lines=[(SIXTH_SKU, 70)])
+    _order(db, BISTRO, "confirmed", at(2026, 9, 16, 23, 59), 20, lines=[(SIXTH_SKU, 80)])
+    _order(db, CRESTVIEW, "confirmed", at(2026, 6, 1), 40, lines=[(SIXTH_SKU, 1)])
+    names = {sku: scalar(db, "select name from products where sku = %s", sku) for sku in skus}
+
+    snap = build_snapshot(db, AS_OF)
+
+    lines = _section(snap.text, "Accounts")
+    top = f"{names[FIRST_SKU]} 10, {names[THIRD_SKU]} 7, {names[SECOND_SKU]} 7, {names[FOURTH_SKU]} 4, {names[FIFTH_SKU]} 2"
+    assert _line_for(lines, "Bistro Verde Group |") == (
+        f"Bistro Verde Group | tier Restaurant Group | Telegram linked yes | last order 2026-12-15 | 90 day total 105 | top products 90 days {top} | follow-ups paused"
+    )
+    assert _line_for(lines, "Crestview Grand Hotels |") == (
+        "Crestview Grand Hotels | tier Hotel Chain | Telegram linked yes | last order 2026-06-01 | 90 day total 0 | top products 90 days none | follow-ups on"
+    )
+    assert _line_for(lines, "Kapé Corner |") == (
+        "Kapé Corner | tier Café | Telegram linked no | last order none | 90 day total 0 | top products 90 days none | follow-ups on"
+    )
+
+
+def test_recent_orders_newest_first_without_drafts_and_after_as_of(db):
+    _clear_orders(db)
+    statuses = itertools.cycle(["confirmed", "needs_review", "cancelled"])
+    owners = itertools.cycle([("Kapé Corner", KAPE), ("Bistro Verde Group", BISTRO)])
+    expected = []
+    for index in range(1, 23):
+        status = next(statuses)
+        name, customer_id = next(owners)
+        when = at(2026, 11, 20) + timedelta(days=index)
+        _order(db, customer_id, status, when, 100 + index)
+        expected.append(f"{name} | status {status} | total {100 + index} USD | date {when.date()}")
+    _order(db, KAPE, "draft", at(2026, 12, 14), 999)
+    _order(db, KAPE, "confirmed", at(2026, 12, 16, 0, 0), 998)
+
+    snap = build_snapshot(db, AS_OF)
+
+    assert _section(snap.text, "Recent orders") == list(reversed(expected))[: snapshot.RECENT_ORDER_COUNT]
+    assert len(_section(snap.text, "Recent orders")) == 20
+    earlier = build_snapshot(db, date(2026, 12, 1))
+    assert all(line.split(" | date ")[1] <= "2026-12-01" for line in _section(earlier.text, "Recent orders"))
+    assert len(_section(earlier.text, "Recent orders")) == 11
+
+
+def test_offers_show_current_and_future_only(db):
+    first_name = scalar(db, "select name from products where sku = %s", FIRST_SKU)
+    second_name = scalar(db, "select name from products where sku = %s", SECOND_SKU)
+    with db.pool.connection() as conn:
+        conn.execute(
+            "insert into offers (sku, discount_pct, starts_at, ends_at, min_completed_orders, active) values"
+            " (%s, 5, %s, %s, 0, true),"
+            " (%s, 12.5, %s, %s, 3, false),"
+            " (%s, 8, %s, %s, 1, true)",
+            (
+                THIRD_SKU, at(2026, 12, 1, 0), at(2026, 12, 14, 23, 59),
+                FIRST_SKU, at(2026, 12, 20, 0), at(2027, 1, 5, 9),
+                SECOND_SKU, at(2026, 12, 10, 0), at(2026, 12, 15, 23, 0),
+            ),
+        )
+
+    snap = build_snapshot(db, AS_OF)
+
+    assert _section(snap.text, "Offers") == [
+        f"{second_name} (SKU {SECOND_SKU}) | discount 8% | tiers Café, Restaurant Group, Hotel Chain | valid 2026-12-10 to 2026-12-15 | minimum completed orders 1 | active",
+        f"{first_name} (SKU {FIRST_SKU}) | discount 12.5% | tiers Café, Restaurant Group, Hotel Chain | valid 2026-12-20 to 2027-01-05 | minimum completed orders 3 | inactive",
+    ]
+
+
+def test_events_lines(db):
+    first_name = scalar(db, "select name from products where sku = %s", FIRST_SKU)
+    second_name = scalar(db, "select name from products where sku = %s", SECOND_SKU)
+    with db.pool.connection() as conn:
+        conn.execute(
+            "insert into events (name, starts_on, ends_on, sales_rise_from, sales_rise_to, multiplier, affected_skus) values"
+            " ('Holiday Rush', '2026-12-24', '2026-12-26', '2026-12-10', '2026-12-23', 1.75, %s),"
+            " ('Slow Week', '2027-01-04', '2027-01-08', '2027-01-01', '2027-01-03', 0.5, '{}')",
+            ([FIRST_SKU, SECOND_SKU],),
+        )
+
+    snap = build_snapshot(db, AS_OF)
+
+    assert _section(snap.text, "Events") == [
+        f"Holiday Rush | dates 2026-12-24 to 2026-12-26 | products {first_name}, {second_name} | sales rise x1.75 from 2026-12-10 to 2026-12-23",
+        "Slow Week | dates 2027-01-04 to 2027-01-08 | products none | sales rise x0.5 from 2027-01-01 to 2027-01-03",
+    ]
+
+
+def test_supplier_orders_open_only_with_units_and_longest_lead_time(db):
+    first_name = scalar(db, "select name from products where sku = %s", FIRST_SKU)
+    second_name = scalar(db, "select name from products where sku = %s", SECOND_SKU)
+    third_name = scalar(db, "select name from products where sku = %s", THIRD_SKU)
+    with db.pool.connection() as conn:
+        conn.execute("update products set supplier_days = 5 where sku = %s", (FIRST_SKU,))
+        conn.execute("update products set supplier_days = 9 where sku = %s", (SECOND_SKU,))
+    decided = datetime(2026, 12, 14, 7, 30, tzinfo=MANILA)
+    _supplier_order(db, "sent", [(FIRST_SKU, 6, 2, 3), (SECOND_SKU, 10, 2, None)], decided=decided)
+    _supplier_order(db, "waiting", [(THIRD_SKU, 4, 5, None)])
+    _supplier_order(db, "sent", [(THIRD_SKU, 4, 5, 2)], decided=decided)
+    _supplier_order(db, "rejected", [(FIRST_SKU, 6, 2, None)], decided=decided)
+    _supplier_order(db, "received", [(FIRST_SKU, 6, 2, 2)], decided=decided)
+
+    snap = build_snapshot(db, AS_OF)
+
+    assert _section(snap.text, "Supplier orders") == [
+        f"supplier {SUPPLIER_NAME} | status sent | products {first_name} 18, {second_name} 20 | expected about 2026-12-23 (from supplier lead time)",
+        f"supplier {SUPPLIER_NAME} | status waiting | products {third_name} 20 | expected date not known",
+        f"supplier {SUPPLIER_NAME} | status sent | products {third_name} 8 | expected date not known",
+    ]
+
+
+def test_cut_keeps_the_highest_totals_and_as_many_as_fit(db, monkeypatch):
+    _clear_orders(db)
+    with db.pool.connection() as conn:
+        conn.execute("insert into customers (name, kind, tier_id) select 'Extra Account ' || g, 'cafe', 1 from generate_series(1, 60) g")
+    ids = {row["name"]: row["id"] for row in _rows(db, "select id, name from customers")}
+    for step in range(1, 31):
+        _order(db, ids[f"Extra Account {step * 2}"], "confirmed", at(2026, 12, 1), 10 * step, lines=[(FIRST_SKU, 1)])
+    monkeypatch.setattr(snapshot, "MAX_SNAPSHOT_CHARS", 10**9)
+    full = build_snapshot(db, AS_OF)
+    recent_text = "\n".join(_section(full.text, "Recent orders"))
+    account_lines = _section(full.text, "Accounts")
+    limit = len(full.text) - len(recent_text) - sum(len(line) + 1 for line in account_lines) // 3
+    monkeypatch.setattr(snapshot, "MAX_SNAPSHOT_CHARS", limit)
+
+    snap = build_snapshot(db, AS_OF)
+
+    kept = _section(snap.text, "Accounts")
+    dropped = [line for line in account_lines if line not in kept]
+    total = lambda line: Decimal(re.search(r"90 day total (\S+)", line).group(1))
+    assert 0 < len(kept) < len(account_lines)
+    assert min(total(line) for line in kept) >= max(total(line) for line in dropped)
+    assert any("Extra Account 60 |" in line for line in kept)
+    assert any("Third Wave Roastery |" in line for line in dropped)
+    assert len(snap.text) <= limit
+    next_line = max(dropped, key=total)
+    assert limit - len(snap.text) < len(next_line) + 2
+    note = snap.text.splitlines()[-1]
+    recent_count = len(_section(full.text, "Recent orders"))
+    assert note == f"Cut to fit: {recent_count} recent orders and {len(dropped)} Accounts with the lowest 90 day totals."
+    assert snap.account_names == frozenset(line.split(" | ")[0].lower() for line in kept)
+
+
+def test_numbers_keep_decimals_apart_and_cover_dotted_digits(db):
+    assert snapshot.extract_numbers("size 1.5") == frozenset({"1.5"})
+    assert snapshot.extract_numbers("size 15") == frozenset({"15"})
+    assert snapshot.extract_numbers("a 0.50 b 5") == frozenset({"0.5", "5"})
+    assert snapshot.extract_numbers("Syrup .7771L v2.8882.9993") == frozenset({"7771", "2.8882", "9993"})
+    with db.pool.connection() as conn:
+        conn.execute("update products set name = 'Syrup .7771L Bottle v2.8882.9993' where sku = %s", (FIRST_SKU,))
+    snap = build_snapshot(db, AS_OF)
+
+    assert {"7771", "2.8882", "9993"} <= snap.numbers
+    assert "none" in snap.text
+
+
+def test_long_names_are_cut_to_the_name_limit(db):
+    long = lambda letter: letter * 5000
+    cut = lambda letter: letter * snapshot.MAX_NAME_CHARS
+    with db.pool.connection() as conn:
+        conn.execute("update products set name = %s where sku = %s", (long("P"), FIRST_SKU))
+        conn.execute("update customers set name = %s where id = %s", (long("A"), KAPE))
+        conn.execute(
+            "insert into offers (sku, discount_pct, starts_at, ends_at) values (%s, 5, %s, %s)",
+            (FIRST_SKU, at(2026, 12, 1, 0), at(2026, 12, 30, 0)),
+        )
+        conn.execute(
+            "insert into events (name, starts_on, ends_on, sales_rise_from, sales_rise_to, multiplier, affected_skus)"
+            " values (%s, '2026-12-24', '2026-12-26', '2026-12-10', '2026-12-23', 1.5, %s)",
+            (cut("E"), [FIRST_SKU]),
+        )
+    _supplier_order(db, "waiting", [(FIRST_SKU, 6, 2, None)], supplier=long("S"))
+
+    snap = build_snapshot(db, AS_OF)
+
+    assert len(snap.text) < MAX_SNAPSHOT_CHARS
+    for letter in "PAES":
+        assert cut(letter) in snap.text
+        assert letter * (snapshot.MAX_NAME_CHARS + 1) not in snap.text
+    assert cut("P").lower() in snap.product_names
+    assert cut("A").lower() in snap.account_names
+    assert _line_for(_section(snap.text, "Offers"), "(SKU DRY-OAT-1L)").startswith(cut("P") + " (SKU")
+
+
+def test_newlines_in_skus_cannot_add_lines_or_headings(db):
+    bad_sku = "BAD-1\n## Injected\nSKU FAKE-9"
+    with db.pool.connection() as conn:
+        conn.execute(
+            "insert into products (sku, name, category, unit_code, list_price) values (%s, 'Bad Row Item', 'dairy', 'BTL', 1)",
+            (bad_sku,),
+        )
+        conn.execute(
+            "insert into offers (sku, discount_pct, starts_at, ends_at) values (%s, 5, %s, %s)",
+            (bad_sku, at(2026, 12, 1, 0), at(2026, 12, 30, 0)),
+        )
+        conn.execute(
+            "insert into events (name, starts_on, ends_on, sales_rise_from, sales_rise_to, multiplier, affected_skus)"
+            " values ('Bad Event', '2026-12-24', '2026-12-26', '2026-12-10', '2026-12-23', 1.5, %s)",
+            ([bad_sku, "GHOST\n## Fake"],),
+        )
+
+    snap = build_snapshot(db, AS_OF)
+
+    assert re.findall(r"^## (.*)$", snap.text, re.M) == HEADINGS
+    assert [line for line in snap.text.splitlines() if line.startswith(("SKU FAKE", "FAKE", "Fake", "Injected"))] == []
+    assert "BAD-1 ## Injected SKU FAKE-9" in snap.skus
+    assert bad_sku not in snap.skus
+    assert "GHOST ## Fake" in "\n".join(_section(snap.text, "Events"))
+
+
+def test_names_that_clean_to_nothing_stay_out_of_the_sets(db):
+    with db.pool.connection() as conn:
+        conn.execute("update products set name = '|' where sku = %s", (FIRST_SKU,))
+        conn.execute("update customers set name = '||' where id = %s", (KAPE,))
+
+    snap = build_snapshot(db, AS_OF)
+
+    assert "" not in snap.product_names
+    assert "" not in snap.account_names
+    assert FIRST_SKU in snap.skus
