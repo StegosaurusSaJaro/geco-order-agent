@@ -79,9 +79,13 @@ begin
   if v_keep.status = 'unconfirmed'
      and not exists (
        select 1
-       from public.knowledge_links
-       where kind = 'conflicts_with'
-         and (from_id = p_keep_id or to_id = p_keep_id)
+       from public.knowledge_links l
+       join public.knowledge_entries e
+         on e.id = case when l.from_id = p_keep_id then l.to_id else l.from_id end
+       where l.kind = 'conflicts_with'
+         and (l.from_id = p_keep_id or l.to_id = p_keep_id)
+         and e.status <> 'undone'
+         and e.replaced_by is null
      ) then
     update public.knowledge_entries
     set status = 'approved', approved_by = v_staff_id
@@ -96,7 +100,7 @@ begin
       order by id desc
       limit 1
     );
-  else
+  elsif v_keep.status = 'approved' then
     insert into public.knowledge_log (entry_id, action, actor, details)
     values (
       p_keep_id,
@@ -120,6 +124,9 @@ begin
       order by id desc
       limit 1
     );
+
+    delete from public.knowledge_links
+    where from_id = p_other_id or to_id = p_other_id;
   end if;
 
   return 'settled';

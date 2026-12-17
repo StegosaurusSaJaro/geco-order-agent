@@ -267,3 +267,40 @@ def test_unconfirmed_with_two_conflicts_stays_unconfirmed_until_last_settled(db)
     assert entry_status(db, old2) == "undone"
     assert conflict_count(db) == 0
     assert [r[0] for r in as_role(db, "service_role", "select id from search_knowledge('delivery days')")] == [new]
+
+
+def test_three_way_conflict_settled_in_two_steps_approves_final_answer(db):
+    a = add_entry(db, "Delivery days", answer="Mon to Fri", status="approved")
+    b = add_entry(db, "Delivery days", answer="Mon to Sat", status="approved")
+    c = add_entry(db, "Delivery days", answer="Tue to Sat", status="unconfirmed")
+    add_conflict(db, a, b)
+    add_conflict(db, c, b)
+    add_conflict(db, c, a)
+
+    assert as_staff(db, "select settle_answers(%s, %s, 'keep')", a, b) == "settled"
+    assert entry_status(db, b) == "undone"
+    assert conflict_count(db) == 1
+
+    assert as_staff(db, "select settle_answers(%s, %s, 'keep')", c, a) == "settled"
+    assert entry_status(db, a) == "undone"
+    assert entry_status(db, c) == "approved"
+    assert conflict_count(db) == 0
+    assert [r[0] for r in as_role(db, "service_role", "select id from search_knowledge('delivery days')")] == [c]
+
+
+def test_no_confirm_log_while_unconfirmed_after_partial_settle(db):
+    old1 = add_entry(db, "Delivery days", answer="Mon to Fri", status="approved")
+    old2 = add_entry(db, "Delivery days", answer="Mon to Sat", status="approved")
+    new = add_entry(db, "Delivery days", answer="Tue to Sat", status="unconfirmed")
+    add_conflict(db, new, old1)
+    add_conflict(db, new, old2)
+
+    assert as_staff(db, "select settle_answers(%s, %s, 'keep')", new, old1) == "settled"
+    assert entry_status(db, new) == "unconfirmed"
+    assert [row for row in log_rows(db, new) if row[0] == "confirm"] == []
+
+    assert as_staff(db, "select settle_answers(%s, %s, 'keep')", new, old2) == "settled"
+    assert entry_status(db, new) == "approved"
+    assert [row for row in log_rows(db, new) if row[0] == "confirm"] == [
+        ("confirm", STAFF_ID, {"settled_with": old2, "mode": "keep"})
+    ]
