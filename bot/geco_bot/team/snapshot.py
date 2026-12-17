@@ -176,7 +176,7 @@ def _account_lines(db: Database, as_of: date) -> list[_Account]:
             [
                 name,
                 f"tier {_clean(tier_names.get(row['tier_id']))}",
-                f"Buyers {1 if row['has_buyer'] else 0}",
+                f"Telegram linked {'yes' if row['has_buyer'] else 'no'}",
                 f"last order {_fmt(last_orders.get(row['id']))}",
                 f"90 day total {_fmt(total)}",
                 f"top products 90 days {top_text}",
@@ -258,16 +258,16 @@ def _supplier_order_lines(db: Database) -> list[str]:
             parts.append(f"{_clean(item['name'])} {_fmt(packs * item['pack_size'])}")
         days = [item["supplier_days"] for item in items if item["supplier_days"] is not None]
         if order["decided_date"] is not None and days:
-            expected = _fmt(order["decided_date"] + timedelta(days=max(days)))
+            expected = f"expected about {_fmt(order['decided_date'] + timedelta(days=max(days)))} (from supplier lead time)"
         else:
-            expected = "not known"
+            expected = "expected date not known"
         result.append(
             " | ".join(
                 [
                     f"supplier {_clean(order['supplier'])}",
                     f"status {_clean(order['status'])}",
                     f"products {', '.join(parts) or 'none'}",
-                    f"expected {expected}",
+                    expected,
                 ]
             )
         )

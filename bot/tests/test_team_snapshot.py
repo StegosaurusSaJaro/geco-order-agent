@@ -145,7 +145,7 @@ def test_no_buyer_contact_details(db):
     assert FIXTURE_CONTACT not in snap.text
     assert "@" not in snap.text
     name = scalar(db, "select name from customers where id = %s", DEMO_ACCOUNT_1_ID)
-    assert "Buyers 1" in _line_for(_section(snap.text, "Accounts"), f"{name} |")
+    assert "Telegram linked yes" in _line_for(_section(snap.text, "Accounts"), f"{name} |")
 
 
 def test_dirty_names_are_cleaned(db):
