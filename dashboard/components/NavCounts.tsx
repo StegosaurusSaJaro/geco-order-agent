@@ -57,39 +57,53 @@ const getWaitingCounts = cache(
   async (): Promise<Partial<Record<PageKey, number>>> => {
     const supabase = await createSupabaseServerClient();
     const exactCountOnly = { count: 'exact', head: true } as const;
-    const [openQuestions, unconfirmedAnswers, words, flagged, signups, team] =
-      await Promise.all([
-        supabase
-          .from('open_questions')
-          .select('id', exactCountOnly)
-          .is('answered_at', null),
-        supabase
-          .from('knowledge_entries')
-          .select('id', exactCountOnly)
-          .eq('status', 'unconfirmed')
-          .is('replaced_by', null),
-        countUnresolvedWords(supabase),
-        supabase
-          .from('screening_log')
-          .select('id', exactCountOnly)
-          .eq('status', 'held'),
-        supabase
-          .from('signups')
-          .select('id', exactCountOnly)
-          .eq('status', 'pending'),
-        supabase
-          .from('supplier_orders')
-          .select('id', exactCountOnly)
-          .eq('status', 'waiting'),
-      ]);
+    const [
+      openQuestions,
+      unconfirmedAnswers,
+      unconfirmedFacts,
+      words,
+      flagged,
+      signups,
+      team,
+    ] = await Promise.all([
+      supabase
+        .from('open_questions')
+        .select('id', exactCountOnly)
+        .is('answered_at', null),
+      supabase
+        .from('knowledge_entries')
+        .select('id', exactCountOnly)
+        .eq('audience', 'buyers')
+        .eq('status', 'unconfirmed')
+        .is('replaced_by', null),
+      supabase
+        .from('product_facts')
+        .select('sku', exactCountOnly)
+        .neq('value', 'unknown')
+        .is('confirmed_at', null),
+      countUnresolvedWords(supabase),
+      supabase
+        .from('screening_log')
+        .select('id', exactCountOnly)
+        .eq('status', 'held'),
+      supabase
+        .from('signups')
+        .select('id', exactCountOnly)
+        .eq('status', 'pending'),
+      supabase
+        .from('supplier_orders')
+        .select('id', exactCountOnly)
+        .eq('status', 'waiting'),
+    ]);
 
-    const questions =
-      openQuestions.error || unconfirmedAnswers.error
+    const knowledge =
+      unconfirmedAnswers.error || unconfirmedFacts.error
         ? 0
-        : (openQuestions.count ?? 0) + (unconfirmedAnswers.count ?? 0);
+        : (unconfirmedAnswers.count ?? 0) + (unconfirmedFacts.count ?? 0);
 
     return {
-      questions,
+      questions: openQuestions.error ? 0 : (openQuestions.count ?? 0),
+      knowledge,
       words,
       flagged: flagged.count ?? 0,
       signups: signups.count ?? 0,
