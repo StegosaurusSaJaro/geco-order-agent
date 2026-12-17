@@ -44,15 +44,38 @@ export default async function ActivityPage({
     supabase.from('team_settings').select('agents_paused').limit(1),
     supabase.from('agent_actions').select('id', { count: 'exact', head: true }),
   ]);
-  const pages = pageWindow(requestedPage, countRes.count ?? 0, LIST_PAGE_SIZE);
-  const actionsRes = countRes.error
-    ? { data: null, error: countRes.error }
-    : await supabase
-        .from('agent_actions')
-        .select('id, agent, action, reason, result, created_at')
-        .order('created_at', { ascending: false })
-        .order('id', { ascending: false })
-        .range((pages.page - 1) * LIST_PAGE_SIZE, pages.page * LIST_PAGE_SIZE - 1);
+  const fetchActions = (page = 1) =>
+    supabase
+      .from('agent_actions')
+      .select('id, agent, action, reason, result, created_at')
+      .order('created_at', { ascending: false })
+      .order('id', { ascending: false })
+      .range((page - 1) * LIST_PAGE_SIZE, page * LIST_PAGE_SIZE - 1);
+  let pages = pageWindow(requestedPage, countRes.count ?? 0, LIST_PAGE_SIZE);
+  let actionsRes = countRes.error
+    ? {
+        data: null,
+        error: {
+          ...countRes.error,
+          message: countRes.error.message || 'Could not load the activity list. Reload the page to try again.',
+        },
+      }
+    : await fetchActions(pages.page);
+  if (actionsRes.error?.code === 'PGRST103') {
+    const recountRes = await supabase
+      .from('agent_actions')
+      .select('id', { count: 'exact', head: true });
+    pages = pageWindow(requestedPage, recountRes.count ?? 0, LIST_PAGE_SIZE);
+    actionsRes = recountRes.error
+      ? {
+        data: null,
+        error: {
+          ...recountRes.error,
+          message: recountRes.error.message || 'Could not load the activity list. Reload the page to try again.',
+        },
+      }
+      : await fetchActions(pages.page);
+  }
 
   const settingsRow = (settingsRes.data as Array<{ agents_paused?: boolean }> | null)?.[0];
   const settingsOk = !settingsRes.error && settingsRow != null;
