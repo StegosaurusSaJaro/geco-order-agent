@@ -69,6 +69,16 @@ type ProductRow = {
   units_of_measure: { name: string } | { name: string }[] | null;
 };
 
+type SentOrderRow = {
+  id: string;
+};
+
+type SentOrderLineRow = {
+  sku: string;
+  pack_size: number | string;
+  approved_packs: number | null;
+};
+
 type SupabaseServerClient = Awaited<ReturnType<typeof requireUser>>['supabase'];
 
 async function InventoryContent({
@@ -82,13 +92,33 @@ async function InventoryContent({
   category: string;
   q: string;
 }) {
-  const { data, error } = await supabase
-    .from('products')
-    .select(
-      'sku, name, category, unit_code, list_price, stock_qty, units_of_measure(name)'
-    )
-    .eq('active', true)
-    .order('sku', { ascending: true });
+  const [{ data, error }, { data: sentOrdersData }] = await Promise.all([
+    supabase
+      .from('products')
+      .select(
+        'sku, name, category, unit_code, list_price, stock_qty, units_of_measure(name)'
+      )
+      .eq('active', true)
+      .order('sku', { ascending: true }),
+    supabase.from('supplier_orders').select('id').eq('status', 'sent'),
+  ]);
+
+  const sentOrderIds = ((sentOrdersData ?? []) as SentOrderRow[]).map(
+    (order) => order.id
+  );
+  const onTheWayBySku = new Map<string, number>();
+
+  if (sentOrderIds.length > 0) {
+    const { data: orderLinesData } = await supabase
+      .from('supplier_order_lines')
+      .select('sku, pack_size, approved_packs')
+      .in('supplier_order_id', sentOrderIds);
+
+    for (const line of (orderLinesData ?? []) as SentOrderLineRow[]) {
+      const qty = (line.approved_packs ?? 0) * Number(line.pack_size);
+      onTheWayBySku.set(line.sku, (onTheWayBySku.get(line.sku) ?? 0) + qty);
+    }
+  }
 
   const allProducts = ((data ?? []) as ProductRow[])
     .map((row) => ({
@@ -176,6 +206,7 @@ async function InventoryContent({
                 <TableHead className="hidden md:table-cell">Category</TableHead>
                 <TableHead className="hidden md:table-cell">Unit</TableHead>
                 <TableHead className="text-right">Price</TableHead>
+                <TableHead className="text-right">On the way</TableHead>
                 <TableHead className="text-right pr-4 md:pr-6">Stock</TableHead>
               </TableRow>
             </TableHeader>
@@ -188,7 +219,7 @@ async function InventoryContent({
                     {showCategoryHeading && (
                       <TableRow className="bg-muted/30 hover:bg-muted/30">
                         <TableCell
-                          colSpan={6}
+                          colSpan={7}
                           className="pl-4 md:pl-6 py-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground"
                         >
                           {product.categoryLabel}
@@ -202,6 +233,7 @@ async function InventoryContent({
                       unitCode={product.unitCode}
                       unitName={product.unitName}
                       listPrice={product.listPrice}
+                      onTheWayQty={onTheWayBySku.get(product.sku) ?? 0}
                       initialQty={product.stockQty}
                     />
                   </Fragment>

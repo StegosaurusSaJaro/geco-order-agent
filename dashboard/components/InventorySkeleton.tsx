@@ -30,6 +30,7 @@ export function InventorySkeleton() {
               <TableHead className="hidden md:table-cell">Category</TableHead>
               <TableHead className="hidden md:table-cell">Unit</TableHead>
               <TableHead className="text-right">Price</TableHead>
+              <TableHead className="text-right">On the way</TableHead>
               <TableHead className="text-right pr-4 md:pr-6">Stock</TableHead>
             </TableRow>
           </TableHeader>
@@ -50,6 +51,9 @@ export function InventorySkeleton() {
                 </TableCell>
                 <TableCell className="py-3 text-right">
                   <Skeleton className="ml-auto h-4 w-16" />
+                </TableCell>
+                <TableCell className="py-3 text-right">
+                  <Skeleton className="ml-auto h-4 w-12" />
                 </TableCell>
                 <TableCell className="pr-4 md:pr-6 py-3">
                   <div className="flex justify-end gap-2">

@@ -17,6 +17,7 @@ type StockRowProps = {
   unitCode: string;
   unitName: string | null;
   listPrice: number;
+  onTheWayQty: number;
   initialQty: number;
 };
 
@@ -27,6 +28,7 @@ export function StockRow({
   unitCode,
   unitName,
   listPrice,
+  onTheWayQty,
   initialQty,
 }: StockRowProps) {
   const initialState: StockUpdateState = {
@@ -88,6 +90,9 @@ export function StockRow({
       </TableCell>
       <TableCell className="text-right font-mono tabular-nums text-[13px]">
         {formatCurrency(listPrice)}
+      </TableCell>
+      <TableCell className="text-right font-mono tabular-nums text-[13px] text-muted-foreground">
+        {onTheWayQty > 0 ? onTheWayQty : '—'}
       </TableCell>
       <TableCell className="pr-4 md:pr-6 text-right">
         <div className="inline-flex items-center justify-end gap-2">
