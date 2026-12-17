@@ -27,33 +27,35 @@ TAUGHT_OUTCOMES = {"started", "added", "ask_amount"}
 MIN_TAUGHT_SHARE = 0.5
 
 
+SKU_UNSET_WORDS = {"vitasoy", "quaker", "mutti"}
+
+
 class ScriptedReader(Reader):
     case: dict
+    shop_words: frozenset[str] = frozenset()
 
-    def _line(self, text: str, sku: str, quantity: Decimal, unit: str, word: str | None):
+    def _line(self, expected: dict):
         line_class = typing.get_args(self.schema.model_fields["lines"].annotation)[0]
-        unmatched = word is not None
+        words, sku = expected["words"], expected["sku"]
+        asked = learning.normalize_word(words) in self.shop_words
+        sku_unset = asked and learning.normalize_word(words) in SKU_UNSET_WORDS
         return line_class(
-            raw_text=f"{quantity} {word}" if unmatched else text,
-            product_words=word or "",
+            raw_text=f"{expected['quantity']} {words}",
+            product_words=words,
             customer_wants="",
             closest_product=sku,
             difference="",
-            difference_kind="brand_or_nickname" if unmatched else "same_words",
-            question="did_you_mean" if unmatched else "none",
-            sku=learning.NO_MATCH if unmatched else sku,
-            quantity=float(quantity),
-            unit=learning.NO_MATCH if unmatched else unit,
+            difference_kind="brand_or_nickname" if asked else "same_words",
+            question="did_you_mean" if asked else "none",
+            sku=learning.NO_MATCH if sku_unset else sku,
+            quantity=float(Decimal(str(expected["quantity"]))),
+            unit=learning.NO_MATCH if sku_unset else expected["unit"],
             buyer_unit="none",
-            suggestions=[sku] if unmatched else [],
+            suggestions=[sku] if sku_unset else [],
         )
 
     async def run_agent(self, model, parts):
-        taught = {sku: word for word, sku in self.case["teach"].items()}
-        lines = [
-            self._line(self.case["text"], e["sku"], Decimal(str(e["quantity"])), e["unit"], taught.get(e["sku"]))
-            for e in self.case["expected"]
-        ]
+        lines = [self._line(e) for e in self.case["expected"]]
         return self.schema(intent="order", po_number=None, lines=lines, reply="")
 
 
@@ -135,6 +137,8 @@ async def run(reader_factory, db, cases: list[dict]) -> tuple[list, list, list[t
         db.save_message(conversation_ids[i], "in", "customer", "text", case["text"]) for i, case in enumerate(cases)
     ]
     reader = reader_factory(db)
+    if isinstance(reader, ScriptedReader):
+        reader.shop_words = frozenset(learning.normalize_word(w) for case in cases for w in case["teach"])
     before, logged = await read_all(reader, db, customer, cases, message_ids, log=True)
     taught = teach_logged(db, customer, cases, conversation_ids, logged)
     after, _ = await read_all(reader, db, customer, cases, message_ids, log=False)
