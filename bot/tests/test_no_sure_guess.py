@@ -40,10 +40,68 @@ def asks(read, sku):
     return read.sku == learning.NO_MATCH and read.question == "did_you_mean" and read.suggestions[0] == sku
 
 
-@pytest.mark.parametrize("words", ["cold cuplets", "cuplets", "Cold Cuplets"])
-def test_a_word_not_in_the_catalog_asks(reader, monkeypatch, words):
-    (read,) = read_lines(reader, monkeypatch, line(COLD_CUP, words))
-    assert asks(read, COLD_CUP)
+@pytest.mark.parametrize(
+    "sku, words",
+    [
+        (COLD_CUP, "cold cuplets"),
+        (COLD_CUP, "cuplets"),
+        (COLD_CUP, "Cold Cuplets"),
+        ("DRG-FLR-5K", "rice flour"),
+        ("DRY-SOY-1L", "soy sauce"),
+        ("DRG-BRS-5K", "brown rice"),
+        ("COF-EAR-1K", "green tea"),
+        ("DRY-BTR-250", "batter"),
+        ("SAU-HNY-1L", "money"),
+        (COLD_CUP, "cola"),
+        ("SAU-CAR-750", "salt"),
+        ("COF-MAT-1K", "powder"),
+        (OAT_MILK, ""),
+    ],
+)
+def test_a_word_that_is_not_the_products_own_asks(reader, monkeypatch, sku, words):
+    (read,) = read_lines(reader, monkeypatch, line(sku, words))
+    assert asks(read, sku)
+
+
+def test_a_possessive_of_a_listed_word_adds(reader, monkeypatch):
+    (read,) = read_lines(reader, monkeypatch, line(OAT_MILK, "oatly's"))
+    assert read.sku == OAT_MILK
+    assert read.question == "none"
+
+
+def test_an_unlisted_word_for_a_line_already_on_the_draft_still_asks(bot, db, reader, monkeypatch):
+    answer(reader, monkeypatch, intent="order", reply="Got it.", lines=[line(COLD_CUP, "cold cups")])
+    first = run(bot.on_text(CAFE, CHAT, "two packs of cold cups"))
+    answer(
+        reader,
+        monkeypatch,
+        intent="order",
+        reply="Got it.",
+        lines=[line(COLD_CUP, "cold cuplets", quantity=3)],
+        edit_draft=True,
+    )
+    run(bot.on_text(CAFE, CHAT, "make it three cold cuplets"))
+    with db.pool.connection() as conn:
+        rows = [(r["sku"], r["quantity"]) for r in conn.execute("select sku, quantity from order_lines where order_id = %s", (first.order_id,))]
+    assert rows == [(COLD_CUP, 2)]
+
+
+def test_an_unlisted_buyer_word_asks_through_on_text_and_adds_nothing(bot, db, reader, monkeypatch):
+    answer(
+        reader,
+        monkeypatch,
+        intent="order",
+        reply="Got it.",
+        lines=[line(OAT_MILK, "oatside", quantity=3, unit="CTN12")],
+    )
+    run(bot.on_text(CAFE, CHAT, "3 bottles oatside"))
+    with db.pool.connection() as conn:
+        added = conn.execute(
+            "select count(*) as n from order_lines l join orders o on o.id = l.order_id where o.status = 'draft'"
+        ).fetchone()["n"]
+        logged = conn.execute("select question_kind from word_log where word = 'oatside'").fetchone()
+    assert added == 0
+    assert logged["question_kind"] == "did_you_mean"
 
 
 def test_cold_cuplets_adds_nothing_while_almond_meal_still_adds(bot, db, reader, monkeypatch):
@@ -76,7 +134,7 @@ def test_cold_cuplets_adds_nothing_while_almond_meal_still_adds(bot, db, reader,
         (ALMOND_MEAL, "Almond Meal"),
         (OAT_MILK, "oatly"),
         (CREAM, "whipping cream"),
-        (SUGAR, "castor sugar"),
+        (SUGAR, "caster sugar"),
         (SUGAR, "caster sugar 5kg"),
         ("COF-EAR-1K", "earlgrey"),
         ("DRY-ALM-1L", "almnd milk"),

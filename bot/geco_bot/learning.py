@@ -34,8 +34,9 @@ MIN_FUZZY_LENGTH = 4
 LONG_WORD_LENGTH = 8
 SHORT_WORD_EDITS = 1
 LONG_WORD_EDITS = 2
-MIN_PREFIX_LENGTH = 4
+MIN_PREFIX_LENGTH = 5
 UNPROMOTED_KINDS = frozenset({"different_product", "unclear"})
+POSSESSIVE = re.compile(r"['\u2019]s\b")
 WORD_SPLIT = re.compile(r"[^a-z0-9]+")
 MIN_STEMMED_LENGTH = 3
 QUESTION_KIND_MAP = {
@@ -91,7 +92,7 @@ def known_words_text(
 
 
 def word_tokens(text: str | None) -> list[str]:
-    plain = unicodedata.normalize("NFKD", (text or "").lower())
+    plain = POSSESSIVE.sub("", unicodedata.normalize("NFKD", (text or "").lower()))
     return [t for t in WORD_SPLIT.split("".join(c for c in plain if not unicodedata.combining(c))) if t]
 
 
@@ -113,30 +114,40 @@ def edit_distance(a: str, b: str) -> int:
     return previous[-1]
 
 
-def close_to_any(stem: str, allowed: frozenset[str]) -> bool:
-    if stem in allowed:
+def one_slip_apart(a: str, b: str) -> bool:
+    if len(a) == len(b):
+        diff = [i for i in range(len(a)) if a[i] != b[i]]
+        return len(diff) == 2 and diff[1] == diff[0] + 1 and a[diff[0]] == b[diff[1]] and a[diff[1]] == b[diff[0]]
+    short, long = sorted((a, b), key=len)
+    return len(long) - len(short) == 1 and any(long[:i] + long[i + 1 :] == short for i in range(len(long)))
+
+
+def spelled_like(stem: str, own: frozenset[str], catalog_words: frozenset[str]) -> bool:
+    if stem in own:
         return True
-    if len(stem) < MIN_FUZZY_LENGTH:
+    if len(stem) < MIN_FUZZY_LENGTH or stem in catalog_words:
         return False
-    limit = LONG_WORD_EDITS if len(stem) >= LONG_WORD_LENGTH else SHORT_WORD_EDITS
+    if len(stem) >= LONG_WORD_LENGTH:
+        return any(edit_distance(stem, word) <= LONG_WORD_EDITS for word in own)
     return any(
-        edit_distance(stem, word) <= limit
-        or (len(stem) >= MIN_PREFIX_LENGTH and word.startswith(stem))
-        for word in allowed
+        one_slip_apart(stem, word) or (len(stem) >= MIN_PREFIX_LENGTH and word.startswith(stem))
+        for word in own
     )
 
 
-def catalog_stems(catalog_by_sku: dict[str, dict]) -> frozenset[str]:
+def product_stems(product: dict) -> frozenset[str]:
     stems = set()
-    for product in catalog_by_sku.values():
-        texts = [product.get("name"), *(product.get("aliases") or [])]
-        texts += [product.get("unit_name")]
-        for text in texts:
-            tokens = word_tokens(text)
-            stems.update(stem_word(t) for t in tokens)
-            stems.update(stem_word(a + b) for a, b in zip(tokens, tokens[1:]))
-        stems.update(stem_word(t) for t in word_tokens(re.sub(r"\d+", " ", product.get("unit_code") or "")))
+    texts = [product.get("name"), *(product.get("aliases") or []), product.get("unit_name"), product.get("category")]
+    for text in texts:
+        tokens = word_tokens(text)
+        stems.update(stem_word(t) for t in tokens)
+        stems.update(stem_word(a + b) for a, b in zip(tokens, tokens[1:]))
+    stems.update(stem_word(t) for t in word_tokens(re.sub(r"\d+", " ", product.get("unit_code") or "")))
     return frozenset(stems)
+
+
+def catalog_stems(catalog_by_sku: dict[str, dict]) -> frozenset[str]:
+    return frozenset().union(*(product_stems(product) for product in catalog_by_sku.values()))
 
 
 def learned_stems(known_words: dict[str, str] | None, sku: str) -> frozenset[str]:
@@ -145,21 +156,22 @@ def learned_stems(known_words: dict[str, str] | None, sku: str) -> frozenset[str
     )
 
 
-def unlisted_words(
+def fails_word_check(
     line,
     known_words: dict[str, str] | None,
     catalog_by_sku: dict[str, dict],
-) -> list[str]:
-    allowed = catalog_stems(catalog_by_sku) | learned_stems(known_words, line.sku)
+) -> bool:
+    own = product_stems(catalog_by_sku[line.sku]) | learned_stems(known_words, line.sku)
+    catalog_words = catalog_stems(catalog_by_sku)
     skipped = SMALL_WORDS | PACK_WORDS | DESCRIBING_WORDS
-    return [
-        token
-        for token in word_tokens(getattr(line, "product_words", ""))
-        if not any(c.isdigit() for c in token)
-        and token not in skipped
-        and stem_word(token) not in skipped
-        and not close_to_any(stem_word(token), allowed)
+    text = getattr(line, "product_words", "") or line.raw_text
+    content = [
+        stem_word(token)
+        for token in word_tokens(text)
+        if not any(c.isdigit() for c in token) and token not in skipped and stem_word(token) not in skipped
     ]
+    matched = [spelled_like(stem, own, catalog_words) for stem in content]
+    return not matched or not all(matched)
 
 
 def resolve_line(
@@ -168,21 +180,23 @@ def resolve_line(
     catalog_by_sku: dict[str, dict] | None = None,
     draft_skus: frozenset[str] | None = None,
 ):
+    promoted = False
     if (
         catalog_by_sku
         and line.sku in catalog_by_sku
         and line.question == "none"
         and getattr(line, "difference_kind", None) not in UNPROMOTED_KINDS
-        and unlisted_words(line, known_words, catalog_by_sku)
+        and fails_word_check(line, known_words, catalog_by_sku)
     ):
         line = line.model_copy(update={"question": "did_you_mean"})
+        promoted = True
     updates = {}
     if getattr(line, "difference_kind", None) == "different_product" and line.question != "which_one":
         updates["sku"] = NO_MATCH
         updates["question"] = "not_sold"
     elif line.question == "which_one" and line.sku != NO_MATCH:
         updates["sku"] = NO_MATCH
-    elif line.question == "did_you_mean" and line.sku != NO_MATCH and draft_skus and line.sku in draft_skus:
+    elif line.question == "did_you_mean" and line.sku != NO_MATCH and draft_skus and line.sku in draft_skus and not promoted:
         updates["question"] = "none"
         updates["suggestions"] = []
     elif line.question == "did_you_mean" and line.sku != NO_MATCH:
