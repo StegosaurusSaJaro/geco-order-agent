@@ -172,6 +172,7 @@ def test_card_applied_twice_changes_nothing_the_second_time(db):
 def test_pause_and_resume_cards_are_applied(db):
     _seed_prototype(db)
     active, paused = customer_id(db, "Corner Cafe"), customer_id(db, "Juice Bar")
+    scalar(db, "update customers set follow_ups_stopped_by = 'staff' where id = %s returning 1", paused)
     pause_id = make_card(db, "follow_ups", active, {"paused": False}, {"paused": True})
     resume_id = make_card(db, "follow_ups", paused, {"paused": True}, {"paused": False})
 
@@ -180,6 +181,91 @@ def test_pause_and_resume_cards_are_applied(db):
 
     assert scalar(db, "select follow_ups_stopped_at is not null from customers where id = %s", active) is True
     assert scalar(db, "select follow_ups_stopped_at is null from customers where id = %s", paused) is True
+
+
+def test_resume_card_is_refused_when_the_buyer_stopped_follow_ups(db):
+    _seed_prototype(db)
+    paused = customer_id(db, "Juice Bar")
+    scalar(db, "update customers set follow_ups_stopped_by = 'buyer' where id = %s returning 1", paused)
+    card_id = make_card(db, "follow_ups", paused, {"paused": True}, {"paused": False})
+
+    assert apply(db, card_id)["result"] == "Refused"
+
+    assert scalar(db, "select follow_ups_stopped_at is not null from customers where id = %s", paused) is True
+
+
+def test_resume_card_for_a_stop_with_no_recorded_source_is_refused(db):
+    _seed_prototype(db)
+    paused = customer_id(db, "Juice Bar")
+    card_id = make_card(db, "follow_ups", paused, {"paused": True}, {"paused": False})
+
+    assert apply(db, card_id)["result"] == "Refused"
+
+
+def test_pause_card_records_staff_and_resume_card_then_clears_it(db):
+    _seed_prototype(db)
+    active = customer_id(db, "Corner Cafe")
+    pause_id = make_card(db, "follow_ups", active, {"paused": False}, {"paused": True})
+    resume_id = make_card(db, "follow_ups", active, {"paused": True}, {"paused": False})
+
+    assert apply(db, pause_id)["result"] == "Done"
+    assert scalar(db, "select follow_ups_stopped_by from customers where id = %s", active) == "staff"
+    assert apply(db, resume_id)["result"] == "Done"
+    assert scalar(db, "select follow_ups_stopped_by is null and follow_ups_stopped_at is null from customers where id = %s", active) is True
+
+
+def cancel(db, card_id: int, staff_id: str = STAFF_ID) -> dict:
+    with acting_as(db, "authenticated", staff_id) as conn:
+        return conn.execute("select cancel_change_card(%s)", (card_id,)).fetchone()["cancel_change_card"]
+
+
+def test_anon_and_bot_cannot_cancel_a_card(db):
+    _seed_prototype(db)
+    card_id = make_card(db, "stock", OAT_SKU, 60, 45)
+
+    for role in ("anon", "service_role"):
+        with pytest.raises(errors.InsufficientPrivilege), acting_as(db, role) as conn:
+            conn.execute("select cancel_change_card(%s)", (card_id,))
+    with pytest.raises(errors.InsufficientPrivilege), acting_as(db, "authenticated") as conn:
+        conn.execute("select cancel_change_card(%s)", (card_id,))
+    assert card_row(db, card_id)["status"] == "pending"
+
+
+def test_cancel_marks_a_pending_card_cancelled_and_logs_who(db):
+    _seed_prototype(db)
+    card_id = make_card(db, "stock", OAT_SKU, 60, 45)
+
+    assert cancel(db, card_id)["result"] == "Cancelled"
+
+    row = card_row(db, card_id)
+    assert (row["status"], str(row["confirmed_by"])) == ("cancelled", STAFF_ID) and row["confirmed_at"] is not None
+    assert stock(db) == 60
+
+
+def test_apply_on_a_cancelled_card_changes_nothing(db):
+    _seed_prototype(db)
+    card_id = make_card(db, "stock", OAT_SKU, 60, 45)
+    cancel(db, card_id)
+
+    assert apply(db, card_id, OTHER_STAFF_ID)["result"] == "Cancelled"
+
+    assert stock(db) == 60
+    assert str(card_row(db, card_id)["confirmed_by"]) == STAFF_ID
+
+
+def test_cancel_on_a_decided_card_returns_the_stored_result_and_changes_nothing(db):
+    _seed_prototype(db)
+    card_id = make_card(db, "stock", OAT_SKU, 60, 45)
+    apply(db, card_id)
+
+    assert cancel(db, card_id, OTHER_STAFF_ID)["result"] == "Done"
+
+    assert (card_row(db, card_id)["status"], stock(db)) == ("done", 45)
+
+
+def test_cancel_function_is_security_definer_with_pinned_search_path(db):
+    row = scalar(db, "select prosecdef and proconfig = array['search_path=pg_catalog, public, pg_temp'] from pg_proc where proname = 'cancel_change_card'")
+    assert row is True
 
 
 def test_follow_up_card_is_stale_when_the_setting_changed(db):
@@ -301,6 +387,7 @@ def test_cards_the_bot_makes_are_applied_by_the_function(db, monkeypatch):
         conn.execute("update products set stock_qty = 60.5 where sku = %s", (OAT_SKU,))
     account = customer_id(db, "Corner Cafe")
     paused = customer_id(db, "Juice Bar")
+    scalar(db, "update customers set follow_ups_stopped_by = 'staff' where id = %s returning 1", paused)
     order_id = _sent_order(db)
 
     assert _confirm_made_card(db, monkeypatch, {"kind": "stock", "sku": OAT_SKU, "quantity": 45})["result"] == "Done"

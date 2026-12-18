@@ -131,6 +131,21 @@ def test_stop_blocks_messages(db):
     assert scalar(db, "select claimed_at is null from follow_ups where id = %s", f1) is True
 
 
+def test_buyer_stop_after_a_staff_pause_becomes_the_buyers(db):
+    customer = db.customer_by_telegram_id(CAFE)
+    db.conversation_id(customer.id, CHAT)
+    follow_up_id = store.insert_follow_up(db, customer.id, None, "reminder")
+    with db.pool.connection() as conn:
+        conn.execute(
+            "update customers set follow_ups_stopped_at = now(), follow_ups_stopped_by = 'staff' where id = %s::uuid",
+            (customer.id,),
+        )
+
+    assert db.stop_follow_ups(follow_up_id, CHAT) is True
+
+    assert scalar(db, "select follow_ups_stopped_by from customers where id = %s::uuid", customer.id) == "buyer"
+
+
 def test_one_offer_a_week(db):
     customer = db.customer_by_telegram_id(CAFE)
     offer_id = _insert_offer(db, OAT, Decimal("10.00"), ends_at=BIZ_NOW + timedelta(days=30))

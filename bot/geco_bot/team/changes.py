@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 import json
 import math
@@ -8,7 +8,7 @@ import re
 from pydantic import BaseModel, Field
 
 from geco_bot.db import Database
-from geco_bot.team import answers
+from geco_bot.team import answers, calc, store
 
 CARD_KINDS = ("stock", "minimum_stock", "event", "follow_ups", "supplier_order_arrived")
 MAX_CARDS_PER_REPLY = 3
@@ -19,6 +19,9 @@ MAX_TARGET_LABEL_LEN = 200
 MAX_SUMMARY_LEN = 500
 MAX_EVENT_PRODUCTS = 50
 MULTIPLIER_STEP = Decimal("0.01")
+EVENT_DATE_YEARS_BACK = 1
+EVENT_DATE_YEARS_AHEAD = 2
+DAYS_PER_YEAR = 365
 
 NOT_FROM_CHAT_PAGES = {
     "price": "/inventory",
@@ -38,6 +41,8 @@ NOT_FROM_CHAT_WHAT = {
 CARD_READY_REPLY = "I made {count} Change Card(s) below. Nothing changes until you tap Confirm on a card."
 NO_CARD_REPLY = "I did not make a Change Card."
 UNSUPPORTED_REPLY = "I can only make Change Cards for stock, minimum stock, Events, follow-ups and supplier orders arriving."
+BUYER_STOPPED_REPLY = "The Buyer at {name} turned follow-ups off, and only they can turn them back on."
+DUPLICATE_EVENT_NAME_REPLY = "{name} is already an Event name. Pick a different name or change that Event."
 TYPED_CONFIRMATION_REPLY = "A typed reply changes nothing. Tap Confirm on a Change Card to make a change."
 TOO_MANY_CARDS_PROBLEM = f"Only {MAX_CARDS_PER_REPLY} changes at a time."
 
@@ -151,7 +156,7 @@ def _find_account(db: Database, text: str | None) -> tuple[dict | None, str | No
     wanted = (text or "").strip()
     if not wanted:
         return None, "Which Account?"
-    rows = _query(db, "select id::text as id, name, (follow_ups_stopped_at is not null) as paused from customers where lower(name) = lower(%s)", wanted)
+    rows = _query(db, "select id::text as id, name, (follow_ups_stopped_at is not null) as paused, follow_ups_stopped_by from customers where lower(name) = lower(%s)", wanted)
     if not rows:
         return None, "That is not an Account."
     if len(rows) > 1:
@@ -168,7 +173,9 @@ def _follow_ups_card(db: Database, proposal: ChangeProposal) -> _Outcome:
     if account["paused"] == proposal.paused:
         state = "paused" if proposal.paused else "on"
         return _Outcome(problem=f"Follow-ups for {account['name']} are already {state}.")
-    summary = f"Follow-ups for {account['name']}: {'on' if account['paused'] else 'paused'} to {'paused' if proposal.paused else 'on'}"
+    if account["paused"] and account["follow_ups_stopped_by"] != "staff":
+        return _Outcome(problem=BUYER_STOPPED_REPLY.format(name=account["name"]))
+    summary = f"Follow-ups for {account['name']}: {'paused' if account['paused'] else 'on'} to {'paused' if proposal.paused else 'on'}"
     return _Outcome(
         _Built("follow_ups", account["id"], account["name"], summary, {"paused": account["paused"]}, {"paused": proposal.paused})
     )
@@ -209,9 +216,15 @@ def _supplier_order_card(db: Database, proposal: ChangeProposal) -> _Outcome:
 
 def _parse_date(text: str | None, label: str) -> tuple[date | None, str | None]:
     try:
-        return date.fromisoformat((text or "").strip()), None
+        parsed = date.fromisoformat((text or "").strip())
     except ValueError:
         return None, f"{label} must be a real date as YYYY-MM-DD."
+    today = datetime.now(calc.MANILA_TZ).date()
+    earliest = today - timedelta(days=DAYS_PER_YEAR * EVENT_DATE_YEARS_BACK)
+    latest = today + timedelta(days=DAYS_PER_YEAR * EVENT_DATE_YEARS_AHEAD)
+    if not earliest <= parsed <= latest:
+        return None, f"{label} must be between {earliest.isoformat()} and {latest.isoformat()}."
+    return parsed, None
 
 
 def _event_json(row: dict) -> dict:
@@ -355,8 +368,10 @@ def make_cards(db: Database, goal_id: int, proposals: list[ChangeProposal]) -> C
             result.problems.append(outcome.problem or UNSUPPORTED_REPLY)
             continue
         built = outcome.built
-        key = (built.kind, built.target_id, built.target_label if built.target_id is None else "")
+        key = (built.kind, built.target_id, built.target_label.lower() if built.target_id is None else "")
         if key in seen:
+            if built.target_id is None:
+                result.problems.append(DUPLICATE_EVENT_NAME_REPLY.format(name=built.target_label))
             continue
         seen.add(key)
         card_id = _save_card(db, goal_id, built)
@@ -377,8 +392,21 @@ def answer_changes(db: Database, goal_id: int, proposals: list[ChangeProposal]) 
     result = make_cards(db, goal_id, proposals)
     lines = [CARD_READY_REPLY.format(count=len(result.cards))] if result.cards else [NO_CARD_REPLY]
     lines.extend(dict.fromkeys(result.problems))
-    view = {**answers.empty_advice_view(), "key": "change", "links": answers.clean_page_links(result.links), "cards": result.cards}
+    view = {
+        **answers.empty_advice_view(),
+        "advice_only": not result.cards,
+        "key": "change",
+        "links": answers.clean_page_links(result.links),
+        "cards": result.cards,
+    }
     return "\n".join(lines), view
+
+
+def has_pending_card(db: Database) -> bool:
+    goal_ids = [message["id"] for message in store.load_recent_chat_messages(db)]
+    if not goal_ids:
+        return False
+    return bool(_query(db, "select 1 from change_cards where status = 'pending' and goal_id = any(%s) limit 1", goal_ids))
 
 
 def typed_confirmation_reply() -> tuple[str, dict]:
