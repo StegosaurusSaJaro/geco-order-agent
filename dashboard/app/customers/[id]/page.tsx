@@ -36,7 +36,7 @@ export default async function CustomerProfilePage({
   const { supabase, user } = await requireUser();
   const requestedPage = parsePage(await searchParams);
   const { customer, orders, lines, error } = await fetchCustomerProfile(supabase, id);
-  const breadcrumb = [{ label: 'Customers', href: '/customers' }, { label: customer?.name ?? 'Customer' }];
+  const breadcrumb = [{ label: 'Accounts', href: '/customers' }, { label: customer?.name ?? 'Account' }];
 
   if (!customer && !error) notFound();
 
@@ -61,7 +61,7 @@ export default async function CustomerProfilePage({
         ['Contact', customer.contact_name || '—'],
         ['Phone', customer.phone || '—'],
         ['Delivery address', customer.delivery_address || '—'],
-        ['Customer since', formatDateTime(customer.created_at)],
+        ['Account since', formatDateTime(customer.created_at)],
       ] as const)
     : [];
 
@@ -69,7 +69,7 @@ export default async function CustomerProfilePage({
     <AppShell email={user.email} active="customers" breadcrumb={breadcrumb}>
       <div>
         <h1 className="text-[22px] font-semibold tracking-[-0.025em] leading-tight">
-          {customer?.name ?? 'Customer'}
+          {customer?.name ?? 'Account'}
         </h1>
         <p className="mt-0.5 text-sm text-muted-foreground">
           Counts and totals include confirmed and fulfilled orders only.
@@ -79,7 +79,7 @@ export default async function CustomerProfilePage({
       {error ? (
         <Alert variant="destructive">
           <AlertCircle className="size-4" />
-          <AlertDescription>Failed to load customer: {error}</AlertDescription>
+          <AlertDescription>Failed to load account: {error}</AlertDescription>
         </Alert>
       ) : null}
 
