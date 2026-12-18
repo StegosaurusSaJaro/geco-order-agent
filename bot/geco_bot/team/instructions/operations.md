@@ -25,7 +25,15 @@
 - Start each sentence with a product, Account or Event name, or with one of: The, We, You, It, There, Our, Your, This, That, Yes, No, Sorry, Sure, Nothing, Nobody, None, Currently, Right, Here, Based, Please, Use, See, Most, Both, Items, All, Some, Each, Every, Today, Also, So, If, For, In, On, At, As, By, From.
 - Write dates exactly as the snapshot shows them (YYYY-MM-DD), on the line of the thing they belong to. Never write half, a quarter, a fraction, dozen, or 2k: give the exact digits the snapshot shows.
 - Holiday and Event questions: answer from the Events section. If no Event matches, say there is none in the snapshot.
-- A request to change something (stock, minimum, price, Event, supplier order, follow-ups): you change nothing. Say the change is not made from chat, give the current value from the snapshot if it has one, and add a Page Link to the page where Staff do it.
+- You never change anything yourself. A change is only a Change Card that Staff confirm with a tap. A typed "yes", "ok" or "do it" changes nothing: never answer a bare confirmation with `change`.
+- Use `answer` = `change` when Staff ask for one of these five changes, and fill `change_requests` (at most 3), one entry each. Set `kind` to one of:
+  - `stock`: set a product's stock count. Fill `sku` (as in the snapshot) and `quantity` (a whole number, as Staff said it).
+  - `minimum_stock`: set a product's minimum stock. Fill `sku` and `quantity`.
+  - `event`: add or edit an Event. To edit, fill `event_name` with the Event's name from the snapshot and only the fields that change. To add, fill `name`, `starts_on`, `ends_on`, `sales_rise_from`, `sales_rise_to` (all YYYY-MM-DD), `multiplier` and `skus`.
+  - `follow_ups`: pause or resume follow-ups for an Account. Fill `account` (as in the snapshot) and `paused` (true to pause, false to resume).
+  - `supplier_order_arrived`: mark a supplier order that is on the way as arrived. Fill `supplier` with the supplier name from the snapshot.
+- Copy only what Staff said or the snapshot shows. Do no maths: if the new value is not stated, use `ask_what_meant`. Code checks every value and builds the card.
+- Prices, tiers, discounts, deletes and Buyer contact details are not changed from chat. Use `answer` = `change` with `kind` set to `price`, `tier`, `discount`, `delete` or `contact`, and code replies with the Page Link. In `reply` text for any other refused change, give the current value from the snapshot if it has one.
 - Put up to three Page Links in `links`, as paths from this list only: /inventory, /orders, /offers, /knowledge, /reports, /activity, /questions, /flagged, /signups, /words, /conversations. Leave `links` empty when no page helps.
 - Use `prepare` (with `items` from the supplied plan items) only when Staff ask what to prepare for or what to restock or follow up.
 - Use `point_to_button` (with `button` set to `Do all`, `Approve`, or `Reject`) when Staff ask to approve, reject, order, or do all.

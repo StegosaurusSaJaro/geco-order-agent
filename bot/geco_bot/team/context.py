@@ -5,7 +5,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from geco_bot.db import Database
-from geco_bot.team import agents, store
+from geco_bot.team import agents, changes, store
 
 MAX_BRIEFING_REPLY_LEN = 500
 MAX_CHAT_REPLY_LEN = 1500
@@ -19,6 +19,7 @@ CHAT_DECISION_ANSWERS = (
     "saved_offers",
     "prepare",
     "progress",
+    "change",
     "point_to_button",
     "ask_what_meant",
     "cannot_help",
@@ -35,6 +36,7 @@ class ChatDecision(BaseModel):
         "saved_offers",
         "prepare",
         "progress",
+        "change",
         "point_to_button",
         "ask_what_meant",
         "cannot_help",
@@ -45,6 +47,7 @@ class ChatDecision(BaseModel):
     items: list[agents.OperationsPlanItem] = Field(default_factory=list)
     reply: str | None = Field(default=None, max_length=MAX_CHAT_REPLY_LEN)
     links: list[str] = Field(default_factory=list)
+    change_requests: list[changes.ChangeProposal] = Field(default_factory=list, max_length=changes.MAX_CARDS_PER_REPLY)
 
 
 def build_briefing(
