@@ -14,6 +14,9 @@ WORK_HOURS = 9
 LOCAL_TIME_ZONE = "Asia/Manila"
 LINE_VERSION = 1
 QTY_SPREAD = 3
+CHRISTMAS_RISE = "1.45"
+CHRISTMAS_RISE_DAYS = ("2025-12-15", "2025-12-31")
+CHRISTMAS_SKUS = ("DRY-CRM-1L", "DRY-BTR-250", "DRG-CHOC-1K", "COF-ARB-1K", "SAU-CAR-750", "PKG-CUP12-50")
 
 BUYER_SKUS = {
     "10000000-0000-4000-8000-000000000001": ("COF-ARB-1K", "DRY-WHL-1L", "PKG-CUP8-50", "PKG-LID-50"),
@@ -48,6 +51,8 @@ def render():
     )
     first_day = WINDOWS[0][0]
     qty_span = QTY_MAX - QTY_MIN + 1
+    rise_skus = ", ".join(f"'{sku}'" for sku in CHRISTMAS_SKUS)
+    rise_start, rise_end = CHRISTMAS_RISE_DAYS
     return f"""begin;
 
 create temp table sample_buyers (customer_id uuid, sku text, position int) on commit drop;
@@ -87,17 +92,23 @@ from (
 group by kind, sku;
 
 create temp table sample_lines on commit drop as
-select row_number() over (partition by o.id order by b.position) as line_no, o.id as order_id, b.sku, p.unit_code,
-  tp.unit_price,
-  case when m.median_qty is null then {QTY_MIN} + {stable_hash("b.customer_id::text || b.sku", qty_span)}
-    else greatest(1, m.median_qty + {stable_hash("b.customer_id::text || b.sku", QTY_SPREAD)} - 1) end as quantity
-from sample_orders o
-join sample_buyers b on b.customer_id = o.customer_id
-join public.customers c on c.id = o.customer_id
-join public.products p on p.sku = b.sku and p.active
-join public.tier_prices tp on tp.sku = p.sku and tp.tier_id = c.tier_id
-left join sample_medians m on m.kind = c.kind and m.sku = b.sku
-where b.position = 1 or {stable_hash("o.id::text || b.sku", SKIP_ONE_IN)} <> 0;
+select line_no, order_id, sku, unit_code, unit_price,
+  case when sku in ({rise_skus})
+      and (created_at at time zone '{LOCAL_TIME_ZONE}')::date between '{rise_start}'::date and '{rise_end}'::date
+    then round(base_quantity * {CHRISTMAS_RISE}::numeric) else base_quantity end as quantity
+from (
+  select row_number() over (partition by o.id order by b.position) as line_no, o.id as order_id, o.created_at, b.sku, p.unit_code,
+    tp.unit_price,
+    case when m.median_qty is null then {QTY_MIN} + {stable_hash("b.customer_id::text || b.sku", qty_span)}
+      else greatest(1, m.median_qty + {stable_hash("b.customer_id::text || b.sku", QTY_SPREAD)} - 1) end as base_quantity
+  from sample_orders o
+  join sample_buyers b on b.customer_id = o.customer_id
+  join public.customers c on c.id = o.customer_id
+  join public.products p on p.sku = b.sku and p.active
+  join public.tier_prices tp on tp.sku = p.sku and tp.tier_id = c.tier_id
+  left join sample_medians m on m.kind = c.kind and m.sku = b.sku
+  where b.position = 1 or {stable_hash("o.id::text || b.sku", SKIP_ONE_IN)} <> 0
+) base;
 
 insert into public.orders (id, customer_id, conversation_id, status, source, po_number, version, currency, total,
   review_reasons, confirmed_at, receipt_sent_at, created_at, updated_at)
@@ -108,12 +119,15 @@ select o.id, o.customer_id, o.conversation_id,
   o.created_at + interval '5 minutes', o.created_at + interval '6 minutes', o.created_at, o.created_at + interval '5 minutes'
 from sample_orders o
 where exists (select 1 from sample_lines l where l.order_id = o.id)
-on conflict (id) do nothing;
+on conflict (id) do update set total = excluded.total
+where public.orders.po_number like 'SAMPLE-%' and public.orders.total is distinct from excluded.total;
 
 insert into public.order_lines (order_id, version, line_no, sku, quantity, unit_code, unit_price, line_total)
 select order_id, 1, line_no, sku, quantity, unit_code, unit_price, unit_price * quantity
 from sample_lines
-on conflict do nothing;
+on conflict (order_id, version, line_no) do update set quantity = excluded.quantity, line_total = excluded.line_total
+where public.order_lines.quantity is distinct from excluded.quantity
+  or public.order_lines.line_total is distinct from excluded.line_total;
 
 commit;
 """

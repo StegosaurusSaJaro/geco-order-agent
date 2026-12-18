@@ -78,17 +78,23 @@ from (
 group by kind, sku;
 
 create temp table sample_lines on commit drop as
-select row_number() over (partition by o.id order by b.position) as line_no, o.id as order_id, b.sku, p.unit_code,
-  tp.unit_price,
-  case when m.median_qty is null then 2 + ((('x' || substr(md5(b.customer_id::text || b.sku), 1, 8))::bit(32)::bigint) % 3)::int
-    else greatest(1, m.median_qty + ((('x' || substr(md5(b.customer_id::text || b.sku), 1, 8))::bit(32)::bigint) % 3)::int - 1) end as quantity
-from sample_orders o
-join sample_buyers b on b.customer_id = o.customer_id
-join public.customers c on c.id = o.customer_id
-join public.products p on p.sku = b.sku and p.active
-join public.tier_prices tp on tp.sku = p.sku and tp.tier_id = c.tier_id
-left join sample_medians m on m.kind = c.kind and m.sku = b.sku
-where b.position = 1 or ((('x' || substr(md5(o.id::text || b.sku), 1, 8))::bit(32)::bigint) % 4)::int <> 0;
+select line_no, order_id, sku, unit_code, unit_price,
+  case when sku in ('DRY-CRM-1L', 'DRY-BTR-250', 'DRG-CHOC-1K', 'COF-ARB-1K', 'SAU-CAR-750', 'PKG-CUP12-50')
+      and (created_at at time zone 'Asia/Manila')::date between '2025-12-15'::date and '2025-12-31'::date
+    then round(base_quantity * 1.45::numeric) else base_quantity end as quantity
+from (
+  select row_number() over (partition by o.id order by b.position) as line_no, o.id as order_id, o.created_at, b.sku, p.unit_code,
+    tp.unit_price,
+    case when m.median_qty is null then 2 + ((('x' || substr(md5(b.customer_id::text || b.sku), 1, 8))::bit(32)::bigint) % 3)::int
+      else greatest(1, m.median_qty + ((('x' || substr(md5(b.customer_id::text || b.sku), 1, 8))::bit(32)::bigint) % 3)::int - 1) end as base_quantity
+  from sample_orders o
+  join sample_buyers b on b.customer_id = o.customer_id
+  join public.customers c on c.id = o.customer_id
+  join public.products p on p.sku = b.sku and p.active
+  join public.tier_prices tp on tp.sku = p.sku and tp.tier_id = c.tier_id
+  left join sample_medians m on m.kind = c.kind and m.sku = b.sku
+  where b.position = 1 or ((('x' || substr(md5(o.id::text || b.sku), 1, 8))::bit(32)::bigint) % 4)::int <> 0
+) base;
 
 insert into public.orders (id, customer_id, conversation_id, status, source, po_number, version, currency, total,
   review_reasons, confirmed_at, receipt_sent_at, created_at, updated_at)
@@ -99,11 +105,14 @@ select o.id, o.customer_id, o.conversation_id,
   o.created_at + interval '5 minutes', o.created_at + interval '6 minutes', o.created_at, o.created_at + interval '5 minutes'
 from sample_orders o
 where exists (select 1 from sample_lines l where l.order_id = o.id)
-on conflict (id) do nothing;
+on conflict (id) do update set total = excluded.total
+where public.orders.po_number like 'SAMPLE-%' and public.orders.total is distinct from excluded.total;
 
 insert into public.order_lines (order_id, version, line_no, sku, quantity, unit_code, unit_price, line_total)
 select order_id, 1, line_no, sku, quantity, unit_code, unit_price, unit_price * quantity
 from sample_lines
-on conflict do nothing;
+on conflict (order_id, version, line_no) do update set quantity = excluded.quantity, line_total = excluded.line_total
+where public.order_lines.quantity is distinct from excluded.quantity
+  or public.order_lines.line_total is distinct from excluded.line_total;
 
 commit;

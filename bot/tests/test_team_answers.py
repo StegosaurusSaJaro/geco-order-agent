@@ -1,5 +1,6 @@
 from datetime import date
 from decimal import Decimal
+import re
 
 import pytest
 
@@ -7,6 +8,16 @@ from conftest import REPO, scalar
 from geco_bot.team import agents, answers, calc, context, runner, snapshot, store
 from test_team_sql import staff_call
 from test_team_store import AS_OF, _seed_prototype
+
+SAMPLE_SQL_FILES = (REPO / "supabase/capstone_sample.sql", REPO / "supabase/capstone_orders.sql")
+SAMPLE_DAY = date(2026, 12, 22)
+SAMPLE_SKU = "COF-ARB-1K"
+
+
+def _load_sample_files(db):
+    with db.pool.connection() as conn:
+        for path in SAMPLE_SQL_FILES:
+            conn.execute(path.read_text(encoding="utf-8"))
 
 
 def _insert_question_turn(db, staff_text: str, reply: str) -> int:
@@ -382,7 +393,7 @@ def test_reply_does_not_start_with_advice_only_text():
         "Arabica Beans cost .",
         "Oat Milk minimum, stock 60.",
         "Oat Milk stock is two dozen.",
-        "Oat Milk stock is five score.",
+        "Oat Milk stock is seventy score.",
         "Oat Milk stock is a gross.",
         "Oat Milk stock is a couple.",
         "Oat Milk stock is 2k.",
@@ -495,3 +506,58 @@ def test_retry_that_switches_to_a_button_answer_is_kept(db, monkeypatch):
 
     assert result["reply_view"]["key"] == "point_to_button"
     assert "Approve" in result["reply"]
+
+
+def test_year_in_a_month_label_is_not_an_amount_on_the_last_year_snapshot(db):
+    _load_sample_files(db)
+    snap = snapshot.build_snapshot(db, SAMPLE_DAY)
+    line = next(line for line in snap.text.splitlines() if line.startswith(f"SKU {SAMPLE_SKU} |"))
+    name = line.split(" | ")[1]
+    december = re.search(r"sold December 2025 (\S+)", line).group(1)
+
+    assert answers.check_reply(f"{name} sold {december} in December 2025.", snap) is None
+    assert answers.check_reply(f"In December 2025 {name} sold {december}.", snap) is None
+    assert answers.check_reply("We have 2026 units in stock.", snap) is not None
+    assert answers.check_reply(f"{name} sold 2025 units.", snap) is not None
+
+
+@pytest.mark.parametrize(
+    "template, named",
+    [
+        ("{name} sold 183 in March 2024.", "March 2024"),
+        ("{name} sold 183 in December 2024.", "December 2024"),
+        ("{name} sold Dec 7777 units.", "December 7777"),
+        ("May 2026 units of {name} are in stock.", "May 2026"),
+    ],
+)
+def test_month_and_year_the_snapshot_does_not_hold_is_refused(db, template, named):
+    _load_sample_files(db)
+    snap = snapshot.build_snapshot(db, SAMPLE_DAY)
+    name = next(line for line in snap.text.splitlines() if line.startswith(f"SKU {SAMPLE_SKU} |")).split(" | ")[1]
+
+    reason = answers.check_reply(template.format(name=name), snap)
+
+    assert reason is not None
+    assert "months that are not in the snapshot" in reason
+    assert f"months that are not in the snapshot: {named}" in reason
+
+
+def test_month_and_year_the_snapshot_holds_is_accepted_in_full_or_short_form(db):
+    _load_sample_files(db)
+    snap = snapshot.build_snapshot(db, SAMPLE_DAY)
+    line = next(line for line in snap.text.splitlines() if line.startswith(f"SKU {SAMPLE_SKU} |"))
+    name = line.split(" | ")[1]
+    december = re.search(r"sold December 2025 (\S+)", line).group(1)
+    november = re.search(r"sold November 2026 (\S+)", line).group(1)
+    change = re.search(r"change (\S+)", line).group(1)
+
+    assert answers.check_reply(f"{name} sold {december} in December 2025 and {november} in November 2026, a change of {change}.", snap) is None
+    assert answers.check_reply(f"{name} sold {december} in Dec 2025.", snap) is None
+    assert answers.check_reply(f"{name} sold {december} in DECEMBER 2025.", snap) is None
+
+
+def test_year_alone_is_still_refused_as_an_amount(db):
+    _load_sample_files(db)
+    snap = snapshot.build_snapshot(db, SAMPLE_DAY)
+
+    assert answers.check_reply("We have 2026 units in stock.", snap) is not None

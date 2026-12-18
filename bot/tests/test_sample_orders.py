@@ -1,11 +1,11 @@
-from datetime import datetime, timezone
-from decimal import Decimal
-
-from datetime import date
+from datetime import date, datetime, timezone
+from decimal import ROUND_HALF_UP, Decimal
+import re
 
 from conftest import REPO, scalar
 from geco_bot.db import LINE_VERSION
 from geco_bot.team import calc, store
+from geco_bot.team.snapshot import build_snapshot
 
 SAMPLE_SQL = REPO / "supabase/capstone_sample.sql"
 ORDERS_SQL = REPO / "supabase/capstone_orders.sql"
@@ -26,6 +26,15 @@ HOLD_FACTOR = 3
 LIVE_DEMO_QUANTITY = 3
 DEMO_TELEGRAM_USER_ID = 900000001
 STOCK_FLOOR = 1000
+CHRISTMAS_SKUS = ("DRY-CRM-1L", "DRY-BTR-250", "DRG-CHOC-1K", "COF-ARB-1K", "SAU-CAR-750", "PKG-CUP12-50")
+CHRISTMAS_RISE = Decimal("1.45")
+CHRISTMAS_RISE_DAYS = (date(2025, 12, 15), date(2025, 12, 31))
+SOLD_FIELDS = re.compile(r"^SKU (\S+) \|.*?(sold 30 days \S+ \| sold 90 days \S+)", re.M)
+LINE_STATE_SQL = (
+    "select ol.order_id::text || '/' || ol.line_no as key, ol.sku, ol.quantity, ol.unit_price, ol.line_total,"
+    " (o.created_at at time zone 'Asia/Manila')::date as day"
+    " from order_lines ol join orders o on o.id = ol.order_id where o.po_number like %s"
+)
 
 
 def _load(db, path):
@@ -54,6 +63,32 @@ def _sample_counts(db):
         scalar(db, "select count(*) from order_lines ol join orders o on o.id = ol.order_id where o.po_number like %s", SAMPLE_PO_PREFIX),
         scalar(db, "select count(*) from conversations"),
     )
+
+
+def _older_copy():
+    text = ORDERS_SQL.read_text(encoding="utf-8")
+    older = text.replace("1.45::numeric", "1::numeric")
+    older = re.sub(r"on conflict \(id\) do update set total = excluded.total\s+where [^;]*;", "on conflict (id) do nothing;", older)
+    older = re.sub(r"on conflict \(order_id, version, line_no\) do update set [^;]*;", "on conflict do nothing;", older)
+    assert older != text
+    assert "do update" not in older
+    return older
+
+
+def _line_state(db):
+    return {row["key"]: row for row in _rows(db, LINE_STATE_SQL, SAMPLE_PO_PREFIX)}
+
+
+def _order_totals(db):
+    return {
+        row["id"]: row["total"]
+        for row in _rows(db, "select id::text as id, total from orders where po_number like %s", SAMPLE_PO_PREFIX)
+    }
+
+
+def _sold_figures(db):
+    text = build_snapshot(db, DEMO_DAY).text
+    return dict(SOLD_FIELDS.findall(text))
 
 
 def _draft_of(db, sku, quantity, customer_id=DEMO_ACCOUNT_1_ID, chat_id=DEMO_CHAT):
@@ -99,6 +134,45 @@ def test_load_twice_adds_nothing(db):
     _load(db, ORDERS_SQL)
 
     assert _sample_counts(db) == first
+
+
+def test_load_twice_changes_no_line_or_total(db):
+    _load_all(db)
+    lines, totals = _line_state(db), _order_totals(db)
+
+    _load(db, ORDERS_SQL)
+
+    assert _line_state(db) == lines
+    assert _order_totals(db) == totals
+
+
+def test_christmas_products_rise_in_the_last_half_of_december_2025(db):
+    _load(db, SAMPLE_SQL)
+    with db.pool.connection() as conn:
+        conn.execute(_older_copy())
+    older_lines, older_totals = _line_state(db), _order_totals(db)
+    older_sold = _sold_figures(db)
+
+    _load(db, ORDERS_SQL)
+    new_lines, new_totals = _line_state(db), _order_totals(db)
+
+    assert older_lines.keys() == new_lines.keys()
+    assert older_totals.keys() == new_totals.keys()
+    risen = 0
+    for key, before in older_lines.items():
+        after = new_lines[key]
+        raised = before["sku"] in CHRISTMAS_SKUS and CHRISTMAS_RISE_DAYS[0] <= before["day"] <= CHRISTMAS_RISE_DAYS[1]
+        expected = (before["quantity"] * CHRISTMAS_RISE).quantize(Decimal(1), rounding=ROUND_HALF_UP) if raised else before["quantity"]
+        assert after["quantity"] == expected
+        assert after["line_total"] == after["unit_price"] * after["quantity"]
+        assert (after["sku"], after["unit_price"], after["day"]) == (before["sku"], before["unit_price"], before["day"])
+        risen += raised and after["quantity"] != before["quantity"]
+    assert risen > 0
+    for order_id, total in new_totals.items():
+        assert total == sum(line["line_total"] for key, line in new_lines.items() if key.startswith(order_id + "/"))
+    assert [i for i in new_totals if new_totals[i] != older_totals[i]]
+    assert _sold_figures(db) == older_sold
+    assert older_sold
 
 
 def test_only_catalog_products_and_units(db):

@@ -65,6 +65,7 @@ MONTH_DAY_PATTERN = re.compile(
 DAY_MONTH_PATTERN = re.compile(
     rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+(?:of\s+)?{MONTH_NAME_PATTERN}\b(?:,?\s+(\d{{4}})\b)?", re.IGNORECASE
 )
+MONTH_YEAR_PATTERN = re.compile(rf"\b{MONTH_NAME_PATTERN}\.?\s+(\d{{4}})\b", re.IGNORECASE)
 FRACTION_SIGN_PATTERN = re.compile(r"[\u00bc-\u00be\u2150-\u215f\u2189]|\d\s*/\s*\d")
 PERIOD_WORDS = frozenset(
     "day days week weeks month months year years sales sold selling period season term calendar fiscal quarterly".split()
@@ -623,10 +624,24 @@ def reply_dates(text: str) -> list[tuple[str | None, str, str]]:
     return [key for key, _ in _reply_date_matches(text)]
 
 
-def _blank_dates(text: str) -> str:
+def _blank_day_dates(text: str) -> str:
     for _, (start, end) in sorted(_reply_date_matches(text), key=lambda item: item[1], reverse=True):
         text = text[:start] + " " + text[end:]
     return text
+
+
+def _blank_dates(text: str) -> str:
+    return MONTH_YEAR_PATTERN.sub(" ", _blank_day_dates(text))
+
+
+def _month_years(text: str) -> frozenset[tuple[int, str]]:
+    return frozenset(
+        (_month_number(match.group(1)), match.group(2)) for match in MONTH_YEAR_PATTERN.finditer(_blank_day_dates(text))
+    )
+
+
+def _month_year_problems(reply_keys: frozenset[tuple[int, str]], held: frozenset[tuple[int, str]]) -> list[str]:
+    return [f"{MONTH_NAMES[month - 1].capitalize()} {year}" for month, year in sorted(reply_keys - held, key=lambda key: (key[1], key[0]))]
 
 
 def snapshot_dates(text: str) -> frozenset[str]:
@@ -921,6 +936,9 @@ def check_reply(reply: str | None, snapshot: Snapshot, plan: PlanFigures = NO_PL
     unknown_dates = _date_problems(reply_dates(reply), snapshot_dates(snapshot.text))
     if unknown_dates:
         problems.append(f"dates that are not in the snapshot: {', '.join(unknown_dates[:MAX_REASON_ITEMS])}")
+    unknown_months = _month_year_problems(_month_years(reply), _month_years(snapshot.text))
+    if unknown_months:
+        problems.append(f"months that are not in the snapshot: {', '.join(unknown_months[:MAX_REASON_ITEMS])}")
     problems.extend(_entity_number_problems(reply, catalog, plan, set(unknown_numbers)))
     glued = _glued_suffixes(reply, snapshot)
     if glued:
