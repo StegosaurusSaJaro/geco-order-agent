@@ -1,6 +1,7 @@
 from dataclasses import dataclass
+import calendar
 from datetime import date, timedelta
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 import re
 
 from geco_bot.db import Database
@@ -15,6 +16,8 @@ SHORT_WINDOW_DAYS = 30
 LONG_WINDOW_DAYS = 90
 CLOSED_SUPPLIER_STATUSES = ("rejected", "received")
 SOLD_STATUSES = ("confirmed", "fulfilled")
+MONTHS_PER_YEAR = 12
+PERCENT = Decimal(100)
 NUMBER_PATTERN = re.compile(r"\d+(?:\.\d+)?")
 LOCAL_DATE_SQL = f"(coalesce(o.confirmed_at, o.created_at) at time zone '{store.MANILA_TZ}')::date"
 
@@ -72,6 +75,37 @@ def _sold_by_window(db: Database, as_of: date, days: int) -> dict[str, Decimal]:
     return {row["sku"]: Decimal(row["qty"]) for row in rows}
 
 
+def _month_start(year: int, month: int) -> date:
+    year, month_index = divmod(year * MONTHS_PER_YEAR + month - 1, MONTHS_PER_YEAR)
+    return date(year, month_index + 1, 1)
+
+
+def _month_label(start: date) -> str:
+    return f"{calendar.month_name[start.month]} {start.year}"
+
+
+def _sold_in_month(db: Database, start: date) -> dict[str, Decimal]:
+    rows = _query(
+        db,
+        "select ol.sku, sum(ol.quantity) as qty"
+        " from order_lines ol"
+        " join orders o on o.id = ol.order_id and ol.version = o.version"
+        f" where o.status in ('confirmed', 'fulfilled') and {LOCAL_DATE_SQL} >= %s::date"
+        f" and {LOCAL_DATE_SQL} < (%s::date + interval '1 month')::date"
+        " group by ol.sku",
+        start,
+        start,
+    )
+    return {row["sku"]: Decimal(row["qty"]) for row in rows}
+
+
+def _change_text(last_year: Decimal, last_month: Decimal) -> str:
+    if last_month == 0:
+        return "change n/a"
+    percent = ((last_year - last_month) / last_month * PERCENT).quantize(Decimal(1), rounding=ROUND_HALF_UP)
+    return f"change {'-' if percent < 0 else '+'}{abs(percent)}%"
+
+
 def _product_lines(db: Database, as_of: date) -> tuple[list[str], set[str], set[str]]:
     stock = {p.sku: p for p in store.load_products(db, as_of)}
     rows = _query(db, "select p.sku, p.name, u.name as unit, p.active, p.stock_qty, p.min_stock, p.cost from products p join units_of_measure u on u.code = p.unit_code order by p.sku")
@@ -79,6 +113,10 @@ def _product_lines(db: Database, as_of: date) -> tuple[list[str], set[str], set[
     prices = store.load_tier_prices(db)
     sold_short = _sold_by_window(db, as_of, SHORT_WINDOW_DAYS)
     sold_long = _sold_by_window(db, as_of, LONG_WINDOW_DAYS)
+    year_ago_start = _month_start(as_of.year - 1, as_of.month)
+    last_month_start = _month_start(as_of.year, as_of.month - 1)
+    sold_year_ago = _sold_in_month(db, year_ago_start)
+    sold_last_month = _sold_in_month(db, last_month_start)
     way = {
         row["sku"]: Decimal(row["qty"])
         for row in _query(
@@ -106,6 +144,11 @@ def _product_lines(db: Database, as_of: date) -> tuple[list[str], set[str], set[
             fields.append(f"{_clean(tier['name'])} price {_fmt(prices.get((tier['id'], raw_sku)))}")
         fields.append(f"sold 30 days {_fmt(sold_short.get(raw_sku, Decimal(0)))}")
         fields.append(f"sold 90 days {_fmt(sold_long.get(raw_sku, Decimal(0)))}")
+        year_ago_qty = sold_year_ago.get(raw_sku, Decimal(0))
+        last_month_qty = sold_last_month.get(raw_sku, Decimal(0))
+        fields.append(f"sold {_month_label(year_ago_start)} {_fmt(year_ago_qty)}")
+        fields.append(f"sold {_month_label(last_month_start)} {_fmt(last_month_qty)}")
+        fields.append(_change_text(year_ago_qty, last_month_qty))
         fields.append(f"on the way {_fmt(loaded.on_the_way_qty if loaded else way.get(raw_sku, Decimal(0)))}")
         if not row["active"]:
             fields.append("inactive")

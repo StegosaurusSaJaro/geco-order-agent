@@ -1,11 +1,11 @@
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 import itertools
 import re
 import uuid
 
 from conftest import REPO, scalar
-from geco_bot.team import snapshot
+from geco_bot.team import answers, snapshot
 from geco_bot.team.snapshot import MAX_SNAPSHOT_CHARS, build_snapshot, normalize_number
 
 SAMPLE_SQL = REPO / "supabase/capstone_sample.sql"
@@ -20,6 +20,16 @@ SOLD_SQL_WINDOW = (
     " where ol.sku = %s and o.status in ('confirmed', 'fulfilled')"
     " and coalesce(o.confirmed_at, o.created_at) >= ((%s::date - %s)::timestamp at time zone 'Asia/Manila')"
     " and coalesce(o.confirmed_at, o.created_at) < ((%s::date + 1)::timestamp at time zone 'Asia/Manila')"
+)
+DEMO_DAY = date(2026, 12, 22)
+WRONG_CHANGE_START = 301
+CHRISTMAS_SKUS = ("DRY-CRM-1L", "DRY-BTR-250", "DRG-CHOC-1K", "COF-ARB-1K", "SAU-CAR-750", "PKG-CUP12-50")
+SOLD_SQL_MONTH = (
+    "select coalesce(sum(ol.quantity), 0) as qty from order_lines ol"
+    " join orders o on o.id = ol.order_id and o.version = ol.version"
+    " where ol.sku = %s and o.status in ('confirmed', 'fulfilled')"
+    " and (coalesce(o.confirmed_at, o.created_at) at time zone 'Asia/Manila')::date >= make_date(%s, %s, 1)"
+    " and (coalesce(o.confirmed_at, o.created_at) at time zone 'Asia/Manila')::date < make_date(%s, %s, 1) + interval '1 month'"
 )
 FIXTURE_TELEGRAM_ID = 987654321
 FIXTURE_PHONE = "+63917555019"
@@ -47,6 +57,17 @@ def _section(text, title):
 
 def _sold(db, sku, as_of, days):
     return Decimal(scalar(db, SOLD_SQL_WINDOW, sku, as_of, days - 1, as_of))
+
+
+def _sold_month(db, sku, year, month):
+    return Decimal(scalar(db, SOLD_SQL_MONTH, sku, year, month, year, month))
+
+
+def _expected_change(last_year, last_month):
+    if last_month == 0:
+        return "change n/a"
+    percent = ((last_year - last_month) / last_month * 100).quantize(Decimal(1), rounding=ROUND_HALF_UP)
+    return f"change {'-' if percent < 0 else '+'}{abs(percent)}%"
 
 
 def _line_for(lines, marker):
@@ -232,6 +253,94 @@ def test_sample_snapshot_size(db):
     assert "Cut to fit" not in snap.text
     assert [s for s in ("Products", "Accounts", "Offers", "Events", "Supplier orders", "Recent orders") if f"## {s}" not in snap.text] == []
     assert len(_section(snap.text, "Recent orders")) <= snapshot.RECENT_ORDER_COUNT
+
+
+def test_christmas_products_show_last_december_above_last_month_with_change(db):
+    _load(db)
+    snap = build_snapshot(db, DEMO_DAY)
+    product_lines = _section(snap.text, "Products")
+
+    for sku in CHRISTMAS_SKUS:
+        line = _line_for(product_lines, f"SKU {sku} |")
+        december = _sold_month(db, sku, 2025, 12)
+        november = _sold_month(db, sku, 2026, 11)
+        assert december > 0
+        assert november > 0
+        fields = line.split(" | ")
+        index = fields.index(f"sold December 2025 {normalize_number(str(december))}")
+        assert fields[index + 1] == f"sold November 2026 {normalize_number(str(november))}"
+        assert fields[index + 2] == _expected_change(december, november)
+        assert fields[index - 1].startswith("sold 90 days ")
+        assert fields[index + 3].startswith("on the way ")
+
+
+def test_other_products_show_their_own_december_and_november(db):
+    _load(db)
+    snap = build_snapshot(db, DEMO_DAY)
+    others = [
+        r["sku"]
+        for r in _rows(db, "select ol.sku from order_lines ol group by ol.sku order by ol.sku")
+        if r["sku"] not in CHRISTMAS_SKUS
+    ]
+    checked = 0
+
+    for sku in others:
+        december = _sold_month(db, sku, 2025, 12)
+        november = _sold_month(db, sku, 2026, 11)
+        line = _line_for(_section(snap.text, "Products"), f"SKU {sku} |")
+        assert f"sold December 2025 {normalize_number(str(december))} | sold November 2026 {normalize_number(str(november))} | {_expected_change(december, november)} |" in line
+        checked += december > 0
+    assert checked > 0
+
+
+def test_change_is_not_available_when_last_full_month_sold_nothing(db):
+    _load(db)
+    snap = build_snapshot(db, LATER_AS_OF)
+    line = _line_for(_section(snap.text, "Products"), f"SKU {CHRISTMAS_SKUS[0]} |")
+
+    assert f"sold July 2026 {normalize_number(str(_sold_month(db, CHRISTMAS_SKUS[0], 2026, 7)))} | sold June 2027 0 | change n/a |" in line
+    assert "change +" not in line and "change -" not in line
+
+
+def test_as_of_decides_which_months_show(db):
+    _load(db)
+    sku = CHRISTMAS_SKUS[0]
+
+    july = _line_for(_section(build_snapshot(db, date(2026, 7, 10)).text, "Products"), f"SKU {sku} |")
+    june = normalize_number(str(_sold_month(db, sku, 2026, 6)))
+    assert june != "0"
+    assert f"sold July 2025 0 | sold June 2026 {june} | change -100% |" in july
+
+    january = _line_for(_section(build_snapshot(db, date(2027, 1, 5)).text, "Products"), f"SKU {sku} |")
+    december = _sold_month(db, sku, 2026, 12)
+    assert f"sold January 2026 0 | sold December 2026 {normalize_number(str(december))} |" in january
+
+
+def test_snapshot_size_on_the_demo_day(db):
+    _load(db)
+    snap = build_snapshot(db, DEMO_DAY)
+
+    print(f"snapshot length {len(snap.text)} of {MAX_SNAPSHOT_CHARS}")
+    assert len(snap.text) < MAX_SNAPSHOT_CHARS
+    assert "Cut to fit" not in snap.text
+
+
+def test_reply_check_accepts_the_last_year_figures_and_refuses_an_invented_change(db):
+    _load(db)
+    snap = build_snapshot(db, DEMO_DAY)
+    sku = CHRISTMAS_SKUS[3]
+    line = _line_for(_section(snap.text, "Products"), f"SKU {sku} |")
+    name = line.split(" | ")[1]
+    december = normalize_number(str(_sold_month(db, sku, 2025, 12)))
+    november = normalize_number(str(_sold_month(db, sku, 2026, 11)))
+    change = next(f for f in line.split(" | ") if f.startswith("change "))
+    wrong = next(str(n) for n in itertools.count(WRONG_CHANGE_START) if str(n) not in snap.numbers)
+
+    good = f"{name} sold {december} in December 2025 and {november} in November 2026, a change of {change.removeprefix('change ')}."
+    bad = good.replace(change.removeprefix("change "), f"+{wrong}%")
+
+    assert answers.check_reply(good, snap) is None
+    assert wrong in (answers.check_reply(bad, snap) or "")
 
 
 MANILA = timezone(timedelta(hours=8))
