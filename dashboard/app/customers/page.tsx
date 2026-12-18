@@ -1,3 +1,4 @@
+import Link from 'next/link';
 import { AlertCircle } from 'lucide-react';
 import { AppShell } from '@/components/AppShell';
 import { Pagination } from '@/components/Pagination';
@@ -75,7 +76,12 @@ export default async function CustomersPage({
               {slicePage(customers, pages).map((customer) => (
                 <TableRow key={customer.id} className="hover:bg-sidebar/70">
                   <TableCell className="px-4 py-3">
-                    <span className="font-medium text-foreground">{customer.name}</span>
+                    <Link
+                      href={`/customers/${customer.id}`}
+                      className="font-medium text-foreground hover:text-[var(--brand-crimson)] hover:underline underline-offset-4"
+                    >
+                      {customer.name}
+                    </Link>
                   </TableCell>
                   <TableCell className="px-4 py-3">{statusLabel(customer.kind)}</TableCell>
                   <TableCell className="px-4 py-3">
