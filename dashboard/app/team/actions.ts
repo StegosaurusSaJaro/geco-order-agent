@@ -4,8 +4,8 @@ import { revalidatePath } from 'next/cache';
 import { requireUser } from '@/lib/supabase';
 
 export type TeamActionResult = { ok: true; goalId: number } | { ok: false; error: string };
-export type ChangeCardOutcome = 'Done' | 'Stale' | 'Refused';
-export type ChangeCardDbStatus = 'pending' | 'done' | 'stale' | 'refused';
+export type ChangeCardOutcome = 'Done' | 'Stale' | 'Refused' | 'Cancelled';
+export type ChangeCardDbStatus = 'pending' | 'done' | 'stale' | 'refused' | 'cancelled';
 export type ChangeCardStatusEntry = { status: ChangeCardDbStatus; reason: string | null };
 export type ApplyChangeCardResult =
   | { ok: true; result: ChangeCardOutcome; reason: string }
@@ -14,8 +14,8 @@ export type ChangeCardStatusesResult =
   | { ok: true; statuses: Record<number, ChangeCardStatusEntry> }
   | { ok: false; error: string };
 
-const CHANGE_CARD_OUTCOMES = new Set<ChangeCardOutcome>(['Done', 'Stale', 'Refused']);
-const CHANGE_CARD_STATUSES = new Set<ChangeCardDbStatus>(['pending', 'done', 'stale', 'refused']);
+const CHANGE_CARD_OUTCOMES = new Set<ChangeCardOutcome>(['Done', 'Stale', 'Refused', 'Cancelled']);
+const CHANGE_CARD_STATUSES = new Set<ChangeCardDbStatus>(['pending', 'done', 'stale', 'refused', 'cancelled']);
 
 export async function askTeamAction(text: string): Promise<TeamActionResult> {
   const trimmed = text.trim();
@@ -57,12 +57,15 @@ export async function startGoalAction(text: string, pickedItems: string[]): Prom
   return { ok: true, goalId: Number(data) };
 }
 
-export async function applyChangeCardAction(cardId: number): Promise<ApplyChangeCardResult> {
-  if (!Number.isInteger(cardId) || cardId <= 0) {
+async function runChangeCardRpc(
+  rpcName: 'apply_change_card' | 'cancel_change_card',
+  cardId: number,
+): Promise<ApplyChangeCardResult> {
+  if (!Number.isSafeInteger(cardId) || cardId <= 0) {
     return { ok: false, error: 'Invalid change card.' };
   }
   const { supabase } = await requireUser();
-  const { data, error } = await supabase.rpc('apply_change_card', { p_card_id: cardId });
+  const { data, error } = await supabase.rpc(rpcName, { p_card_id: cardId });
   revalidatePath('/team');
   if (error) return { ok: false, error: error.message };
   if (!data || typeof data !== 'object' || Array.isArray(data)) {
@@ -80,8 +83,18 @@ export async function applyChangeCardAction(cardId: number): Promise<ApplyChange
   };
 }
 
+export async function applyChangeCardAction(cardId: number): Promise<ApplyChangeCardResult> {
+  return runChangeCardRpc('apply_change_card', cardId);
+}
+
+export async function cancelChangeCardAction(cardId: number): Promise<ApplyChangeCardResult> {
+  return runChangeCardRpc('cancel_change_card', cardId);
+}
+
 export async function getChangeCardStatusesAction(cardIds: number[]): Promise<ChangeCardStatusesResult> {
-  const validIds = Array.from(new Set(cardIds.filter((id) => Number.isInteger(id) && id > 0)));
+  const validIds = Array.isArray(cardIds)
+    ? Array.from(new Set(cardIds.filter((id) => Number.isSafeInteger(id) && id > 0)))
+    : [];
   if (validIds.length === 0) return { ok: true, statuses: {} };
   const { supabase } = await requireUser();
   const { data, error } = await supabase

@@ -39,6 +39,7 @@ type ChatThreadProps = {
 };
 
 const NEAR_BOTTOM_PX = 80;
+const CARD_STATUS_TIMEOUT_MS = 5000;
 
 function isPlanStarted(goals: GoalRow[], index: number): boolean {
   const goal = goals[index];
@@ -65,6 +66,9 @@ function renderStatusBadge(goal: GoalRow, jobCount: number) {
   if (!goal.reply && !goal.reply_view && jobCount === 0) {
     return <Badge variant="outline">Working</Badge>;
   }
+  if ((goal.reply_view?.cards?.length ?? 0) > 0) {
+    return null;
+  }
   if (goal.reply_view?.advice_only === true) {
     return <Badge variant="outline">Advice only</Badge>;
   }
@@ -88,7 +92,8 @@ export function ChatThread({
   const router = useRouter();
   const [loadingOlder, startOlderTransition] = useTransition();
   const [cardStatuses, setCardStatuses] = useState<Record<number, ChangeCardStatusEntry>>({});
-  const [statusesLoaded, setStatusesLoaded] = useState(false);
+  const [statusState, setStatusState] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [refreshTick, setRefreshTick] = useState(0);
   const scrollRef = useRef<HTMLDivElement>(null);
   const mountedRef = useRef(false);
   const nearBottomRef = useRef(true);
@@ -98,22 +103,47 @@ export function ChatThread({
   const cardIdsKey = cardIds.join(',');
 
   useEffect(() => {
+    const onLiveRefresh = () => setRefreshTick((t) => t + 1);
+    window.addEventListener('geco:live-refresh', onLiveRefresh);
+    return () => window.removeEventListener('geco:live-refresh', onLiveRefresh);
+  }, []);
+
+  useEffect(() => {
     if (cardIds.length === 0) {
       setCardStatuses({});
-      setStatusesLoaded(true);
+      setStatusState('ready');
       return;
     }
     let cancelled = false;
-    setStatusesLoaded(false);
-    getChangeCardStatusesAction(cardIds).then((res) => {
+    if (refreshTick === 0) {
+      setStatusState('loading');
+    }
+    const timer = setTimeout(() => {
       if (cancelled) return;
-      if (res.ok) setCardStatuses(res.statuses);
-      setStatusesLoaded(true);
-    });
+      cancelled = true;
+      setStatusState('error');
+    }, CARD_STATUS_TIMEOUT_MS);
+    getChangeCardStatusesAction(cardIds)
+      .then((res) => {
+        if (cancelled) return;
+        clearTimeout(timer);
+        if (res.ok) {
+          setCardStatuses(res.statuses);
+          setStatusState('ready');
+        } else {
+          setStatusState('error');
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        clearTimeout(timer);
+        setStatusState('error');
+      });
     return () => {
       cancelled = true;
+      clearTimeout(timer);
     };
-  }, [cardIdsKey]);
+  }, [cardIdsKey, refreshTick]);
 
   const latestGoal = goals[goals.length - 1];
   const latestJobCount = latestGoal ? (jobsByGoal[latestGoal.id]?.length ?? 0) : 0;
@@ -230,7 +260,7 @@ export function ChatThread({
                     key={card.id}
                     card={card}
                     initialStatus={cardStatuses[card.id]}
-                    statusReady={statusesLoaded || Boolean(cardStatuses[card.id])}
+                    statusState={statusState}
                   />
                 ))}
                 <PageLinks links={goal.reply_view?.links} />

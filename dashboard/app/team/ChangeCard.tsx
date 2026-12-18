@@ -6,6 +6,8 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
   applyChangeCardAction,
+  cancelChangeCardAction,
+  type ApplyChangeCardResult,
   type ChangeCardDbStatus,
   type ChangeCardOutcome,
   type ChangeCardStatusEntry,
@@ -30,7 +32,7 @@ export type ChangeCardView = {
 type ChangeCardProps = {
   card: ChangeCardView;
   initialStatus?: ChangeCardStatusEntry;
-  statusReady?: boolean;
+  statusState?: 'loading' | 'ready' | 'error';
 };
 
 const KIND_LABELS: Record<ChangeCardKind, string> = {
@@ -45,7 +47,10 @@ const STATUS_TO_OUTCOME: Record<Exclude<ChangeCardDbStatus, 'pending'>, ChangeCa
   done: 'Done',
   stale: 'Stale',
   refused: 'Refused',
+  cancelled: 'Cancelled',
 };
+
+const REQUEST_FAILED_MESSAGE = 'Could not reach the server. Reload to see if it went through.';
 
 function formatCardValue(kind: ChangeCardKind, value: unknown): string {
   if (value === null || value === undefined) return 'None';
@@ -95,14 +100,12 @@ function formatCardValue(kind: ChangeCardKind, value: unknown): string {
   }
 }
 
-export function ChangeCard({ card, initialStatus, statusReady = true }: ChangeCardProps) {
+export function ChangeCard({ card, initialStatus, statusState = 'ready' }: ChangeCardProps) {
   const router = useRouter();
-  const [cancelled, setCancelled] = useState(false);
   const [localOutcome, setLocalOutcome] = useState<{ result: ChangeCardOutcome; reason: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [pendingAction, setPendingAction] = useState<'confirm' | 'cancel' | null>(null);
   const [pending, startTransition] = useTransition();
-
-  if (cancelled) return null;
 
   const dbOutcome =
     initialStatus && initialStatus.status !== 'pending'
@@ -115,15 +118,22 @@ export function ChangeCard({ card, initialStatus, statusReady = true }: ChangeCa
   const decided = localOutcome ?? dbOutcome;
   const kindLabel = KIND_LABELS[card.kind] ?? card.kind;
 
-  const handleConfirm = () => {
+  const runCardAction = (actionKind: 'confirm' | 'cancel', run: () => Promise<ApplyChangeCardResult>) => {
+    setPendingAction(actionKind);
     startTransition(async () => {
       setError(null);
-      const res = await applyChangeCardAction(card.id);
-      if (res.ok) {
-        setLocalOutcome({ result: res.result, reason: res.reason });
-        router.refresh();
-      } else {
-        setError(res.error);
+      try {
+        const res = await run();
+        if (res.ok) {
+          setLocalOutcome({ result: res.result, reason: res.reason });
+          router.refresh();
+        } else {
+          setError(res.error);
+        }
+      } catch {
+        setError(REQUEST_FAILED_MESSAGE);
+      } finally {
+        setPendingAction(null);
       }
     });
   };
@@ -162,6 +172,8 @@ export function ChangeCard({ card, initialStatus, statusReady = true }: ChangeCa
               <span className="text-xs font-medium text-[var(--dot-green)]">Done</span>
             ) : decided.result === 'Stale' ? (
               <span className="text-xs font-medium text-amber-700">Stale</span>
+            ) : decided.result === 'Cancelled' ? (
+              <span className="text-xs font-medium text-muted-foreground">Cancelled</span>
             ) : (
               <span className="text-xs font-medium text-destructive">Refused</span>
             )}
@@ -169,29 +181,35 @@ export function ChangeCard({ card, initialStatus, statusReady = true }: ChangeCa
               <span className="break-words text-xs text-muted-foreground">{decided.reason}</span>
             ) : null}
           </div>
-        ) : !statusReady ? (
+        ) : statusState === 'loading' && !initialStatus ? (
           <span className="text-xs text-muted-foreground">Checking status…</span>
-        ) : (
+        ) : initialStatus?.status === 'pending' && statusState !== 'error' ? (
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs text-muted-foreground">Nothing changes until you confirm.</span>
             <div className="flex items-center gap-2">
-              <Button type="button" size="sm" disabled={pending} onClick={handleConfirm}>
-                {pending ? 'Confirming…' : 'Confirm'}
+              <Button
+                type="button"
+                size="sm"
+                disabled={pending}
+                onClick={() => runCardAction('confirm', () => applyChangeCardAction(card.id))}
+              >
+                {pending && pendingAction === 'confirm' ? 'Confirming…' : 'Confirm'}
               </Button>
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
                 disabled={pending}
-                onClick={() => {
-                  setError(null);
-                  setCancelled(true);
-                }}
+                onClick={() => runCardAction('cancel', () => cancelChangeCardAction(card.id))}
               >
-                Cancel
+                {pending && pendingAction === 'cancel' ? 'Cancelling…' : 'Cancel'}
               </Button>
             </div>
           </div>
+        ) : (
+          <span role="alert" className="text-xs text-destructive">
+            Could not check this card.
+          </span>
         )}
         {error ? (
           <p role="alert" className="text-xs text-destructive">
