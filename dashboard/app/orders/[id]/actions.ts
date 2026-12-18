@@ -140,11 +140,24 @@ const DELIVERY_REFUSAL_MESSAGES: Record<string, string> = {
   already_delivered: 'The order is already delivered.',
 };
 
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isDeliveryStep(value: unknown): value is DeliveryStep {
+  return value === 'out_for_delivery' || value === 'delivered';
+}
+
 export async function deliveryStepAction(
   orderId: string,
   step: DeliveryStep
 ): Promise<DeliveryActionState> {
   const { supabase } = await requireUser();
+  if (typeof orderId !== 'string' || !UUID_PATTERN.test(orderId)) {
+    return { ok: false, message: 'Invalid order.' };
+  }
+  if (!isDeliveryStep(step)) {
+    return { ok: false, message: 'Invalid delivery step.' };
+  }
   const { data, error } = await supabase.rpc('set_delivery_step', {
     p_order_id: orderId,
     p_step: step,

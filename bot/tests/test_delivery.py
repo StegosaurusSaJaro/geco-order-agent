@@ -3,8 +3,9 @@ import itertools
 from decimal import Decimal
 from types import SimpleNamespace
 
-import pytest
 import httpx
+import psycopg
+import pytest
 from telegram.error import TimedOut
 
 from conftest import answer, scalar
@@ -64,7 +65,7 @@ def make_confirmed(db, user_id: int = CAFE, chat_id: int = CHAT) -> str:
     return order_id
 
 
-def step(db, order_id: str, name: str, role: str = "authenticated") -> str:
+def step(db, order_id: str | None, name: str | None, role: str = "authenticated") -> str:
     with db.pool.connection() as conn, conn.transaction():
         conn.execute(f"set local role {role}")
         row = conn.execute("select public.set_delivery_step(%s, %s) as result", (order_id, name)).fetchone()
@@ -175,6 +176,25 @@ def test_invalid_step_raises_and_anon_cannot_call(db):
         step(db, order_id, "shipped")
     with pytest.raises(Exception, match="permission denied"):
         step(db, order_id, OUT, role="anon")
+
+
+def test_null_step_and_order_id_raise_without_changing_order(db):
+    order_id = make_confirmed(db)
+    assert step(db, order_id, OUT) == OUT
+    app = fake_app()
+    assert run(delivery.process_delivery_notices(app, db)) == 1
+
+    with pytest.raises(psycopg.errors.InvalidParameterValue, match="invalid delivery step"):
+        step(db, order_id, None)
+
+    assert status(db, order_id) == "confirmed"
+    assert scalar(db, "select delivered_at is null from orders where id = %s", order_id) is True
+    assert run(delivery.process_delivery_notices(app, db)) == 0
+    assert len(app.bot.calls) == 1
+    assert len(sent_texts(db, order_id)) == 1
+
+    with pytest.raises(psycopg.errors.InvalidParameterValue, match="order id required"):
+        step(db, None, OUT)
 
 
 def test_failed_send_is_retried_on_the_next_loop(db):

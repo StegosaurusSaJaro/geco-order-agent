@@ -14,7 +14,11 @@ declare
   v_status order_status;
   v_out_at timestamptz;
 begin
-  if p_step not in ('out_for_delivery', 'delivered') then
+  if p_order_id is null then
+    raise exception using errcode = '22023', message = 'order id required';
+  end if;
+
+  if p_step is null or p_step not in ('out_for_delivery', 'delivered') then
     raise exception using errcode = '22023', message = 'invalid delivery step';
   end if;
 
