@@ -262,7 +262,7 @@ def test_edit_with_only_refused_new_line_leaves_draft_unchanged(bot, db, reader,
         edit_draft=True,
         reply="Added 2 dozen itlog.",
         lines=[
-            {"sku": EGGS, "quantity": 2, "unit": "TRAY30", "buyer_unit": "dozen", "raw_text": "2 dozen itlog"},
+            {"sku": EGGS, "quantity": 2, "unit": "TRAY30", "buyer_unit": "dozen", "raw_text": "2 dozen itlog", "product_words": "eggs"},
         ],
     )
     reply = run(bot.on_text(CAFE, CHAT, "add 2 dozen itlog"))

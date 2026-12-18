@@ -156,8 +156,7 @@ class OrderBot:
         for row in rows[: learning.MAX_QUESTIONS]:
             products = [self.reader.catalog_by_sku[sku] for sku in row["offered_skus"]]
             text = learning.question_text(row["question_kind"], row["word"], [p["name"] for p in products])
-            markup = choice_buttons(row["id"], products) if products else None
-            questions.append(Reply(text, reply_markup=markup))
+            questions.append(Reply(text, reply_markup=choice_buttons(row["id"], products)))
         rest = [row["word"] for row in rows[learning.MAX_QUESTIONS :]]
         if rest:
             questions.append(Reply(learning.rest_text(rest)))
@@ -173,6 +172,7 @@ class OrderBot:
         last_name: str | None = None,
         username: str | None = None,
     ) -> Reply:
+        text = learning.without_nul(text)
         customer = self.db.customer_by_telegram_id(user_id)
         if customer is None:
             if chat_id < 0:
@@ -368,7 +368,7 @@ class OrderBot:
         if refused_edit:
             kept = []
         refused_note = orders.refused_text(refused, self.reader.catalog_by_sku)
-        po_number = learning.clean_text(reading.po_number) or None
+        po_number = learning.capped_po_number(reading.po_number)
         products = self.db.price_and_stock(customer.tier_id, [line["sku"] for line in kept], customer_id=customer.id)
         lines, unpriced, total = orders.price_lines(kept, products)
         dropped += unpriced
@@ -389,7 +389,13 @@ class OrderBot:
         saved = None
         if reading.edit_draft and draft:
             saved = self.db.replace_draft_lines(
-                draft["id"], customer.id, lines, total, orders.draft_token(draft["lines"]), po_number=po_number
+                draft["id"],
+                customer.id,
+                lines,
+                total,
+                orders.draft_token(draft["lines"]),
+                po_number=po_number,
+                ordered_words=ordered_words(reading.lines, self.reader.catalog_by_sku, {line["sku"] for line in lines}),
             )
         if saved == "stale":
             latest = self.db.open_draft(customer.id, conversation_id)
@@ -469,6 +475,45 @@ class OrderBot:
         if self.db.stop_follow_ups(follow_up_id, chat_id):
             return Reply(followups.STOP_REPLY_TEXT)
         return None
+
+    async def on_followup_reorder(self, user_id: int, chat_id: int, follow_up_id: int) -> Reply | None:
+        if chat_id <= 0:
+            return None
+        customer = self.db.customer_by_telegram_id(user_id)
+        if customer is None:
+            return None
+        conversation_id = self.db.existing_conversation_id(customer.id, chat_id)
+        if conversation_id is None:
+            return None
+        outcome = self.db.reorder_last_order(follow_up_id, customer.id, conversation_id, customer.tier_id)
+        if outcome is None:
+            return None
+        pressed_id = self.db.save_message(conversation_id, "in", "customer", "button", followups.REORDER_CALLBACK)
+        if outcome["status"] == "no_order":
+            reply = Reply(followups.REORDER_NO_ORDER_TEXT)
+        elif outcome["status"] == "nothing_sold":
+            reply = Reply(
+                join(
+                    orders.no_longer_sold_text(outcome["removed"]),
+                    followups.unit_changed_text(outcome["unit_changed"]),
+                    followups.REORDER_NOTHING_SOLD_TEXT,
+                )
+            )
+        else:
+            draft = self.db.open_draft(customer.id, conversation_id)
+            made_here = draft is not None and draft["id"] == outcome["order_id"]
+            heading = followups.REORDER_HEADING if made_here and outcome["status"] == "created" else OPEN_DRAFT_REMINDER
+            body, order_id, token = self._render_draft(customer, draft, heading=heading)
+            notices = (
+                join(orders.no_longer_sold_text(outcome["removed"]), followups.unit_changed_text(outcome["unit_changed"]))
+                if made_here
+                else ""
+            )
+            reply = Reply(join(body, notices), order_id, draft_token=token)
+        reply_id = self.db.save_message(conversation_id, "out", "bot", "text", reply.text)
+        if reply.order_id:
+            self.db.link_messages(reply.order_id, [pressed_id, reply_id])
+        return reply
 
     def on_unknown_file(self, user_id: int, chat_id: int) -> Reply:
         if chat_id < 0:
@@ -571,7 +616,7 @@ class OrderBot:
         elif outcome == "unavailable":
             text = learning.UNAVAILABLE_REPLY
         elif outcome == "none":
-            text = learning.NONE_REPLY
+            text = learning.LEFT_OUT_REPLY
         else:
             text = ALREADY_HANDLED
         reply_id = self.db.save_message(conversation_id, "out", "bot", "text", text)
@@ -625,6 +670,7 @@ class OrderBot:
         file_bytes: bytes,
         telegram_message_id=None,
     ) -> Reply:
+        caption = learning.without_nul(caption)
         customer = self.db.customer_by_telegram_id(user_id)
         if customer is None:
             return self.on_unknown_file(user_id, chat_id)
@@ -701,21 +747,35 @@ def sort_lines(lines, catalog_by_sku: dict[str, dict]) -> tuple[list[dict], list
     return kept, dropped, refused, unknown
 
 
-def _product_choice_markup(products: list[dict], callback_fn) -> InlineKeyboardMarkup:
+def ordered_words(lines, catalog_by_sku: dict[str, dict], priced_skus: set[str]) -> frozenset[str]:
+    words = set()
+    for line in lines:
+        if line.sku in priced_skus and learning.unknown_item(line, catalog_by_sku) is None:
+            if check_lines([line], catalog_by_sku)[0]:
+                words.add(learning.normalize_word(learning.capped_text(line.product_words)))
+    words.discard("")
+    return frozenset(words)
+
+
+def _product_choice_markup(products: list[dict], callback_fn, none_label: str) -> InlineKeyboardMarkup:
     rows = [
         [InlineKeyboardButton(f"{p['name']} ({p['unit_name']})", callback_data=callback_fn(p["sku"]))]
         for p in products
     ]
-    rows.append([InlineKeyboardButton(learning.NONE_LABEL, callback_data=callback_fn(learning.NONE_CHOICE))])
+    rows.append([InlineKeyboardButton(none_label, callback_data=callback_fn(learning.NONE_CHOICE))])
     return InlineKeyboardMarkup(rows)
 
 
 def choice_buttons(log_id: int, products: list[dict]) -> InlineKeyboardMarkup:
-    return _product_choice_markup(products, lambda choice: learning.choice_data(log_id, choice))
+    return _product_choice_markup(
+        products, lambda choice: learning.choice_data(log_id, choice), learning.LEAVE_OUT_LABEL
+    )
 
 
 def fact_buttons(fact_name: str, products: list[dict]) -> InlineKeyboardMarkup:
-    return _product_choice_markup(products, lambda choice: f"{answers.FACT_CALLBACK}:{fact_name}:{choice}")
+    return _product_choice_markup(
+        products, lambda choice: f"{answers.FACT_CALLBACK}:{fact_name}:{choice}", learning.NONE_LABEL
+    )
 
 
 def join(*parts: str) -> str:
@@ -941,7 +1001,7 @@ async def process_follow_ups(app: Application, db: Database, now_settings=None, 
                 await app.bot.send_message(
                     chat_id=item["telegram_chat_id"],
                     text=text,
-                    reply_markup=followups.stop_markup(item["id"]),
+                    reply_markup=followups.follow_up_markup(item["kind"], item["id"]),
                 )
             except asyncio.CancelledError:
                 raise
@@ -1101,7 +1161,7 @@ async def process_send_now(
                 await app.bot.send_message(
                     chat_id=item["telegram_chat_id"],
                     text=item["text"],
-                    reply_markup=followups.stop_markup(follow_up_id),
+                    reply_markup=followups.follow_up_markup(item["kind"], follow_up_id),
                 )
             except (BadRequest, Forbidden):
                 log.exception("Telegram rejected send-now %s", item["id"])
@@ -1286,6 +1346,24 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0, team_seconds
         with contextlib.suppress(TelegramError):
             await query.edit_message_reply_markup(reply_markup=None)
         await query.message.reply_text(reply.text)
+
+    async def reorder_handler(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
+        query = update.callback_query
+        user = update.effective_user
+        if query is None or query.message is None or user is None or not query.data:
+            return
+        with contextlib.suppress(TelegramError):
+            await query.answer()
+        parts = query.data.split(":")
+        if len(parts) != 3 or not parts[2].isdigit():
+            return
+        reply = await bot.on_followup_reorder(user.id, query.message.chat_id, int(parts[2]))
+        if reply is None:
+            return
+        await query.message.reply_text(
+            reply.text,
+            reply_markup=buttons(reply.order_id, reply.draft_token) if reply.order_id and reply.draft_token else None,
+        )
 
     async def file_handler(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         msg = update.effective_message
@@ -1478,6 +1556,7 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0, team_seconds
     app.add_handler(MessageHandler(filters.VOICE & not_edited, voice_handler))
     app.add_handler(CallbackQueryHandler(button_handler, pattern=f"^{learning.WORD_CALLBACK}:"))
     app.add_handler(CallbackQueryHandler(button_handler, pattern=f"^{answers.FACT_CALLBACK}:"))
+    app.add_handler(CallbackQueryHandler(reorder_handler, pattern=rf"^{followups.REORDER_CALLBACK}:\d+$"))
     app.add_handler(CallbackQueryHandler(followup_handler, pattern=rf"^{followups.STOP_CALLBACK}:\d+$"))
     app.add_handler(MessageHandler((filters.Document.ALL | filters.PHOTO) & not_edited, file_handler))
     return app

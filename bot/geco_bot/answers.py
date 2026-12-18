@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 
 from geco_bot import orders
+from geco_bot.learning import unique_skus
 
 FOOD_SAFETY_FACTS = frozenset({"gluten_free", "contains_nuts", "halal"})
 FACT_CALLBACK = "fact"
@@ -60,7 +61,7 @@ def resolve_answer(
                 )
             return AnswerOutcome(text=reply_text)
         suggestions = getattr(reading, "fact_suggestions", None) or []
-        products = [catalog_by_sku[sku] for sku in suggestions if sku in catalog_by_sku]
+        products = [catalog_by_sku[sku] for sku in unique_skus(suggestions) if sku in catalog_by_sku]
         if products:
             return AnswerOutcome(
                 text=UNCLEAR_PRODUCT_REPLY,

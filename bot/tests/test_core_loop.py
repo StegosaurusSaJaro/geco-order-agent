@@ -143,6 +143,7 @@ def test_refused_weight_order_saves_nothing_and_drops_ai_sentence(bot, db, reade
                 "unit": "SACK5KG",
                 "buyer_unit": "weight",
                 "raw_text": "5 kg asukal puti",
+                "product_words": "caster sugar",
             }
         ],
     )
@@ -166,6 +167,7 @@ def test_allowed_container_equivalents_charged_and_bottle_oat_refused(bot, db, r
                 "unit": "CTN12",
                 "buyer_unit": "bottle",
                 "raw_text": "3 bottles oatside",
+                "product_words": "oat milk",
             },
             {
                 "sku": OAT,
@@ -173,6 +175,7 @@ def test_allowed_container_equivalents_charged_and_bottle_oat_refused(bot, db, r
                 "unit": "CTN12",
                 "buyer_unit": "case",
                 "raw_text": "3 cases oatside",
+                "product_words": "oat milk",
             },
             {
                 "sku": "DRG-SGR-5K",
@@ -180,6 +183,7 @@ def test_allowed_container_equivalents_charged_and_bottle_oat_refused(bot, db, r
                 "unit": "SACK5KG",
                 "buyer_unit": "bag",
                 "raw_text": "2 bags asukal puti",
+                "product_words": "caster sugar",
             },
             {
                 "sku": "SAU-HNY-1L",

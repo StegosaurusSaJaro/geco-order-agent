@@ -1,3 +1,4 @@
+import re
 import unicodedata
 from decimal import Decimal
 
@@ -7,6 +8,7 @@ MAX_QUESTIONS = 3
 WORD_LOG_RETENTION_DAYS = 90
 MAX_WORD_LENGTH = 120
 MAX_LISTED_WORDS = 10
+MAX_PO_LENGTH = 60
 NUL = "\x00"
 CONTROL_CATEGORY = "Cc"
 MIN_LOGGED_QUANTITY = Decimal("0.01")
@@ -14,12 +16,31 @@ MAX_LOGGED_QUANTITY = Decimal("99999999.99")
 WORD_CALLBACK = "word"
 NONE_CHOICE = "none"
 NONE_LABEL = "None of these"
+LEAVE_OUT_LABEL = "Leave it out"
 TEACHABLE_KIND = "did_you_mean"
 MAX_LOG_ID_DIGITS = 18
 UNCLEAR_WORD_TEXT = 'Sorry, I don\'t quite get "{word}". Could you say it a bit more clearly?'
-NONE_REPLY = "Okay. Our team will look at it."
+LEFT_OUT_REPLY = "Okay, I left it out of your order. Our team will look at it."
 UNAVAILABLE_REPLY = "Sorry, that product isn't available, so I didn't add it."
 NEW_DRAFT_NOTE = "You had no open draft, so I started a new one."
+SMALL_WORDS = frozenset(
+    "a an and any are as at but by for from i in is it its me my of on one or our please some that the them this "
+    "those these to we with you your same more another extra less two three four five six seven eight nine ten eleven twelve half".split()
+)
+PACK_WORDS = frozenset(
+    "pack bag sack case carton ctn box tray bottle btl dozen piece pc pcs kg kilo kilos kilogram g gram l litre liter "
+    "ml oz part".split()
+)
+DESCRIBING_WORDS = frozenset("ground plain fresh full fat low mix latte whole sliced powder".split())
+MIN_FUZZY_LENGTH = 4
+LONG_WORD_LENGTH = 8
+SHORT_WORD_EDITS = 1
+LONG_WORD_EDITS = 2
+MIN_PREFIX_LENGTH = 5
+UNPROMOTED_KINDS = frozenset({"different_product", "unclear"})
+POSSESSIVE = re.compile(r"['\u2019]s\b")
+WORD_SPLIT = re.compile(r"[^a-z0-9]+")
+MIN_STEMMED_LENGTH = 3
 QUESTION_KIND_MAP = {
     "did_you_mean": "did_you_mean",
     "not_sold": "not_sold",
@@ -37,7 +58,20 @@ def capped_text(text: str | None) -> str:
     return clean_text(text)[:MAX_WORD_LENGTH].strip()
 
 
+def capped_po_number(text: str | None) -> str | None:
+    return clean_text(text)[:MAX_PO_LENGTH].strip() or None
+
+
+def without_nul(text: str | None) -> str | None:
+    return None if text is None else text.replace(NUL, "")
+
+
+def unique_skus(skus) -> list[str]:
+    return list(dict.fromkeys(skus))
+
+
 def listed_words(words: list[str]) -> str:
+    words = unique_skus(words)
     shown = ", ".join(words[:MAX_LISTED_WORDS])
     hidden = len(words) - MAX_LISTED_WORDS
     return f"{shown} and {hidden} more" if hidden > 0 else shown
@@ -72,25 +106,118 @@ def known_words_text(
     return "Known words for this account (match these to the given SKU):\n" + "\n".join(rows)
 
 
+def word_tokens(text: str | None) -> list[str]:
+    plain = POSSESSIVE.sub("", unicodedata.normalize("NFKD", (text or "").lower()))
+    return [t for t in WORD_SPLIT.split("".join(c for c in plain if not unicodedata.combining(c))) if t]
+
+
+def stem_word(word: str) -> str:
+    if len(word) > MIN_STEMMED_LENGTH + 1 and word.endswith("ies"):
+        return word[:-3] + "y"
+    if len(word) > MIN_STEMMED_LENGTH and word.endswith("s") and not word.endswith("ss"):
+        return word[:-1]
+    return word
+
+
+def edit_distance(a: str, b: str) -> int:
+    previous = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        current = [i]
+        for j, cb in enumerate(b, 1):
+            current.append(min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + (ca != cb)))
+        previous = current
+    return previous[-1]
+
+
+def one_slip_apart(a: str, b: str) -> bool:
+    if len(a) == len(b):
+        diff = [i for i in range(len(a)) if a[i] != b[i]]
+        return len(diff) == 2 and diff[1] == diff[0] + 1 and a[diff[0]] == b[diff[1]] and a[diff[1]] == b[diff[0]]
+    short, long = sorted((a, b), key=len)
+    return len(long) - len(short) == 1 and any(long[:i] + long[i + 1 :] == short for i in range(len(long)))
+
+
+def spelled_like(stem: str, own: frozenset[str], catalog_words: frozenset[str]) -> bool:
+    if stem in own:
+        return True
+    if len(stem) < MIN_FUZZY_LENGTH or stem in catalog_words:
+        return False
+    if len(stem) >= LONG_WORD_LENGTH:
+        return any(edit_distance(stem, word) <= LONG_WORD_EDITS for word in own)
+    return any(
+        one_slip_apart(stem, word) or (len(stem) >= MIN_PREFIX_LENGTH and word.startswith(stem))
+        for word in own
+    )
+
+
+def product_stems(product: dict) -> frozenset[str]:
+    stems = set()
+    texts = [product.get("name"), *(product.get("aliases") or []), product.get("unit_name"), product.get("category")]
+    for text in texts:
+        tokens = word_tokens(text)
+        stems.update(stem_word(t) for t in tokens)
+        stems.update(stem_word(a + b) for a, b in zip(tokens, tokens[1:]))
+    stems.update(stem_word(t) for t in word_tokens(re.sub(r"\d+", " ", product.get("unit_code") or "")))
+    return frozenset(stems)
+
+
+def catalog_stems(catalog_by_sku: dict[str, dict]) -> frozenset[str]:
+    return frozenset().union(*(product_stems(product) for product in catalog_by_sku.values()))
+
+
+def learned_stems(known_words: dict[str, str] | None, sku: str) -> frozenset[str]:
+    return frozenset(
+        stem_word(t) for word, word_sku in (known_words or {}).items() if word_sku == sku for t in word_tokens(word)
+    )
+
+
+def fails_word_check(
+    line,
+    known_words: dict[str, str] | None,
+    catalog_by_sku: dict[str, dict],
+) -> bool:
+    own = product_stems(catalog_by_sku[line.sku]) | learned_stems(known_words, line.sku)
+    catalog_words = catalog_stems(catalog_by_sku)
+    skipped = SMALL_WORDS | PACK_WORDS | DESCRIBING_WORDS
+    text = getattr(line, "product_words", "") or line.raw_text
+    content = [
+        stem_word(token)
+        for token in word_tokens(text)
+        if not any(c.isdigit() for c in token) and token not in skipped and stem_word(token) not in skipped
+    ]
+    matched = [spelled_like(stem, own, catalog_words) for stem in content]
+    return not matched or not all(matched)
+
+
 def resolve_line(
     line,
     known_words: dict[str, str] | None = None,
     catalog_by_sku: dict[str, dict] | None = None,
     draft_skus: frozenset[str] | None = None,
 ):
+    promoted = False
+    if (
+        catalog_by_sku
+        and line.sku in catalog_by_sku
+        and line.question == "none"
+        and getattr(line, "difference_kind", None) not in UNPROMOTED_KINDS
+        and fails_word_check(line, known_words, catalog_by_sku)
+    ):
+        line = line.model_copy(update={"question": "did_you_mean"})
+        promoted = True
     updates = {}
     if getattr(line, "difference_kind", None) == "different_product" and line.question != "which_one":
         updates["sku"] = NO_MATCH
         updates["question"] = "not_sold"
     elif line.question == "which_one" and line.sku != NO_MATCH:
         updates["sku"] = NO_MATCH
-    elif line.question == "did_you_mean" and line.sku != NO_MATCH and draft_skus and line.sku in draft_skus:
+    elif line.question == "did_you_mean" and line.sku != NO_MATCH and draft_skus and line.sku in draft_skus and not promoted:
         updates["question"] = "none"
         updates["suggestions"] = []
     elif line.question == "did_you_mean" and line.sku != NO_MATCH:
         others = [sku for sku in line.suggestions if sku != line.sku]
         updates["sku"] = NO_MATCH
-        updates["suggestions"] = [line.sku, *others][:MAX_SUGGESTIONS]
+        updates["suggestions"] = unique_skus([line.sku, *others])[:MAX_SUGGESTIONS]
     elif getattr(line, "difference_kind", None) == "unclear" and line.question not in ("which_one", "did_you_mean"):
         updates["sku"] = NO_MATCH
         updates["question"] = "none"
@@ -136,11 +263,11 @@ def unmatched_suggestions(lines, catalog_by_sku: dict[str, dict] | None = None) 
         kind = word_log_question_kind(getattr(line, "question", "none"))
         if kind is None:
             continue
-        suggestions = [
+        suggestions = unique_skus(
             sku
             for sku in getattr(line, "suggestions", [])
             if catalog_by_sku is None or sku in catalog_by_sku
-        ][:MAX_SUGGESTIONS]
+        )[:MAX_SUGGESTIONS]
         items.append(
             {
                 "word": getattr(line, "product_words", "") or line.raw_text,

@@ -34,7 +34,7 @@ def run(coro):
 
 
 def known_line(sku=EGGS, unit="TRAY30", quantity=1):
-    return {"sku": sku, "quantity": quantity, "unit": unit, "raw_text": "known"}
+    return {"sku": sku, "quantity": quantity, "unit": unit, "raw_text": "known", "product_words": "eggs"}
 
 
 def unknown_line(word, quantity=1, question="did_you_mean", suggestions=(ALMOND,), buyer_unit="none"):
@@ -121,6 +121,31 @@ def test_tap_refuses_a_unit_we_do_not_sell(bot, db, reader, monkeypatch):
     assert "5 kg Sack" in text
     assert word_value(db, "asukal puti", "listed") is True
     assert word_value(db, "asukal puti", "chosen_sku") == SUGAR
+
+
+def test_leave_it_out(bot, db, reader, monkeypatch):
+    say(bot, reader, monkeypatch, known_line(), unknown_line("oatsyde", 3))
+    row_id = log_id(db, "oatsyde")
+    taught_before = taught_count(db)
+    query = tap(bot, row_id, learning.NONE_CHOICE)
+    assert reply_of(query) == learning.LEFT_OUT_REPLY
+    query.edit_message_reply_markup.assert_awaited_once()
+    assert word_value(db, "oatsyde", "listed") is False
+    assert word_value(db, "oatsyde", "status") == "pending"
+    assert scalar(db, LINES_SQL) == {EGGS: 1}
+    assert taught_count(db) == taught_before
+    again = tap(bot, row_id, learning.NONE_CHOICE)
+    assert reply_of(again) == main.ALREADY_HANDLED
+
+
+def test_ordering_the_chosen_product_clears_the_word(bot, db, reader, monkeypatch):
+    say(bot, reader, monkeypatch, known_line(), sugar_by_weight(5))
+    tap(bot, log_id(db, "asukal puti"), SUGAR)
+    assert word_value(db, "asukal puti", "listed") is True
+    by_name = {**known_line(SUGAR, "SACK5KG", 1), "product_words": "fine caster sugar"}
+    say(bot, reader, monkeypatch, known_line(), by_name, edit_draft=True)
+    assert scalar(db, LINES_SQL) == {EGGS: 1, SUGAR: 1}
+    assert word_value(db, "asukal puti", "listed") is False
 
 
 def test_tap_reply_never_suggests_an_amount(bot, db, reader, monkeypatch):
@@ -304,3 +329,90 @@ def test_messages_sent_at_the_same_time_order_by_telegram_id(bot, db, reader, mo
     log_late(db, earlier_message_id, None, 5)
     tap(bot, on_order_id, ALMOND)
     assert scalar(db, LINES_SQL) == {EGGS: 1, ALMOND: 3}
+
+
+def listed_words(db):
+    return scalar(db, "select jsonb_agg(word order by id) from word_log where listed")
+
+
+def named_line(sku, words, unit="CTN12", quantity=2, **fields):
+    return {"sku": sku, "quantity": quantity, "unit": unit, "raw_text": words, "product_words": words, **fields}
+
+
+def sack(quantity):
+    return named_line(SUGAR, "sugar", "SACK5KG", quantity)
+
+
+def sugar_chosen_by_tap_with_three_in_the_draft(bot, db, reader, monkeypatch):
+    say(bot, reader, monkeypatch, known_line(), sack(3), sugar_by_weight(5))
+    tap(bot, log_id(db, "asukal puti"), SUGAR)
+    assert word_value(db, "asukal puti", "chosen_sku") == SUGAR
+    assert listed_words(db) == ["asukal puti"]
+    assert scalar(db, LINES_SQL) == {EGGS: 1, SUGAR: 3}
+
+
+@pytest.mark.parametrize("quantity,still_listed", [(2, True), (3, True), (4, False)])
+def test_the_chosen_product_clears_the_word_only_when_its_number_goes_up(
+    bot, db, reader, monkeypatch, quantity, still_listed
+):
+    sugar_chosen_by_tap_with_three_in_the_draft(bot, db, reader, monkeypatch)
+    say(bot, reader, monkeypatch, known_line(), sack(quantity), edit_draft=True)
+    assert (listed_words(db) == ["asukal puti"]) is still_listed
+    assert (listed_words(db) is None) is (not still_listed)
+
+
+def test_a_product_staff_chose_does_not_clear_the_word(bot, db, reader, monkeypatch):
+    say(bot, reader, monkeypatch, known_line(), unknown_line("oatsyde", 5, suggestions=[OAT]))
+    with db.pool.connection() as conn:
+        conn.execute(
+            "update word_log set status = 'approved', chosen_sku = %s where id = %s",
+            (OAT, log_id(db, "oatsyde")),
+        )
+    say(bot, reader, monkeypatch, known_line(), named_line(OAT, "oat milk", quantity=1), edit_draft=True)
+    assert listed_words(db) == ["oatsyde"]
+
+
+def test_a_word_longer_than_the_saved_length_clears_when_ordered(bot, db, reader, monkeypatch):
+    word = ("oat " * 40).strip()
+    assert len(word) > learning.MAX_WORD_LENGTH
+    say(bot, reader, monkeypatch, known_line(), unknown_line(word, 2, suggestions=[OAT]))
+    assert listed_words(db)
+    say(bot, reader, monkeypatch, known_line(), named_line(OAT, word), edit_draft=True)
+    assert scalar(db, LINES_SQL) == {EGGS: 1, OAT: 2}
+    assert not listed_words(db)
+
+
+def test_leave_it_out_clears_only_the_word_tapped(bot, db, reader, monkeypatch):
+    say(bot, reader, monkeypatch, known_line(), unknown_line("oatsyde", 3), unknown_line("almondd", 2, suggestions=[ALMOND]))
+    assert listed_words(db) == ["oatsyde", "almondd"]
+    tap(bot, log_id(db, "oatsyde"), learning.NONE_CHOICE)
+    assert listed_words(db) == ["almondd"]
+
+
+def say_milk_then_edit_with(bot, db, reader, monkeypatch, line):
+    say(bot, reader, monkeypatch, known_line(), unknown_line("milk", 1, "which_one", [OAT, ALMOND]))
+    say(bot, reader, monkeypatch, known_line(quantity=2), line, edit_draft=True)
+
+
+def test_a_refused_unit_on_the_exact_words_keeps_the_word(bot, db, reader, monkeypatch):
+    say_milk_then_edit_with(bot, db, reader, monkeypatch, named_line(ALMOND, "milk", buyer_unit="weight"))
+    assert listed_words(db) == ["milk"]
+
+
+def test_an_unpriced_product_on_the_exact_words_keeps_the_word(bot, db, reader, monkeypatch):
+    say(bot, reader, monkeypatch, known_line(), unknown_line("milk", 1, "which_one", [OAT, ALMOND]))
+    with db.pool.connection() as conn:
+        conn.execute("update products set active = false where sku = %s", (ALMOND,))
+    say(bot, reader, monkeypatch, known_line(quantity=2), named_line(ALMOND, "milk"), edit_draft=True)
+    assert listed_words(db) == ["milk"]
+
+
+@pytest.mark.parametrize("quantity", [0, 1.5])
+def test_a_dropped_quantity_on_the_exact_words_keeps_the_word(bot, db, reader, monkeypatch, quantity):
+    say_milk_then_edit_with(bot, db, reader, monkeypatch, named_line(ALMOND, "milk", quantity=quantity))
+    assert listed_words(db) == ["milk"]
+
+
+def test_the_exact_words_on_a_good_line_clear_the_word(bot, db, reader, monkeypatch):
+    say_milk_then_edit_with(bot, db, reader, monkeypatch, named_line(ALMOND, "milk"))
+    assert not listed_words(db)
