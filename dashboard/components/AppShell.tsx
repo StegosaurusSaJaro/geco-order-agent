@@ -9,6 +9,7 @@ import {
   MessageSquare,
   Package,
   Receipt,
+  Store,
   Users,
 } from 'lucide-react';
 import { signOutAction } from '@/app/login/actions';
@@ -25,6 +26,7 @@ export type BreadcrumbItem = {
 
 export type PageKey =
   | 'orders'
+  | 'customers'
   | 'questions'
   | 'words'
   | 'flagged'
@@ -64,6 +66,11 @@ const SECTIONS: Section[] = [
     label: 'Orders',
     icon: Receipt,
     pages: [{ key: 'orders', label: 'Orders', href: '/orders' }],
+  },
+  {
+    label: 'Customers',
+    icon: Store,
+    pages: [{ key: 'customers', label: 'Customers', href: '/customers' }],
   },
   {
     label: 'Inbox',
