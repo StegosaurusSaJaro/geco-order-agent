@@ -8,8 +8,10 @@ from geco_bot.db import Database
 from geco_bot.team import agents, store
 
 MAX_BRIEFING_REPLY_LEN = 500
+MAX_CHAT_REPLY_LEN = 1500
 
 CHAT_DECISION_ANSWERS = (
+    "reply",
     "running_low",
     "gone_quiet",
     "offer_recipients",
@@ -25,6 +27,7 @@ CHAT_DECISION_ANSWERS = (
 
 class ChatDecision(BaseModel):
     answer: Literal[
+        "reply",
         "running_low",
         "gone_quiet",
         "offer_recipients",
@@ -40,6 +43,8 @@ class ChatDecision(BaseModel):
     button: Literal["Do all", "Approve", "Reject"] | None = None
     question: str | None = Field(default=None, max_length=200)
     items: list[agents.OperationsPlanItem] = Field(default_factory=list)
+    reply: str | None = Field(default=None, max_length=MAX_CHAT_REPLY_LEN)
+    links: list[str] = Field(default_factory=list)
 
 
 def build_briefing(
@@ -49,6 +54,7 @@ def build_briefing(
     *,
     instructions: dict[str, str] | None = None,
     failure_reason: str | None = None,
+    snapshot_text: str | None = None,
 ) -> str:
     loaded = instructions if instructions is not None else agents.INSTRUCTIONS
     agents_paused = store.load_agents_paused(db)
@@ -96,6 +102,8 @@ def build_briefing(
         sections.append("Recent chat messages: none")
 
     sections.append(numbers_prompt)
+    if snapshot_text is not None:
+        sections.append(f"Business snapshot (the only source for every number, product and Account in a reply):\n{snapshot_text}")
     return "\n\n".join(sections)
 
 
@@ -107,9 +115,10 @@ def decide_chat(
     instructions: dict[str, str] | None = None,
     model: str | None = None,
     failure_reason: str | None = None,
+    snapshot_text: str | None = None,
 ) -> ChatDecision:
     loaded = instructions if instructions is not None else agents.INSTRUCTIONS
-    briefing = build_briefing(db, goal, as_of, instructions=loaded, failure_reason=failure_reason)
+    briefing = build_briefing(db, goal, as_of, instructions=loaded, failure_reason=failure_reason, snapshot_text=snapshot_text)
     instruction = f"{loaded['company']}\n\n{loaded['operations']}"
     chosen_model = model or os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
     result = agents.invoke_llm("operations", chosen_model, instruction, briefing, ChatDecision)

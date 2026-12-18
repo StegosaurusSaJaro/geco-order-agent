@@ -5,7 +5,7 @@ from typing import Literal, NotRequired, TypedDict
 from zoneinfo import ZoneInfo
 
 from geco_bot.db import Database
-from geco_bot.team import agents, answers, calc, context, store
+from geco_bot.team import agents, answers, calc, context, snapshot, store
 
 log = logging.getLogger(__name__)
 
@@ -120,6 +120,31 @@ def _apply_operations_items(output: agents.OperationsOutput, fixed_plan: ReplyVi
     return ReplyView(advice_only=True, items=selected_items, missed_work=fixed_plan["missed_work"], refused_items=[])
 
 
+def _answer_from_snapshot(
+    db: Database,
+    goal: dict,
+    as_of: date,
+    snap: snapshot.Snapshot,
+    decision: context.ChatDecision,
+    inputs: store.TeamInputs,
+) -> tuple[str, dict] | context.ChatDecision:
+    plan = answers.plan_figures(inputs, as_of)
+    current = decision
+    for attempt in range(answers.MAX_REPLY_RETRIES + 1):
+        if current.answer != "reply":
+            return current
+        problem = answers.check_reply(current.reply, snap, plan)
+        if problem is None and current.reply is not None:
+            return answers.answer_from_snapshot(current.reply, current.links)
+        if attempt == answers.MAX_REPLY_RETRIES:
+            break
+        try:
+            current = context.decide_chat(db, goal, as_of, failure_reason=problem, snapshot_text=snap.text)
+        except Exception:
+            break
+    return answers.could_not_answer()
+
+
 def handle_goal(db: Database, goal_id: int, as_of: date | None = None) -> dict:
     effective_date = _default_as_of(as_of)
     goal = store.load_goal(db, goal_id)
@@ -141,11 +166,21 @@ def handle_goal(db: Database, goal_id: int, as_of: date | None = None) -> dict:
                 reply, reply_view = answers.answer_question(db, key, effective_date, inputs=inputs)
         else:
             try:
-                decision = context.decide_chat(db, goal, effective_date)
+                snap = snapshot.build_snapshot(db, effective_date)
+                decision = context.decide_chat(db, goal, effective_date, snapshot_text=snap.text)
             except Exception:
                 reply, reply_view = answers.ai_failure_reply()
             else:
-                if decision.answer == "prepare":
+                if decision.answer == "reply":
+                    settled = _answer_from_snapshot(db, goal, effective_date, snap, decision, inputs)
+                    if isinstance(settled, context.ChatDecision):
+                        decision = settled
+                    else:
+                        reply, reply_view = settled
+                        decision = None
+                if decision is None:
+                    pass
+                elif decision.answer == "prepare":
                     fixed_plan, fixed_omitted = _build_plan(inputs, effective_date)
                     output = agents.OperationsOutput(items=decision.items)
                     reason = _validate_operations_output(output, fixed_plan)

@@ -45,7 +45,7 @@ def _clean(value: str | None) -> str:
 
 def _fmt(value) -> str:
     if value is None:
-        return "none"
+        return "not recorded"
     if isinstance(value, Decimal):
         return normalize_number(str(value))
     return str(value)
