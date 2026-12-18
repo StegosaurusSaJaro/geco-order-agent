@@ -202,6 +202,7 @@ export default async function TeamPage({ searchParams }: TeamPageProps) {
           { table: 'supplier_orders', event: '*' },
           { table: 'agent_actions', event: '*' },
           { table: 'team_settings', event: '*' },
+          { table: 'change_cards', event: '*' },
         ]}
       />
       <div className="mb-4">
