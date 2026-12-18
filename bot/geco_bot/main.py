@@ -156,8 +156,7 @@ class OrderBot:
         for row in rows[: learning.MAX_QUESTIONS]:
             products = [self.reader.catalog_by_sku[sku] for sku in row["offered_skus"]]
             text = learning.question_text(row["question_kind"], row["word"], [p["name"] for p in products])
-            markup = choice_buttons(row["id"], products) if products else None
-            questions.append(Reply(text, reply_markup=markup))
+            questions.append(Reply(text, reply_markup=choice_buttons(row["id"], products)))
         rest = [row["word"] for row in rows[learning.MAX_QUESTIONS :]]
         if rest:
             questions.append(Reply(learning.rest_text(rest)))
@@ -389,7 +388,13 @@ class OrderBot:
         saved = None
         if reading.edit_draft and draft:
             saved = self.db.replace_draft_lines(
-                draft["id"], customer.id, lines, total, orders.draft_token(draft["lines"]), po_number=po_number
+                draft["id"],
+                customer.id,
+                lines,
+                total,
+                orders.draft_token(draft["lines"]),
+                po_number=po_number,
+                ordered_words=ordered_words(reading.lines, self.reader.catalog_by_sku, {line["sku"] for line in lines}),
             )
         if saved == "stale":
             latest = self.db.open_draft(customer.id, conversation_id)
@@ -610,7 +615,7 @@ class OrderBot:
         elif outcome == "unavailable":
             text = learning.UNAVAILABLE_REPLY
         elif outcome == "none":
-            text = learning.NONE_REPLY
+            text = learning.LEFT_OUT_REPLY
         else:
             text = ALREADY_HANDLED
         reply_id = self.db.save_message(conversation_id, "out", "bot", "text", text)
@@ -740,21 +745,35 @@ def sort_lines(lines, catalog_by_sku: dict[str, dict]) -> tuple[list[dict], list
     return kept, dropped, refused, unknown
 
 
-def _product_choice_markup(products: list[dict], callback_fn) -> InlineKeyboardMarkup:
+def ordered_words(lines, catalog_by_sku: dict[str, dict], priced_skus: set[str]) -> frozenset[str]:
+    words = set()
+    for line in lines:
+        if line.sku in priced_skus and learning.unknown_item(line, catalog_by_sku) is None:
+            if check_lines([line], catalog_by_sku)[0]:
+                words.add(learning.normalize_word(learning.capped_text(line.product_words)))
+    words.discard("")
+    return frozenset(words)
+
+
+def _product_choice_markup(products: list[dict], callback_fn, none_label: str) -> InlineKeyboardMarkup:
     rows = [
         [InlineKeyboardButton(f"{p['name']} ({p['unit_name']})", callback_data=callback_fn(p["sku"]))]
         for p in products
     ]
-    rows.append([InlineKeyboardButton(learning.NONE_LABEL, callback_data=callback_fn(learning.NONE_CHOICE))])
+    rows.append([InlineKeyboardButton(none_label, callback_data=callback_fn(learning.NONE_CHOICE))])
     return InlineKeyboardMarkup(rows)
 
 
 def choice_buttons(log_id: int, products: list[dict]) -> InlineKeyboardMarkup:
-    return _product_choice_markup(products, lambda choice: learning.choice_data(log_id, choice))
+    return _product_choice_markup(
+        products, lambda choice: learning.choice_data(log_id, choice), learning.LEAVE_OUT_LABEL
+    )
 
 
 def fact_buttons(fact_name: str, products: list[dict]) -> InlineKeyboardMarkup:
-    return _product_choice_markup(products, lambda choice: f"{answers.FACT_CALLBACK}:{fact_name}:{choice}")
+    return _product_choice_markup(
+        products, lambda choice: f"{answers.FACT_CALLBACK}:{fact_name}:{choice}", learning.NONE_LABEL
+    )
 
 
 def join(*parts: str) -> str:

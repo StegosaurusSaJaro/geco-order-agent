@@ -123,7 +123,7 @@ def test_one_question_per_unknown_word_with_buttons(bot, db, reader, monkeypatch
     assert [len(button_rows(q.reply_markup)) for q in reply.follow_ups] == [2, 4, 2]
     for question in reply.follow_ups:
         buttons = button_rows(question.reply_markup)
-        assert buttons[-1].text == "None of these"
+        assert buttons[-1].text == "Leave it out"
         assert buttons[-1].callback_data.endswith(":none")
         assert all(len(b.callback_data.encode()) < CALLBACK_LIMIT_BYTES for b in buttons)
     first = button_rows(mean.reply_markup)[0]
@@ -150,7 +150,7 @@ def test_only_unknown_words_are_logged_and_asked(bot, db, reader, monkeypatch):
     assert "Not included yet: oatsyde, kale" in reply.text
     assert "I couldn't match" not in reply.text
     assert reply.follow_ups[1].text == "We don't have kale."
-    assert reply.follow_ups[1].reply_markup is None
+    assert [b.text for b in button_rows(reply.follow_ups[1].reply_markup)] == ["Leave it out"]
     assert pending_count(db) == 2
 
 
@@ -172,7 +172,7 @@ def test_released_flag_sends_the_questions(bot, db, reader, monkeypatch):
     draft, question = telegram.sent
     assert NOT_INCLUDED in draft["text"]
     assert question["text"].startswith('You asked for "oatsyde"')
-    assert button_rows(question["reply_markup"])[-1].text == "None of these"
+    assert button_rows(question["reply_markup"])[-1].text == "Leave it out"
 
 
 def test_stale_pending_words_are_deleted_by_the_poll(bot, db):
@@ -285,6 +285,24 @@ def test_edit_naming_another_product_by_unknown_word_still_asks(bot, db, reader,
     assert pending_count(db) == 1
 
 
+def listed_words_in_db(db):
+    return scalar(db, "select jsonb_agg(word order by id) from word_log where listed")
+
+
+def test_an_edit_keeps_every_missing_word_listed(bot, db, reader, monkeypatch):
+    order(reader, monkeypatch, known_line(), unknown_line("oatsyde"), unknown_line("milk", "which_one", [WHOLE_MILK]))
+    run(bot.on_text(CAFE, CHAT, "2 ctn oat milk, 1 oatsyde, 1 milk"))
+    order(reader, monkeypatch, known_line(), known_line(ALMOND), edit_draft=True)
+    edited = run(bot.on_text(CAFE, CHAT, "add 2 ctn almond milk"))
+    assert "Not included yet: oatsyde, milk" in edited.text
+    assert listed_words_in_db(db) == ["oatsyde", "milk"]
+    order(reader, monkeypatch, known_line(), known_line(ALMOND, "milk"), edit_draft=True)
+    edited = run(bot.on_text(CAFE, CHAT, "make it 2 ctn milk"))
+    assert "Not included yet: oatsyde" in edited.text
+    assert "milk," not in edited.text.split("Not included yet:")[1]
+    assert listed_words_in_db(db) == ["oatsyde"]
+
+
 def test_two_items_in_one_sheet_cell_stay_apart():
     assert table_text({(1, 1): "2 oat milk\n3 soy milk"}) == "row 1: 2 oat milk; 3 soy milk"
 
@@ -383,7 +401,7 @@ def assert_draft_then_question(sent):
     draft, question = sent
     assert NOT_INCLUDED in draft[0]
     assert question[0].startswith('You asked for "oatsyde"')
-    assert button_rows(question[1])[-1].text == "None of these"
+    assert button_rows(question[1])[-1].text == "Leave it out"
 
 
 def test_text_handler_sends_the_questions(bot, reader, monkeypatch):
