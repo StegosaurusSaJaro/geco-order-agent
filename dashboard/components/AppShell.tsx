@@ -68,9 +68,9 @@ const SECTIONS: Section[] = [
     pages: [{ key: 'orders', label: 'Orders', href: '/orders' }],
   },
   {
-    label: 'Customers',
+    label: 'Accounts',
     icon: Store,
-    pages: [{ key: 'customers', label: 'Customers', href: '/customers' }],
+    pages: [{ key: 'customers', label: 'Accounts', href: '/customers' }],
   },
   {
     label: 'Inbox',
