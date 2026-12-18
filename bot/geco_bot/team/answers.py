@@ -65,6 +65,7 @@ MONTH_DAY_PATTERN = re.compile(
 DAY_MONTH_PATTERN = re.compile(
     rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+(?:of\s+)?{MONTH_NAME_PATTERN}\b(?:,?\s+(\d{{4}})\b)?", re.IGNORECASE
 )
+MONTH_YEAR_PATTERN = re.compile(rf"\b{MONTH_NAME_PATTERN}\.?\s+\d{{4}}\b", re.IGNORECASE)
 FRACTION_SIGN_PATTERN = re.compile(r"[\u00bc-\u00be\u2150-\u215f\u2189]|\d\s*/\s*\d")
 PERIOD_WORDS = frozenset(
     "day days week weeks month months year years sales sold selling period season term calendar fiscal quarterly".split()
@@ -626,7 +627,7 @@ def reply_dates(text: str) -> list[tuple[str | None, str, str]]:
 def _blank_dates(text: str) -> str:
     for _, (start, end) in sorted(_reply_date_matches(text), key=lambda item: item[1], reverse=True):
         text = text[:start] + " " + text[end:]
-    return text
+    return MONTH_YEAR_PATTERN.sub(" ", text)
 
 
 def snapshot_dates(text: str) -> frozenset[str]:
