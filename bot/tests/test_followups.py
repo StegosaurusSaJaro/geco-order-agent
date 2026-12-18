@@ -104,6 +104,15 @@ def _mark_sent(db, follow_up_id: int, sent_at: datetime) -> None:
         conn.execute("update follow_ups set sent_at = %s where id = %s", (sent_at, follow_up_id))
 
 
+def _age_seeded_orders(db, customer_id: str, before: datetime) -> None:
+    with db.pool.connection() as conn:
+        conn.execute(
+            "update orders set confirmed_at = least(confirmed_at, %s), created_at = least(created_at, %s)"
+            " where customer_id = %s::uuid",
+            (before, before, customer_id),
+        )
+
+
 def _insert_confirmed_order(db, customer_id: str, conv_id: str, at: datetime) -> None:
     with db.pool.connection() as conn:
         conn.execute(
@@ -152,6 +161,7 @@ def test_one_offer_a_week(db):
 def test_two_reminders_day_1_and_day_3(db):
     customer = db.customer_by_telegram_id(CAFE)
     conv_id = db.conversation_id(customer.id, CHAT)
+    _age_seeded_orders(db, customer.id, BIZ_NOW - timedelta(days=1))
 
     r1 = store.insert_follow_up(db, customer.id, None, "reminder")
     claimed1 = db.claim_due_follow_up(BIZ_SETTINGS, now=BIZ_NOW)
