@@ -1,12 +1,14 @@
 'use client';
 
-import { useEffect, useRef, useTransition } from 'react';
+import { useEffect, useRef, useState, useTransition } from 'react';
 import { useRouter } from 'next/navigation';
 import { Bot } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { formatDateTime } from '@/lib/format';
 import { PauseSwitch } from '../activity/PauseSwitch';
+import { getChangeCardStatusesAction, type ChangeCardStatusEntry } from './actions';
+import { ChangeCard, type ChangeCardView } from './ChangeCard';
 import { PlanCard, type ReplyView } from './PlanCard';
 import { PageLinks, type PageLink } from './PageLinks';
 import { JobList, type JobRow } from './JobList';
@@ -19,7 +21,7 @@ export type GoalRow = {
   suggested_question: string | null;
   picked_items: string[] | null;
   reply: string | null;
-  reply_view: (ReplyView & { links?: PageLink[] }) | null;
+  reply_view: (ReplyView & { links?: PageLink[]; cards?: ChangeCardView[] }) | null;
   goal_id: number | null;
   created_at: string;
   picked_up_at: string | null;
@@ -85,10 +87,33 @@ export function ChatThread({
 }: ChatThreadProps) {
   const router = useRouter();
   const [loadingOlder, startOlderTransition] = useTransition();
+  const [cardStatuses, setCardStatuses] = useState<Record<number, ChangeCardStatusEntry>>({});
+  const [statusesLoaded, setStatusesLoaded] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const mountedRef = useRef(false);
   const nearBottomRef = useRef(true);
   const prevLengthRef = useRef(0);
+
+  const cardIds = goals.flatMap((goal) => (goal.reply_view?.cards ?? []).map((card) => card.id));
+  const cardIdsKey = cardIds.join(',');
+
+  useEffect(() => {
+    if (cardIds.length === 0) {
+      setCardStatuses({});
+      setStatusesLoaded(true);
+      return;
+    }
+    let cancelled = false;
+    setStatusesLoaded(false);
+    getChangeCardStatusesAction(cardIds).then((res) => {
+      if (cancelled) return;
+      if (res.ok) setCardStatuses(res.statuses);
+      setStatusesLoaded(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [cardIdsKey]);
 
   const latestGoal = goals[goals.length - 1];
   const latestJobCount = latestGoal ? (jobsByGoal[latestGoal.id]?.length ?? 0) : 0;
@@ -166,6 +191,7 @@ export function ChatThread({
           goal.kind === 'supplier_order' && goal.goal_id !== null
             ? (ordersByGoal[goal.goal_id] ?? [])
             : [];
+        const cards = goal.reply_view?.cards ?? [];
         const badge = renderStatusBadge(goal, jobs.length);
         const showPlanCard =
           Boolean(goal.reply || goal.reply_view) ||
@@ -199,6 +225,14 @@ export function ChatThread({
                     alreadyStarted={isPlanStarted(goals, index)}
                   />
                 )}
+                {cards.map((card) => (
+                  <ChangeCard
+                    key={card.id}
+                    card={card}
+                    initialStatus={cardStatuses[card.id]}
+                    statusReady={statusesLoaded || Boolean(cardStatuses[card.id])}
+                  />
+                ))}
                 <PageLinks links={goal.reply_view?.links} />
                 <JobList jobs={jobs} />
                 {orders.map((order) => (
