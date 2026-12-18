@@ -20,6 +20,7 @@ DELIVERY_COLUMNS = {
     "out_for_delivery": ("out_for_delivery_at", "out_for_delivery_notice_sent_at"),
     "delivered": ("delivered_at", "delivered_notice_sent_at"),
 }
+PLACED_STATUSES = ("needs_review", "confirmed", "fulfilled")
 UC31_STOP_ORDERS = 2
 _EXCLUDED_FLAGGED_SQL = (
     " and not exists (select 1 from screening_log s"
@@ -77,6 +78,7 @@ class Database:
             open=True,
         )
         self._follow_up_send_failures: set[int] = set()
+        self._delivery_send_failures: set[tuple[str, str]] = set()
 
     def close(self):
         self.pool.close()
@@ -797,7 +799,7 @@ class Database:
                 "update orders set receipt_sent_at = now()"
                 " where id = ("
                 "     select id from orders"
-                "     where status = 'confirmed' and receipt_sent_at is null"
+                "     where status in ('confirmed', 'fulfilled') and receipt_sent_at is null"
                 "     order by confirmed_at"
                 "     limit 1"
                 "     for update skip locked"
@@ -946,13 +948,14 @@ class Database:
 
     def claim_due_delivery_notice(self, step: str) -> dict | None:
         at_column, notice_column = DELIVERY_COLUMNS[step]
+        gate = " and out_for_delivery_notice_sent_at is not null" if step == "delivered" else ""
         with self.pool.connection() as conn:
             row = conn.execute(
                 f"update orders o set {notice_column} = now()"
                 " from conversations conv"
                 " where o.id = ("
                 "     select id from orders"
-                f"     where {at_column} is not null and {notice_column} is null"
+                f"     where {at_column} is not null and {notice_column} is null{gate}"
                 f"     order by {at_column}"
                 "     limit 1"
                 "     for update skip locked"
@@ -966,13 +969,23 @@ class Database:
         with self.pool.connection() as conn:
             conn.execute(f"update orders set {notice_column} = null where id = %s", (order_id,))
 
+    def record_delivery_send_failure(self, step: str, order_id: str) -> bool:
+        key = (step, order_id)
+        if key in self._delivery_send_failures:
+            return False
+        self._delivery_send_failures.add(key)
+        return True
+
+    def clear_delivery_send_failure(self, step: str, order_id: str) -> None:
+        self._delivery_send_failures.discard((step, order_id))
+
     def latest_order_status(self, customer_id: str) -> dict | None:
         with self.pool.connection() as conn:
             row = conn.execute(
                 "select id::text, po_number, status::text, out_for_delivery_at from orders"
                 " where customer_id = %s and status <> 'expired'"
-                " order by created_at desc limit 1",
-                (customer_id,),
+                " order by (status::text = any(%s)) desc, created_at desc limit 1",
+                (customer_id, list(PLACED_STATUSES)),
             ).fetchone()
         return dict(row) if row else None
 

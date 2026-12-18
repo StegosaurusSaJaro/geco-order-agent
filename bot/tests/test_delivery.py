@@ -4,6 +4,8 @@ from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
+import httpx
+from telegram.error import TimedOut
 
 from conftest import answer, scalar
 from geco_bot import delivery
@@ -225,7 +227,6 @@ def test_where_is_my_order_for_each_state(bot, db, reader, monkeypatch):
         "confirmed": f"Order #{ref} is confirmed and has not gone out for delivery yet.",
         "out": f"Order #{ref} is out for delivery.",
         "fulfilled": f"Order #{ref} has been delivered.",
-        "cancelled": f"Order #{ref} was cancelled.",
     }
     reply = ask_where(bot, reader, monkeypatch)
     assert reply.text == expected["needs_review"]
@@ -240,15 +241,43 @@ def test_where_is_my_order_for_each_state(bot, db, reader, monkeypatch):
     assert step(db, order_id, DELIVERED) == DELIVERED
     assert ask_where(bot, reader, monkeypatch).text == expected["fulfilled"]
 
+
+def test_where_is_my_order_with_only_a_draft_shows_the_draft_with_checkout(bot, db, reader, monkeypatch):
+    make_draft(db)
+    reply = ask_where(bot, reader, monkeypatch)
+    assert reply.draft_token
+    assert "57.00" in reply.text
+
+
+def test_where_is_my_order_with_a_draft_adds_the_placed_orders_status(bot, db, reader, monkeypatch):
+    placed_id = make_confirmed(db, chat_id=OTHER_CHAT)
+    assert step(db, placed_id, OUT) == OUT
+    make_draft(db)
+    ref = order_ref({"id": placed_id, "po_number": None})
+    reply = ask_where(bot, reader, monkeypatch)
+    assert reply.draft_token
+    assert reply.order_id
+    assert reply.text.startswith(f"Order #{ref} is out for delivery.")
+    assert "57.00" in reply.text
+
+
+def test_where_is_my_order_ignores_a_newer_cancelled_draft(bot, db, reader, monkeypatch):
+    placed_id = make_confirmed(db, chat_id=OTHER_CHAT)
+    assert step(db, placed_id, OUT) == OUT
+    cancelled_id = make_draft(db, chat_id=THIRD_CHAT)
+    assert db.cancel(cancelled_id, db.customer_by_telegram_id(CAFE).id)
+    ref = order_ref({"id": placed_id, "po_number": None})
+    assert ask_where(bot, reader, monkeypatch).text == f"Order #{ref} is out for delivery."
+
+
+def test_a_newer_order_waiting_for_review_is_the_one_reported(bot, db, reader, monkeypatch):
+    placed_id = make_confirmed(db, chat_id=OTHER_CHAT)
+    held_id = make_draft(db, chat_id=THIRD_CHAT)
     with db.pool.connection() as conn:
-        conn.execute("update orders set status = 'cancelled' where id = %s", (order_id,))
-    assert ask_where(bot, reader, monkeypatch).text == expected["cancelled"]
-
-
-def test_where_is_my_order_for_a_draft_says_it_is_still_a_draft(bot, db, reader, monkeypatch):
-    order_id = make_draft(db)
-    ref = order_ref({"id": order_id, "po_number": None})
-    assert ask_where(bot, reader, monkeypatch).text == f"Order #{ref} is still a draft and has not been sent to us yet."
+        conn.execute("update orders set status = 'needs_review' where id = %s", (held_id,))
+    ref = order_ref({"id": held_id, "po_number": None})
+    assert ask_where(bot, reader, monkeypatch).text == f"Order #{ref} is waiting for our team to check it."
+    assert placed_id != held_id
 
 
 def test_where_is_my_order_with_no_orders(bot, db, reader, monkeypatch):
@@ -270,3 +299,99 @@ def test_where_is_my_order_never_shows_another_accounts_order(bot, db, reader, m
     text = ask_where(bot, reader, monkeypatch, user_id=CAFE, chat_id=CHAT).text
     assert text == f"Order #{cafe_ref} is confirmed and has not gone out for delivery yet."
     assert hotel_ref not in text
+
+
+class ScriptedBot:
+    def __init__(self, outcomes):
+        self.outcomes = list(outcomes)
+        self.calls = []
+
+    async def send_message(self, **kwargs):
+        self.calls.append(kwargs)
+        outcome = self.outcomes.pop(0) if self.outcomes else None
+        if outcome is not None:
+            raise outcome
+
+
+def scripted_app(*outcomes):
+    return SimpleNamespace(bot=ScriptedBot(outcomes))
+
+
+def test_delivered_order_still_gets_its_receipt(db):
+    order_id = make_confirmed(db)
+    with db.pool.connection() as conn:
+        conn.execute("update orders set receipt_sent_at = null where id = %s", (order_id,))
+    assert step(db, order_id, OUT) == OUT
+    assert step(db, order_id, DELIVERED) == DELIVERED
+    claimed = set()
+    while (claimed_id := db.claim_due_receipt_order()) is not None:
+        claimed.add(claimed_id)
+    assert order_id in claimed
+
+
+def test_timeout_after_the_message_reached_the_buyer_is_not_resent(db):
+    order_id = make_confirmed(db)
+    assert step(db, order_id, OUT) == OUT
+    app = scripted_app(TimedOut("Timed out"))
+    run(delivery.process_delivery_notices(app, db))
+    run(delivery.process_delivery_notices(app, db))
+    assert len(app.bot.calls) == 1
+    assert len(sent_texts(db, order_id)) == 1
+
+
+def test_timeout_before_the_message_left_is_retried(db):
+    order_id = make_confirmed(db)
+    assert step(db, order_id, OUT) == OUT
+    timeout = TimedOut("Timed out")
+    timeout.__cause__ = httpx.ConnectTimeout("connect")
+    app = scripted_app(timeout)
+    run(delivery.process_delivery_notices(app, db))
+    run(delivery.process_delivery_notices(app, db))
+    assert len(app.bot.calls) == 2
+    assert len(sent_texts(db, order_id)) == 1
+
+
+def test_failed_save_after_the_send_does_not_resend(db, monkeypatch):
+    order_id = make_confirmed(db)
+    assert step(db, order_id, OUT) == OUT
+    app = fake_app()
+    real_save = db.save_message
+    saves = []
+
+    def failing_save(*args, **kwargs):
+        saves.append(args)
+        raise RuntimeError("save failed")
+
+    monkeypatch.setattr(db, "save_message", failing_save)
+    run(delivery.process_delivery_notices(app, db))
+    monkeypatch.setattr(db, "save_message", real_save)
+    run(delivery.process_delivery_notices(app, db))
+    assert len(saves) == 1
+    assert len(app.bot.calls) == 1
+
+
+def test_a_send_that_always_fails_is_tried_twice_then_dropped(db):
+    order_id = make_confirmed(db)
+    assert step(db, order_id, OUT) == OUT
+    app = fake_app(fail_times=100)
+    for _ in range(6):
+        run(delivery.process_delivery_notices(app, db))
+    assert app.bot.fail_times == 98
+
+
+def test_out_for_delivery_is_sent_before_delivered_even_after_a_failed_send(db):
+    order_id = make_confirmed(db)
+    ref = order_ref({"id": order_id, "po_number": None})
+    assert step(db, order_id, OUT) == OUT
+    assert step(db, order_id, DELIVERED) == DELIVERED
+    app = scripted_app(RuntimeError("telegram error"))
+    for _ in range(3):
+        run(delivery.process_delivery_notices(app, db))
+    assert [call["text"] for call in app.bot.calls if call["text"]][-2:] == [
+        f"Order #{ref} is out for delivery.",
+        f"Order #{ref} has been delivered.",
+    ]
+    assert sent_texts(db, order_id) == [
+        f"Order #{ref} is out for delivery.",
+        f"Order #{ref} has been delivered.",
+    ]

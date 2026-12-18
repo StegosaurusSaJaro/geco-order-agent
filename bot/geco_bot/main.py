@@ -352,10 +352,16 @@ class OrderBot:
             body, order_id, token = self._render_draft(customer, draft)
             return Reply(join(said, body), order_id, draft_token=token, follow_ups=extra_follow_ups)
         if reading.intent == "order-status" and not reading.edit_draft:
-            return Reply(
-                delivery.status_text(self.db.latest_order_status(customer.id)),
-                follow_ups=extra_follow_ups,
-            )
+            latest = self.db.latest_order_status(customer.id)
+            if has_draft:
+                body, order_id, token = self._render_draft(customer, draft)
+                return Reply(
+                    join(delivery.placed_status_text(latest), body),
+                    order_id,
+                    draft_token=token,
+                    follow_ups=extra_follow_ups,
+                )
+            return Reply(delivery.status_text(latest), follow_ups=extra_follow_ups)
         if (
             reading.intent in DRAFT_REMINDER_INTENTS
             and not reading.edit_draft

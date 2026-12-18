@@ -754,3 +754,14 @@ begin
   reset role;
 end
 $$;
+
+do $$
+begin
+  if has_function_privilege('anon', 'public.set_delivery_step(uuid, text)', 'EXECUTE') then
+    raise exception 'anon unexpectedly has EXECUTE privilege on set_delivery_step';
+  end if;
+  if not has_function_privilege('authenticated', 'public.set_delivery_step(uuid, text)', 'EXECUTE') then
+    raise exception 'authenticated lacks EXECUTE privilege on set_delivery_step';
+  end if;
+end
+$$;
