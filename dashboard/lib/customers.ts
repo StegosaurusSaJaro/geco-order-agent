@@ -92,12 +92,20 @@ export function summarizeCustomers(
 export async function fetchCustomerSummaries(
   supabase: SupabaseClient
 ): Promise<{ customers: CustomerSummary[]; error: string | null }> {
-  const customersRes = await supabase
-    .from('customers')
-    .select('id, name, kind, created_at, tiers(name)')
-    .order('name', { ascending: true });
-  if (customersRes.error) {
-    return { customers: [], error: customersRes.error.message };
+  const rawCustomers: RawCustomerRow[] = [];
+  for (let offset = 0; ; offset += FETCH_PAGE_SIZE) {
+    const customersRes = await supabase
+      .from('customers')
+      .select('id, name, kind, created_at, tiers(name)')
+      .order('name', { ascending: true })
+      .order('id', { ascending: true })
+      .range(offset, offset + FETCH_PAGE_SIZE - 1);
+    if (customersRes.error) {
+      return { customers: [], error: customersRes.error.message };
+    }
+    const page = (customersRes.data ?? []) as unknown as RawCustomerRow[];
+    rawCustomers.push(...page);
+    if (page.length < FETCH_PAGE_SIZE) break;
   }
 
   const orders: CustomerOrderStat[] = [];
@@ -116,7 +124,7 @@ export async function fetchCustomerSummaries(
     if (page.length < FETCH_PAGE_SIZE) break;
   }
 
-  const customers = ((customersRes.data ?? []) as unknown as RawCustomerRow[]).map((row) => ({
+  const customers = rawCustomers.map((row) => ({
     id: row.id,
     name: row.name,
     kind: row.kind,
