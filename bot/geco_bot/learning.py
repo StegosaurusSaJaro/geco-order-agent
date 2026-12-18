@@ -8,6 +8,7 @@ MAX_QUESTIONS = 3
 WORD_LOG_RETENTION_DAYS = 90
 MAX_WORD_LENGTH = 120
 MAX_LISTED_WORDS = 10
+MAX_PO_LENGTH = 60
 NUL = "\x00"
 CONTROL_CATEGORY = "Cc"
 MIN_LOGGED_QUANTITY = Decimal("0.01")
@@ -57,7 +58,20 @@ def capped_text(text: str | None) -> str:
     return clean_text(text)[:MAX_WORD_LENGTH].strip()
 
 
+def capped_po_number(text: str | None) -> str | None:
+    return clean_text(text)[:MAX_PO_LENGTH].strip() or None
+
+
+def without_nul(text: str | None) -> str | None:
+    return None if text is None else text.replace(NUL, "")
+
+
+def unique_skus(skus) -> list[str]:
+    return list(dict.fromkeys(skus))
+
+
 def listed_words(words: list[str]) -> str:
+    words = unique_skus(words)
     shown = ", ".join(words[:MAX_LISTED_WORDS])
     hidden = len(words) - MAX_LISTED_WORDS
     return f"{shown} and {hidden} more" if hidden > 0 else shown
@@ -203,7 +217,7 @@ def resolve_line(
     elif line.question == "did_you_mean" and line.sku != NO_MATCH:
         others = [sku for sku in line.suggestions if sku != line.sku]
         updates["sku"] = NO_MATCH
-        updates["suggestions"] = [line.sku, *others][:MAX_SUGGESTIONS]
+        updates["suggestions"] = unique_skus([line.sku, *others])[:MAX_SUGGESTIONS]
     elif getattr(line, "difference_kind", None) == "unclear" and line.question not in ("which_one", "did_you_mean"):
         updates["sku"] = NO_MATCH
         updates["question"] = "none"
@@ -249,11 +263,11 @@ def unmatched_suggestions(lines, catalog_by_sku: dict[str, dict] | None = None) 
         kind = word_log_question_kind(getattr(line, "question", "none"))
         if kind is None:
             continue
-        suggestions = [
+        suggestions = unique_skus(
             sku
             for sku in getattr(line, "suggestions", [])
             if catalog_by_sku is None or sku in catalog_by_sku
-        ][:MAX_SUGGESTIONS]
+        )[:MAX_SUGGESTIONS]
         items.append(
             {
                 "word": getattr(line, "product_words", "") or line.raw_text,

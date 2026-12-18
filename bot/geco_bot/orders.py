@@ -102,7 +102,7 @@ def draft_text(
             rows.append(f"   ⚠️ Only {amount(p['stock_qty'])} available, staff will check this line")
     rows.extend([DRAFT_DIVIDER, f"Total: {money(total)}"])
     if dropped:
-        rows.append("I couldn't match: " + ", ".join(dropped))
+        rows.append("I couldn't match: " + listed_words(dropped))
     if refused_note:
         rows.append(refused_note)
     if not_included:
@@ -129,7 +129,7 @@ def refused_text(refused: list[dict], catalog_by_sku: dict[str, dict]) -> str:
 
 
 def dropped_text(dropped: list[str]) -> str:
-    return "I couldn't match: " + ", ".join(dropped) + ". Please check the product names and try again."
+    return "I couldn't match: " + listed_words(dropped) + ". Please check the product names and try again."
 
 
 def no_longer_sold_text(names: list[str]) -> str:
