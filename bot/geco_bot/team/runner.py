@@ -5,7 +5,7 @@ from typing import Literal, NotRequired, TypedDict
 from zoneinfo import ZoneInfo
 
 from geco_bot.db import Database
-from geco_bot.team import agents, answers, calc, context, snapshot, store
+from geco_bot.team import agents, answers, calc, changes, context, snapshot, store
 
 log = logging.getLogger(__name__)
 
@@ -164,6 +164,8 @@ def handle_goal(db: Database, goal_id: int, as_of: date | None = None) -> dict:
                 reply, reply_view = answers.answer_question(db, key, effective_date, inputs=inputs, staff_text=goal.get("staff_text") or "")
             else:
                 reply, reply_view = answers.answer_question(db, key, effective_date, inputs=inputs)
+        elif changes.is_bare_confirmation(goal.get("staff_text")) and changes.has_pending_card(db):
+            reply, reply_view = changes.typed_confirmation_reply()
         else:
             try:
                 snap = snapshot.build_snapshot(db, effective_date)
@@ -202,6 +204,8 @@ def handle_goal(db: Database, goal_id: int, as_of: date | None = None) -> dict:
                     reply, reply_view = answers.answer_question(db, "why_amount", effective_date, inputs=inputs, sku=decision.sku, staff_text=goal.get("staff_text") or "")
                 elif decision.answer in ("running_low", "gone_quiet", "offer_recipients", "saved_offers", "progress"):
                     reply, reply_view = answers.answer_question(db, decision.answer, effective_date, inputs=inputs)
+                elif decision.answer == "change":
+                    reply, reply_view = changes.answer_changes(db, goal_id, decision.change_requests)
                 elif decision.answer == "point_to_button":
                     reply, reply_view = answers.point_to_button(decision.button)
                 elif decision.answer == "ask_what_meant":
