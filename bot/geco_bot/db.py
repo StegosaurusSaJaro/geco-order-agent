@@ -1316,7 +1316,8 @@ class Database:
     def stop_follow_ups(self, follow_up_id: int, chat_id: int) -> bool:
         with self.pool.connection() as conn:
             row = conn.execute(
-                "update customers c set follow_ups_stopped_at = coalesce(c.follow_ups_stopped_at, now())"
+                "update customers c set follow_ups_stopped_at = coalesce(c.follow_ups_stopped_at, now()),"
+                " follow_ups_stopped_by = 'buyer'"
                 " from follow_ups f"
                 " where f.id = %s"
                 " and c.id = f.customer_id"
