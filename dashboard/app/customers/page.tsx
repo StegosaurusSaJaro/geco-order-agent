@@ -34,9 +34,9 @@ export default async function CustomersPage({
   const ordering = customers.filter((customer) => customer.placed_count > 0).length;
 
   return (
-    <AppShell email={user.email} active="customers" breadcrumb={[{ label: 'Customers' }]}>
+    <AppShell email={user.email} active="customers" breadcrumb={[{ label: 'Accounts' }]}>
       <div>
-        <h1 className="text-[22px] font-semibold tracking-[-0.025em] leading-tight">Customers</h1>
+        <h1 className="text-[22px] font-semibold tracking-[-0.025em] leading-tight">Accounts</h1>
         <p className="mt-0.5 text-sm text-muted-foreground tabular-nums">
           {customers.length} {customers.length === 1 ? 'business' : 'businesses'} · {ordering} with
           confirmed orders
@@ -46,18 +46,18 @@ export default async function CustomersPage({
       {error ? (
         <Alert variant="destructive">
           <AlertCircle className="size-4" />
-          <AlertDescription>Failed to load customers: {error}</AlertDescription>
+          <AlertDescription>Failed to load accounts: {error}</AlertDescription>
         </Alert>
       ) : null}
 
       <Card className="py-0 gap-0 overflow-hidden">
         <CardHeader className="flex flex-row items-center justify-between gap-2 border-b border-border px-4 py-3">
-          <CardTitle className="text-[13.5px] font-semibold">All Customers</CardTitle>
+          <CardTitle className="text-[13.5px] font-semibold">All Accounts</CardTitle>
           <span className="text-xs text-muted-foreground">Most orders first</span>
         </CardHeader>
         {customers.length === 0 ? (
           <div className="px-4 py-10 text-center text-sm text-muted-foreground">
-            No customers yet. Approved sign-ups appear here.
+            No accounts yet. Approved sign-ups appear here.
           </div>
         ) : (
           <Table>
@@ -95,7 +95,7 @@ export default async function CustomersPage({
             </TableBody>
           </Table>
         )}
-        <Pagination pages={pages} basePath="/customers" itemLabel="customers" />
+        <Pagination pages={pages} basePath="/customers" itemLabel="accounts" />
       </Card>
     </AppShell>
   );
