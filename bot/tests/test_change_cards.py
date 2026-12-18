@@ -1,8 +1,9 @@
+from datetime import datetime, timedelta
 import json
 
 import pytest
 
-from geco_bot.team import agents, changes, context, store
+from geco_bot.team import agents, calc, changes, context, store
 from test_supplier_sql import create_job, draft_order, review_order
 from test_team_answers import _ask, _scripted_model
 from test_team_store import _seed_prototype
@@ -97,6 +98,8 @@ def test_edit_event_keeps_unchanged_fields(db, monkeypatch):
 
 def test_pause_and_resume_make_cards(db, monkeypatch):
     _seed_prototype(db)
+    with db.pool.connection() as conn:
+        conn.execute("update customers set follow_ups_stopped_by = 'staff' where name = %s", (ACCOUNT_PAUSED,))
     result = _ask_with(
         db,
         monkeypatch,
@@ -105,7 +108,106 @@ def test_pause_and_resume_make_cards(db, monkeypatch):
 
     cards = result["reply_view"]["cards"]
     assert [(card["old_value"], card["new_value"]) for card in cards] == [({"paused": False}, {"paused": True}), ({"paused": True}, {"paused": False})]
+    assert [card["summary"] for card in cards] == [
+        f"Follow-ups for {ACCOUNT_ACTIVE}: on to paused",
+        f"Follow-ups for {ACCOUNT_PAUSED}: paused to on",
+    ]
     assert _scalar(db, "select count(*) from customers where follow_ups_stopped_at is not null") == 1
+
+
+def test_resume_card_is_not_made_when_the_buyer_stopped_follow_ups(db, monkeypatch):
+    _seed_prototype(db)
+
+    result = _ask_with(db, monkeypatch, _change({"kind": "follow_ups", "account": ACCOUNT_PAUSED, "paused": False}))
+
+    assert _cards(db) == []
+    assert result["reply_view"]["cards"] == []
+    assert "turned follow-ups off" in result["reply"] and "only they can turn them back on" in result["reply"]
+
+
+def test_reply_with_a_card_is_not_advice_only(db, monkeypatch):
+    _seed_prototype(db)
+
+    made = _ask_with(db, monkeypatch, _change({"kind": "stock", "sku": OAT_SKU, "quantity": 45}))
+    refused = _ask_with(db, monkeypatch, _change({"kind": "stock", "sku": OAT_SKU, "quantity": 60}))
+
+    assert made["reply_view"]["advice_only"] is False
+    assert refused["reply_view"]["advice_only"] is True
+
+
+def test_second_event_with_the_same_name_is_refused_and_said(db, monkeypatch):
+    _seed_prototype(db)
+    base = {"kind": "event", "starts_on": "2027-03-01", "ends_on": "2027-03-02", "sales_rise_from": "2027-02-20", "sales_rise_to": "2027-02-28", "multiplier": 1.5, "skus": [OAT_SKU]}
+
+    result = _ask_with(db, monkeypatch, _change({**base, "name": "Spring Sale"}, {**base, "name": "spring sale", "starts_on": "2027-04-01", "ends_on": "2027-04-02"}))
+
+    assert len(result["reply_view"]["cards"]) == 1
+    assert "spring sale is already an Event name" in result["reply"]
+
+
+@pytest.mark.parametrize("days_from_today", [-400, 800])
+def test_event_dates_outside_one_year_back_and_two_ahead_get_no_card(db, monkeypatch, days_from_today):
+    _seed_prototype(db)
+    day = (datetime.now(calc.MANILA_TZ).date() + timedelta(days=days_from_today)).isoformat()
+    request = {"kind": "event", "name": "Far Away", "starts_on": day, "ends_on": day, "sales_rise_from": day, "sales_rise_to": day, "multiplier": 1.5, "skus": [OAT_SKU]}
+
+    result = _ask_with(db, monkeypatch, _change(request))
+
+    assert _cards(db) == []
+    assert "must be between" in result["reply"]
+
+
+def test_event_dates_in_the_year_1_or_9999_get_no_card(db, monkeypatch):
+    _seed_prototype(db)
+    request = {"kind": "event", "name": "Forever", "starts_on": "0001-01-01", "ends_on": "9999-12-31", "sales_rise_from": "0001-01-01", "sales_rise_to": "9999-12-31", "multiplier": 999.99, "skus": [OAT_SKU]}
+
+    _ask_with(db, monkeypatch, _change(request))
+
+    assert _cards(db) == []
+
+
+def test_two_products_with_the_same_name_get_no_card(db, monkeypatch):
+    _seed_prototype(db)
+    with db.pool.connection() as conn:
+        conn.execute(
+            "insert into products (sku, name, category, unit_code, list_price, stock_qty, cost, min_stock, pack_size, supplier, supplier_days)"
+            " select 'TWIN-OAT', name, category, unit_code, list_price, stock_qty, cost, min_stock, pack_size, supplier, supplier_days from products where sku = %s",
+            (OAT_SKU,),
+        )
+
+    result = _ask_with(db, monkeypatch, _change({"kind": "stock", "sku": "Oat Milk", "quantity": 45}))
+
+    assert _cards(db) == []
+    assert "more than one product" in result["reply"]
+
+
+def test_two_accounts_with_the_same_name_get_no_card(db, monkeypatch):
+    _seed_prototype(db)
+    with db.pool.connection() as conn:
+        conn.execute(
+            "insert into customers (id, name, kind, tier_id, telegram_user_id)"
+            " select gen_random_uuid(), name, kind, tier_id, telegram_user_id - 1000 from customers where name = %s",
+            (ACCOUNT_ACTIVE,),
+        )
+
+    result = _ask_with(db, monkeypatch, _change({"kind": "follow_ups", "account": ACCOUNT_ACTIVE, "paused": True}))
+
+    assert _cards(db) == []
+    assert "more than one Account" in result["reply"]
+
+
+def test_two_events_with_the_same_name_get_no_card(db, monkeypatch):
+    _seed_prototype(db)
+    with db.pool.connection() as conn:
+        conn.execute(
+            "insert into events (name, starts_on, ends_on, sales_rise_from, sales_rise_to, multiplier, affected_skus)"
+            " select name, starts_on + 365, ends_on + 365, sales_rise_from + 365, sales_rise_to + 365, multiplier, affected_skus from events where name = 'Christmas'"
+        )
+
+    result = _ask_with(db, monkeypatch, _change({"kind": "event", "event_name": "Christmas", "multiplier": 2}))
+
+    assert _cards(db) == []
+    assert "more than one Event" in result["reply"]
 
 
 def test_supplier_order_arrived_makes_a_card_with_code_worked_quantities(db, monkeypatch):
@@ -211,6 +313,7 @@ def test_price_tier_discount_delete_and_contact_get_an_answer_and_a_page_link(db
 @pytest.mark.parametrize("text", ["yes", "Yes!", "ok", "do it", "OK, do it", "confirm"])
 def test_typed_confirmation_changes_nothing_and_asks_no_model(db, monkeypatch, text):
     _seed_prototype(db)
+    _ask_with(db, monkeypatch, _change({"kind": "stock", "sku": OAT_SKU, "quantity": 45}))
 
     def fail(*args, **kwargs):
         raise AssertionError("model must not be called")
@@ -220,8 +323,19 @@ def test_typed_confirmation_changes_nothing_and_asks_no_model(db, monkeypatch, t
     result = _ask(db, text)
 
     assert result["reply"] == changes.TYPED_CONFIRMATION_REPLY
-    assert _cards(db) == []
+    assert [card["status"] for card in _cards(db)] == ["pending"]
     assert _scalar(db, "select stock_qty from products where sku = %s", OAT_SKU) == 60
+
+
+@pytest.mark.parametrize("text", ["do it", "ok"])
+def test_typed_confirmation_with_no_card_waiting_goes_to_the_model(db, monkeypatch, text):
+    _seed_prototype(db)
+    prompts = _scripted_model(monkeypatch, [context.ChatDecision(answer="ask_what_meant")])
+
+    result = _ask(db, text)
+
+    assert len(prompts) == 1
+    assert result["reply"] != changes.TYPED_CONFIRMATION_REPLY
 
 
 def test_confirmation_word_inside_a_real_request_is_not_a_bare_confirmation():

@@ -7,7 +7,7 @@ create table public.change_cards (
   summary text not null check (char_length(summary) between 1 and 500),
   old_value jsonb,
   new_value jsonb not null,
-  status text not null default 'pending' check (status in ('pending', 'done', 'stale', 'refused')),
+  status text not null default 'pending' check (status in ('pending', 'done', 'stale', 'refused', 'cancelled')),
   reason text check (char_length(reason) <= 300),
   confirmed_by uuid,
   confirmed_at timestamptz,
@@ -15,6 +15,11 @@ create table public.change_cards (
   check ((status = 'pending') = (confirmed_by is null and confirmed_at is null)),
   check (kind = 'event' or target_id is not null)
 );
+
+alter table public.customers
+  add column follow_ups_stopped_by text check (follow_ups_stopped_by in ('buyer', 'staff'));
+
+update public.customers set follow_ups_stopped_by = 'buyer' where follow_ups_stopped_at is not null;
 
 create index idx_change_cards_goal_id on public.change_cards (goal_id);
 
@@ -43,6 +48,7 @@ declare
   v_old numeric;
   v_new numeric;
   v_paused boolean;
+  v_stopped_by text;
   v_event public.events%rowtype;
   v_current_json jsonb;
   v_lines jsonb;
@@ -100,16 +106,19 @@ begin
       end if;
 
     elsif v_card.kind = 'follow_ups' then
-      select (follow_ups_stopped_at is not null) into v_paused from public.customers where id = v_card.target_id::uuid for update;
+      select (follow_ups_stopped_at is not null), coalesce(follow_ups_stopped_by, 'buyer') into v_paused, v_stopped_by from public.customers where id = v_card.target_id::uuid for update;
       if not found then
         v_result := 'Stale'; v_reason := 'The Account no longer exists.';
       elsif jsonb_typeof(v_card.old_value -> 'paused') is distinct from 'boolean' or (v_card.old_value ->> 'paused')::boolean <> v_paused then
         v_result := 'Stale'; v_reason := 'The follow-up setting changed since the card was made.';
       elsif jsonb_typeof(v_card.new_value -> 'paused') is distinct from 'boolean' then
         v_result := 'Refused'; v_reason := 'The new value must be paused or resumed.';
+      elsif not (v_card.new_value ->> 'paused')::boolean and v_paused and v_stopped_by = 'buyer' then
+        v_result := 'Refused'; v_reason := 'The Buyer turned follow-ups off. Only they can turn them back on.';
       else
         update public.customers
-        set follow_ups_stopped_at = case when (v_card.new_value ->> 'paused')::boolean then coalesce(follow_ups_stopped_at, now()) else null end
+        set follow_ups_stopped_at = case when (v_card.new_value ->> 'paused')::boolean then coalesce(follow_ups_stopped_at, now()) else null end,
+            follow_ups_stopped_by = case when (v_card.new_value ->> 'paused')::boolean then coalesce(follow_ups_stopped_by, 'staff') else null end
         where id = v_card.target_id::uuid;
         v_result := 'Done'; v_reason := 'Applied.';
       end if;
@@ -208,3 +217,33 @@ $$;
 
 revoke all on function public.apply_change_card(bigint) from public, anon, service_role;
 grant execute on function public.apply_change_card(bigint) to authenticated;
+
+create or replace function public.cancel_change_card(p_card_id bigint)
+returns jsonb language plpgsql security definer set search_path = pg_catalog, public, pg_temp as $$
+declare
+  v_staff_id uuid := auth.uid();
+  v_card public.change_cards%rowtype;
+begin
+  if v_staff_id is null then raise exception using errcode = '42501', message = 'sign-in required to cancel a change'; end if;
+  if p_card_id is null then raise exception using errcode = '22023', message = 'change card id required'; end if;
+
+  select * into v_card from public.change_cards where id = p_card_id for update;
+  if not found then raise exception using errcode = '22023', message = 'unknown change card'; end if;
+
+  if v_card.status <> 'pending' then
+    return jsonb_build_object(
+      'result', initcap(v_card.status),
+      'reason', case when v_card.status = 'done' then 'Already applied.' else coalesce(v_card.reason, '') end
+    );
+  end if;
+
+  update public.change_cards
+  set status = 'cancelled', reason = 'Cancelled.', confirmed_by = v_staff_id, confirmed_at = now()
+  where id = p_card_id;
+
+  return jsonb_build_object('result', 'Cancelled', 'reason', 'Cancelled.');
+end;
+$$;
+
+revoke all on function public.cancel_change_card(bigint) from public, anon, service_role;
+grant execute on function public.cancel_change_card(bigint) to authenticated;

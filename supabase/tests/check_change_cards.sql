@@ -3,7 +3,7 @@ declare
   v_count bigint;
 begin
   select count(*) into v_count
-  from (values ('public.apply_change_card(bigint)', 'authenticated')) as allowed(signature, role_name)
+  from (values ('public.apply_change_card(bigint)', 'authenticated'), ('public.cancel_change_card(bigint)', 'authenticated')) as allowed(signature, role_name)
   cross join (values ('anon'), ('authenticated'), ('service_role')) as roles(role_name)
   where has_function_privilege(roles.role_name, allowed.signature, 'EXECUTE')
     <> (roles.role_name = allowed.role_name);
@@ -13,10 +13,10 @@ begin
 
   select count(*) into v_count
   from pg_proc p
-  where p.oid = 'public.apply_change_card(bigint)'::regprocedure
+  where p.oid in ('public.apply_change_card(bigint)'::regprocedure, 'public.cancel_change_card(bigint)'::regprocedure)
     and (not p.prosecdef or p.proconfig is distinct from array['search_path=pg_catalog, public, pg_temp']);
   if v_count > 0 then
-    raise exception 'apply_change_card must be security definer with a pinned search_path';
+    raise exception 'apply_change_card and cancel_change_card must be security definer with a pinned search_path';
   end if;
 
   if has_table_privilege('anon', 'public.change_cards', 'SELECT')

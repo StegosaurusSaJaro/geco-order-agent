@@ -164,7 +164,7 @@ def handle_goal(db: Database, goal_id: int, as_of: date | None = None) -> dict:
                 reply, reply_view = answers.answer_question(db, key, effective_date, inputs=inputs, staff_text=goal.get("staff_text") or "")
             else:
                 reply, reply_view = answers.answer_question(db, key, effective_date, inputs=inputs)
-        elif changes.is_bare_confirmation(goal.get("staff_text")):
+        elif changes.is_bare_confirmation(goal.get("staff_text")) and changes.has_pending_card(db):
             reply, reply_view = changes.typed_confirmation_reply()
         else:
             try:
