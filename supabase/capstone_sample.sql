@@ -65,6 +65,58 @@ where not exists (
   select 1 from public.events where name = 'Christmas'
 );
 
+insert into public.events (name, starts_on, ends_on, sales_rise_from, sales_rise_to, multiplier, affected_skus)
+select
+  'New Year',
+  '2026-12-31'::date,
+  '2027-01-01'::date,
+  '2026-12-30'::date,
+  '2027-01-01'::date,
+  1.30,
+  array['DRY-CRM-1L', 'DRY-BTR-250', 'DRG-CHOC-1K', 'COF-ARB-1K', 'PKG-CUP12-50']
+where not exists (
+  select 1 from public.events where name = 'New Year'
+);
+
+insert into public.events (name, starts_on, ends_on, sales_rise_from, sales_rise_to, multiplier, affected_skus)
+select
+  'Chinese New Year',
+  '2027-02-06'::date,
+  '2027-02-07'::date,
+  '2027-01-30'::date,
+  '2027-02-07'::date,
+  1.20,
+  array['COF-EAR-1K', 'COF-CHA-1K', 'DRG-SGR-5K', 'DRG-BRS-5K', 'PKG-BAG-50']
+where not exists (
+  select 1 from public.events where name = 'Chinese New Year'
+);
+
+insert into public.events (name, starts_on, ends_on, sales_rise_from, sales_rise_to, multiplier, affected_skus)
+select
+  'Valentine''s Day',
+  '2027-02-14'::date,
+  '2027-02-14'::date,
+  '2027-02-08'::date,
+  '2027-02-14'::date,
+  1.30,
+  array['DRG-CHOC-1K', 'DRY-CRM-1L', 'SAU-CHO-2L', 'PKG-CUP12-50', 'PKG-BOX-50']
+where not exists (
+  select 1 from public.events where name = 'Valentine''s Day'
+);
+
+insert into public.events (name, starts_on, ends_on, sales_rise_from, sales_rise_to, multiplier, affected_skus)
+select
+  'Holy Week',
+  '2027-03-25'::date,
+  '2027-03-28'::date,
+  '2027-03-22'::date,
+  '2027-03-28'::date,
+  0.70,
+  array['DRY-OAT-1L', 'DRY-WHL-1L', 'COF-ARB-1K', 'PKG-CUP8-50', 'PKG-CUP12-50', 'PKG-LID-50']
+where not exists (
+  select 1 from public.events where name = 'Holy Week'
+);
+
 insert into public.offers (sku, discount_pct, starts_at, ends_at, min_completed_orders, active)
 select 'COF-ARB-1K', 15.00, now() - interval '1 day', now() + interval '14 days', 0, true
 where not exists (
