@@ -20,7 +20,8 @@ export type LiveSubscription = {
     | 'agent_actions'
     | 'supplier_orders'
     | 'team_settings'
-    | 'send_now_requests';
+    | 'send_now_requests'
+    | 'change_cards';
   event: 'INSERT' | 'UPDATE' | '*';
   filter?: string;
 };
@@ -49,6 +50,7 @@ export function LiveRefresh({ url, publishableKey, channelName, subscriptions }:
       timerRef.current = setTimeout(() => {
         timerRef.current = null;
         if (cancelled) return;
+        window.dispatchEvent(new CustomEvent('geco:live-refresh'));
         router.refresh();
       }, REFRESH_DEBOUNCE_MS);
     }

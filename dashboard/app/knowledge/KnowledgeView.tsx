@@ -23,8 +23,10 @@ import { Pagination } from '@/components/Pagination';
 import { formatDateTime } from '@/lib/format';
 import { LIST_PAGE_SIZE } from '@/lib/list-page-size';
 import { pageWindow, slicePage } from '@/lib/pagination';
+import { useRouterNudge } from '@/lib/useRouterNudge';
 import { cn } from '@/lib/utils';
 import { KnowledgeGraph } from './KnowledgeGraph';
+import { settleAnswersAction, type SettleMode } from './actions';
 import { TOPICS, TOPIC_LABELS, type KnowledgeTopic, type ProductFactKey } from './topics';
 
 const KNOWLEDGE_PATH = '/knowledge';
@@ -33,8 +35,6 @@ const PANEL_SCROLL_MAX_WIDTH = '(max-width: 899px)';
 const PANEL_SCROLLS_AFTER_CONFIRM_NEXT = 2;
 const FOOD_SAFETY_NOTE = 'Food safety: check it against the latest supplier spec sheet before you confirm.';
 const REQUEST_FAILED_MESSAGE = 'Request failed. Please try again.';
-const ROUTER_COMMIT_NUDGE_MS = 250;
-const ROUTER_COMMIT_NUDGE_LIMIT = 20;
 
 export type KnowledgeHistoryItem = {
   id: number;
@@ -192,8 +192,7 @@ export function KnowledgeView({
   const [panelScrollTick, setPanelScrollTick] = useState(0);
   const followKey = useRef<string | null>(null);
   const shownPage = useRef(requestedPage);
-  const routerCommitNudgesLeft = useRef(0);
-  const [routerCommitNudge, setRouterCommitNudge] = useState(0);
+  const nudgeUntilServerDataArrives = useRouterNudge([entries, facts]);
 
   useEffect(() => {
     try {
@@ -303,24 +302,6 @@ export function KnowledgeView({
     panelRef.current?.scrollIntoView({ block: 'start' });
   }, [panelScrollTick, selectedItem?.key, entries, facts]);
 
-  useEffect(() => {
-    routerCommitNudgesLeft.current = 0;
-  }, [entries, facts]);
-
-  useEffect(() => {
-    if (routerCommitNudgesLeft.current <= 0) return;
-    const timer = window.setTimeout(() => {
-      routerCommitNudgesLeft.current -= 1;
-      setRouterCommitNudge((tick) => tick + 1);
-    }, ROUTER_COMMIT_NUDGE_MS);
-    return () => window.clearTimeout(timer);
-  }, [routerCommitNudge]);
-
-  const nudgeUntilServerDataArrives = () => {
-    routerCommitNudgesLeft.current = ROUTER_COMMIT_NUDGE_LIMIT;
-    setRouterCommitNudge((tick) => tick + 1);
-  };
-
   const chooseItem = (key: string) => {
     followKey.current = null;
     setSelectedKey(key);
@@ -380,6 +361,26 @@ export function KnowledgeView({
     runAction(
       () => undoSaveAction(undoTargetOf(selectedItem)),
       selectedWaiting ? `Stopped using: ${itemTitle(selectedItem)}` : `Undid: ${itemTitle(selectedItem)}`,
+      null
+    );
+  };
+
+  const settleSelected = (other: KnowledgeEntryItem, mode: SettleMode) => {
+    if (!selectedEntry) return;
+    runAction(
+      () =>
+        settleAnswersAction({
+          keepId: selectedEntry.id,
+          otherId: other.id,
+          mode,
+          keepStatus: selectedEntry.status,
+          otherStatus: other.status,
+          keepAnswer: selectedEntry.answer,
+          otherAnswer: other.answer,
+        }),
+      mode === 'keep'
+        ? `Kept: ${selectedEntry.title}`
+        : `Marked still correct: ${selectedEntry.title}`,
       null
     );
   };
@@ -601,6 +602,23 @@ export function KnowledgeView({
                     </div>
                     <p className="mt-1 break-words">“{other.answer}”</p>
                     <p className="mt-1 text-red-950/80">Settle it before you confirm.</p>
+                    <div className="mt-2.5 flex flex-wrap gap-2">
+                      <Button type="button" disabled={pending} onClick={() => settleSelected(other, 'keep')}>
+                        Keep this one
+                      </Button>
+                      <Button type="button" variant="outline" disabled={pending} onClick={() => settleSelected(other, 'still_correct')}>
+                        Still correct
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        disabled={pending}
+                        onClick={undoSelected}
+                        className="border-red-200 text-destructive hover:text-destructive"
+                      >
+                        Stop using
+                      </Button>
+                    </div>
                   </div>
                 ))}
                 {selectedEntry ? (

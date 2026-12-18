@@ -1,13 +1,16 @@
 'use client';
 
-import { useEffect, useRef, useTransition } from 'react';
+import { useEffect, useRef, useState, useTransition } from 'react';
 import { useRouter } from 'next/navigation';
 import { Bot } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { formatDateTime } from '@/lib/format';
 import { PauseSwitch } from '../activity/PauseSwitch';
+import { getChangeCardStatusesAction, type ChangeCardStatusEntry } from './actions';
+import { ChangeCard, type ChangeCardView } from './ChangeCard';
 import { PlanCard, type ReplyView } from './PlanCard';
+import { PageLinks, type PageLink } from './PageLinks';
 import { JobList, type JobRow } from './JobList';
 import { SupplierOrderCard, type SupplierOrderView } from './SupplierOrderCard';
 
@@ -18,7 +21,7 @@ export type GoalRow = {
   suggested_question: string | null;
   picked_items: string[] | null;
   reply: string | null;
-  reply_view: ReplyView | null;
+  reply_view: (ReplyView & { links?: PageLink[]; cards?: ChangeCardView[] }) | null;
   goal_id: number | null;
   created_at: string;
   picked_up_at: string | null;
@@ -36,6 +39,7 @@ type ChatThreadProps = {
 };
 
 const NEAR_BOTTOM_PX = 80;
+const CARD_STATUS_TIMEOUT_MS = 5000;
 
 function isPlanStarted(goals: GoalRow[], index: number): boolean {
   const goal = goals[index];
@@ -62,6 +66,9 @@ function renderStatusBadge(goal: GoalRow, jobCount: number) {
   if (!goal.reply && !goal.reply_view && jobCount === 0) {
     return <Badge variant="outline">Working</Badge>;
   }
+  if ((goal.reply_view?.cards?.length ?? 0) > 0) {
+    return null;
+  }
   if (goal.reply_view?.advice_only === true) {
     return <Badge variant="outline">Advice only</Badge>;
   }
@@ -84,10 +91,59 @@ export function ChatThread({
 }: ChatThreadProps) {
   const router = useRouter();
   const [loadingOlder, startOlderTransition] = useTransition();
+  const [cardStatuses, setCardStatuses] = useState<Record<number, ChangeCardStatusEntry>>({});
+  const [statusState, setStatusState] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [refreshTick, setRefreshTick] = useState(0);
   const scrollRef = useRef<HTMLDivElement>(null);
   const mountedRef = useRef(false);
   const nearBottomRef = useRef(true);
   const prevLengthRef = useRef(0);
+
+  const cardIds = goals.flatMap((goal) => (goal.reply_view?.cards ?? []).map((card) => card.id));
+  const cardIdsKey = cardIds.join(',');
+
+  useEffect(() => {
+    const onLiveRefresh = () => setRefreshTick((t) => t + 1);
+    window.addEventListener('geco:live-refresh', onLiveRefresh);
+    return () => window.removeEventListener('geco:live-refresh', onLiveRefresh);
+  }, []);
+
+  useEffect(() => {
+    if (cardIds.length === 0) {
+      setCardStatuses({});
+      setStatusState('ready');
+      return;
+    }
+    let cancelled = false;
+    if (refreshTick === 0) {
+      setStatusState('loading');
+    }
+    const timer = setTimeout(() => {
+      if (cancelled) return;
+      cancelled = true;
+      setStatusState('error');
+    }, CARD_STATUS_TIMEOUT_MS);
+    getChangeCardStatusesAction(cardIds)
+      .then((res) => {
+        if (cancelled) return;
+        clearTimeout(timer);
+        if (res.ok) {
+          setCardStatuses(res.statuses);
+          setStatusState('ready');
+        } else {
+          setStatusState('error');
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        clearTimeout(timer);
+        setStatusState('error');
+      });
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [cardIdsKey, refreshTick]);
 
   const latestGoal = goals[goals.length - 1];
   const latestJobCount = latestGoal ? (jobsByGoal[latestGoal.id]?.length ?? 0) : 0;
@@ -165,6 +221,7 @@ export function ChatThread({
           goal.kind === 'supplier_order' && goal.goal_id !== null
             ? (ordersByGoal[goal.goal_id] ?? [])
             : [];
+        const cards = goal.reply_view?.cards ?? [];
         const badge = renderStatusBadge(goal, jobs.length);
         const showPlanCard =
           Boolean(goal.reply || goal.reply_view) ||
@@ -198,6 +255,15 @@ export function ChatThread({
                     alreadyStarted={isPlanStarted(goals, index)}
                   />
                 )}
+                {cards.map((card) => (
+                  <ChangeCard
+                    key={card.id}
+                    card={card}
+                    initialStatus={cardStatuses[card.id]}
+                    statusState={statusState}
+                  />
+                ))}
+                <PageLinks links={goal.reply_view?.links} />
                 <JobList jobs={jobs} />
                 {orders.map((order) => (
                   <SupplierOrderCard key={order.id} order={order} />

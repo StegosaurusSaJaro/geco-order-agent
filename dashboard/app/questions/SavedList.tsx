@@ -4,6 +4,7 @@ import { useState, useTransition } from 'react';
 import { useRouter } from 'next/navigation';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
+import { useRouterNudge } from '@/lib/useRouterNudge';
 import { addStaffEntryAction } from './actions';
 
 const QUESTION_ROWS = 1;
@@ -14,6 +15,7 @@ const TEXTAREA_CLASS_NAME =
 
 export function StaffEntryForm() {
   const router = useRouter();
+  const nudgeUntilServerDataArrives = useRouterNudge();
   const [question, setQuestion] = useState('');
   const [answer, setAnswer] = useState('');
   const [pending, startTransition] = useTransition();
@@ -37,6 +39,7 @@ export function StaffEntryForm() {
           setAnswer('');
           setMessage(result.message);
           router.refresh();
+          nudgeUntilServerDataArrives();
           return;
         }
         setError(result.message);

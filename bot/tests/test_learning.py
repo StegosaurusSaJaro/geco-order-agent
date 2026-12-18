@@ -123,7 +123,7 @@ def test_one_question_per_unknown_word_with_buttons(bot, db, reader, monkeypatch
     assert [len(button_rows(q.reply_markup)) for q in reply.follow_ups] == [2, 4, 2]
     for question in reply.follow_ups:
         buttons = button_rows(question.reply_markup)
-        assert buttons[-1].text == "None of these"
+        assert buttons[-1].text == "Leave it out"
         assert buttons[-1].callback_data.endswith(":none")
         assert all(len(b.callback_data.encode()) < CALLBACK_LIMIT_BYTES for b in buttons)
     first = button_rows(mean.reply_markup)[0]
@@ -150,7 +150,7 @@ def test_only_unknown_words_are_logged_and_asked(bot, db, reader, monkeypatch):
     assert "Not included yet: oatsyde, kale" in reply.text
     assert "I couldn't match" not in reply.text
     assert reply.follow_ups[1].text == "We don't have kale."
-    assert reply.follow_ups[1].reply_markup is None
+    assert [b.text for b in button_rows(reply.follow_ups[1].reply_markup)] == ["Leave it out"]
     assert pending_count(db) == 2
 
 
@@ -172,7 +172,7 @@ def test_released_flag_sends_the_questions(bot, db, reader, monkeypatch):
     draft, question = telegram.sent
     assert NOT_INCLUDED in draft["text"]
     assert question["text"].startswith('You asked for "oatsyde"')
-    assert button_rows(question["reply_markup"])[-1].text == "None of these"
+    assert button_rows(question["reply_markup"])[-1].text == "Leave it out"
 
 
 def test_stale_pending_words_are_deleted_by_the_poll(bot, db):
@@ -285,6 +285,24 @@ def test_edit_naming_another_product_by_unknown_word_still_asks(bot, db, reader,
     assert pending_count(db) == 1
 
 
+def listed_words_in_db(db):
+    return scalar(db, "select jsonb_agg(word order by id) from word_log where listed")
+
+
+def test_an_edit_keeps_every_missing_word_listed(bot, db, reader, monkeypatch):
+    order(reader, monkeypatch, known_line(), unknown_line("oatsyde"), unknown_line("milk", "which_one", [WHOLE_MILK]))
+    run(bot.on_text(CAFE, CHAT, "2 ctn oat milk, 1 oatsyde, 1 milk"))
+    order(reader, monkeypatch, known_line(), known_line(ALMOND), edit_draft=True)
+    edited = run(bot.on_text(CAFE, CHAT, "add 2 ctn almond milk"))
+    assert "Not included yet: oatsyde, milk" in edited.text
+    assert listed_words_in_db(db) == ["oatsyde", "milk"]
+    order(reader, monkeypatch, known_line(), known_line(ALMOND, "milk"), edit_draft=True)
+    edited = run(bot.on_text(CAFE, CHAT, "make it 2 ctn milk"))
+    assert "Not included yet: oatsyde" in edited.text
+    assert "milk," not in edited.text.split("Not included yet:")[1]
+    assert listed_words_in_db(db) == ["oatsyde"]
+
+
 def test_two_items_in_one_sheet_cell_stay_apart():
     assert table_text({(1, 1): "2 oat milk\n3 soy milk"}) == "row 1: 2 oat milk; 3 soy milk"
 
@@ -383,7 +401,7 @@ def assert_draft_then_question(sent):
     draft, question = sent
     assert NOT_INCLUDED in draft[0]
     assert question[0].startswith('You asked for "oatsyde"')
-    assert button_rows(question[1])[-1].text == "None of these"
+    assert button_rows(question[1])[-1].text == "Leave it out"
 
 
 def test_text_handler_sends_the_questions(bot, reader, monkeypatch):
@@ -483,3 +501,98 @@ def test_unmatched_question_text_is_the_sorry_sentence(word):
     assert learning.question_text("general_word", word, []) == (
         f'Sorry, I don\'t quite get "{word}". Could you say it a bit more clearly?'
     )
+
+
+LONG_PO_LENGTH = 300
+DROPPED_WORDS_SHOWN = 10
+DROPPED_WORD_COUNT = 16
+
+
+def test_a_long_po_number_is_cut_before_it_is_saved_or_shown(bot, db, reader, monkeypatch):
+    order(reader, monkeypatch, known_line(), po_number="P" * LONG_PO_LENGTH)
+    reply = pdf_order(bot)
+    assert scalar(db, "select max(length(po_number)) from orders where left(po_number, 3) = 'PPP'") == learning.MAX_PO_LENGTH
+    assert "P" * (learning.MAX_PO_LENGTH + 1) not in reply.text
+
+
+def test_the_could_not_match_list_ends_with_the_number_left_out(bot, reader, monkeypatch):
+    words = [f"zzz{n:02d}" for n in range(DROPPED_WORD_COUNT)]
+    bad = [{**known_line(), "quantity": Decimal("1.5"), "raw_text": w} for w in words]
+    order(reader, monkeypatch, known_line(), *bad)
+    reply = pdf_order(bot)
+    shown = [f"{w} (whole units only)" for w in words[:DROPPED_WORDS_SHOWN]]
+    expected = ", ".join(shown) + f" and {DROPPED_WORD_COUNT - DROPPED_WORDS_SHOWN} more"
+    assert "I couldn't match: " + expected in reply.text
+    assert words[DROPPED_WORDS_SHOWN] not in reply.text
+
+
+def test_nul_is_stripped_from_the_buyers_message_before_it_is_saved_or_read(bot, db, reader, monkeypatch):
+    order(reader, monkeypatch, known_line())
+    seen = []
+    read = reader.read
+
+    async def spy(message, *args, **kwargs):
+        seen.append(message)
+        return await read(message, *args, **kwargs)
+
+    monkeypatch.setattr(reader, "read", spy)
+    run(bot.on_text(CAFE, CHAT, "2 oat\x00 milk"))
+    pdf = run(bot.on_file(CAFE, CHAT, "file", "cap\x00tion", "po.pdf", "application/pdf", b"%PDF-1.4"))
+    assert pdf is not None
+    assert seen == ["2 oat milk", "caption"]
+    with db.pool.connection() as conn:
+        bodies = [r["body"] for r in conn.execute("select body from messages where author = 'customer'").fetchall()]
+    assert "2 oat milk" in bodies
+    assert "caption" in bodies
+
+
+def test_a_suggestion_named_twice_is_offered_once(bot, reader, monkeypatch):
+    order(reader, monkeypatch, known_line(), unknown_line("oatsyde", suggestions=[OAT, OAT, ALMOND]))
+    reply = run(bot.on_text(CAFE, CHAT, "order"))
+    skus = [b.callback_data.rsplit(":", 1)[1] for b in button_rows(reply.follow_ups[0].reply_markup)]
+    assert skus == [OAT, ALMOND, "none"]
+
+
+def test_a_fact_question_offers_each_suggestion_once(bot, reader, monkeypatch):
+    answer(
+        reader,
+        monkeypatch,
+        intent="question",
+        fact_name="gluten_free",
+        fact_sku=learning.NO_MATCH,
+        fact_suggestions=[OAT, OAT, ALMOND],
+    )
+    reply = run(bot.on_text(CAFE, CHAT, "is your milk gluten free"))
+    skus = [b.callback_data.rsplit(":", 1)[1] for b in button_rows(reply.reply_markup)]
+    assert skus == [OAT, ALMOND, "none"]
+
+
+def dropped_line(raw_text):
+    return {**known_line(), "quantity": 1.5, "raw_text": raw_text}
+
+
+def test_long_dropped_labels_stay_under_the_message_limit_in_a_draft(bot, reader, monkeypatch):
+    lines = [dropped_line(f"{n:02d}" + "x" * 500) for n in range(12)]
+    order(reader, monkeypatch, known_line(), *lines)
+    reply = run(bot.on_text(CAFE, CHAT, "order"))
+    assert "I couldn't match: " in reply.text
+    assert len(reply.text) < 4096
+    assert "x" * (learning.MAX_WORD_LENGTH + 1) not in reply.text
+
+
+def test_long_dropped_labels_stay_under_the_message_limit_when_nothing_is_kept(bot, reader, monkeypatch):
+    lines = [dropped_line(f"{n:02d}" + "x" * 500) for n in range(12)]
+    order(reader, monkeypatch, *lines)
+    reply = run(bot.on_text(CAFE, CHAT, "order"))
+    assert "I couldn't match: " in reply.text
+    assert len(reply.text) < 4096
+    assert "x" * (learning.MAX_WORD_LENGTH + 1) not in reply.text
+
+
+def test_a_dropped_label_is_listed_and_counted_once(bot, reader, monkeypatch):
+    lines = [dropped_line("oatsyde")] * 3 + [dropped_line(f"word{n:02d}") for n in range(10)]
+    order(reader, monkeypatch, *lines)
+    reply = run(bot.on_text(CAFE, CHAT, "order"))
+    assert reply.text.count("oatsyde") == 1
+    assert "I couldn't match: oatsyde (whole units only), word00 (whole units only), " in reply.text
+    assert "and 1 more" in reply.text

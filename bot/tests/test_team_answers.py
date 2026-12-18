@@ -1,12 +1,23 @@
 from datetime import date
 from decimal import Decimal
+import re
 
 import pytest
 
-from conftest import scalar
-from geco_bot.team import agents, answers, calc, runner, store
+from conftest import REPO, scalar
+from geco_bot.team import agents, answers, calc, context, runner, snapshot, store
 from test_team_sql import staff_call
 from test_team_store import AS_OF, _seed_prototype
+
+SAMPLE_SQL_FILES = (REPO / "supabase/capstone_sample.sql", REPO / "supabase/capstone_orders.sql")
+SAMPLE_DAY = date(2026, 12, 22)
+SAMPLE_SKU = "COF-ARB-1K"
+
+
+def _load_sample_files(db):
+    with db.pool.connection() as conn:
+        for path in SAMPLE_SQL_FILES:
+            conn.execute(path.read_text(encoding="utf-8"))
 
 
 def _insert_question_turn(db, staff_text: str, reply: str) -> int:
@@ -210,3 +221,343 @@ def test_offer_recipients_skips_unreachable_buyers(db):
     assert "Corner Cafe" in reply
     for unreachable_name in ("Sunrise Bakery", "Tea House", "Night Diner"):
         assert unreachable_name not in reply
+
+
+def _scripted_model(monkeypatch, decisions):
+    prompts = []
+    queue = list(decisions)
+
+    def fake_invoke(agent_name, model, instruction, prompt, schema):
+        prompts.append(prompt)
+        return queue.pop(0)
+
+    monkeypatch.setattr(agents, "invoke_llm", fake_invoke)
+    return prompts
+
+
+def _ask(db, text):
+    goal_id = staff_call(db, "select create_goal('question', %s)", text)
+    return runner.handle_goal(db, goal_id, AS_OF)
+
+
+def _reply(text, links=None):
+    return context.ChatDecision(answer="reply", reply=text, links=links or [])
+
+
+GOOD_REPLY = "Oat Milk has stock 60 and a minimum of 20."
+
+
+def test_good_reply_is_shown_with_snapshot_in_prompt(db, monkeypatch):
+    _seed_prototype(db)
+    prompts = _scripted_model(monkeypatch, [_reply(GOOD_REPLY, ["/inventory"])])
+
+    result = _ask(db, "how much oat milk do we have?")
+
+    assert result["reply"] == GOOD_REPLY
+    assert "Advice only" not in result["reply"]
+    assert result["reply_view"]["links"] == [{"label": "Inventory", "href": "/inventory"}]
+    assert snapshot.build_snapshot(db, AS_OF).text in prompts[0]
+    assert len(prompts) == 1
+
+
+def test_reply_with_number_not_in_snapshot_is_retried_with_reason(db, monkeypatch):
+    _seed_prototype(db)
+    prompts = _scripted_model(monkeypatch, [_reply("Oat Milk has stock 7777."), _reply(GOOD_REPLY)])
+
+    result = _ask(db, "how much oat milk do we have?")
+
+    assert result["reply"] == GOOD_REPLY
+    assert len(prompts) == answers.MAX_REPLY_RETRIES + 1
+    assert "Previous check failed" in prompts[1]
+    assert "7777" in prompts[1]
+
+
+def test_second_failure_gets_the_honest_line(db, monkeypatch):
+    _seed_prototype(db)
+    prompts = _scripted_model(monkeypatch, [_reply("Oat Milk has stock 7777."), _reply("Oat Milk has stock 8888.")])
+
+    result = _ask(db, "how much oat milk do we have?")
+
+    assert result["reply"] == answers.HONEST_REPLY
+    assert "7777" not in result["reply"] and "8888" not in result["reply"]
+    assert result["reply_view"]["key"] == "could_not_answer"
+    assert result["reply_view"]["links"] == []
+    assert len(prompts) == answers.MAX_REPLY_RETRIES + 1
+
+
+@pytest.mark.parametrize(
+    "bad_reply, named",
+    [
+        ("We also sell Coconut Milk with stock 60.", "Coconut"),
+        ("The top Account is Maple Diner with 60 units.", "Maple"),
+        ("Stock for DRY-XYZ-9L is 60.", "DRY-XYZ-9L"),
+    ],
+)
+def test_reply_naming_unknown_product_or_account_is_refused(db, monkeypatch, bad_reply, named):
+    _seed_prototype(db)
+    prompts = _scripted_model(monkeypatch, [_reply(bad_reply), _reply(bad_reply)])
+
+    result = _ask(db, "who is our top account?")
+
+    assert result["reply"] == answers.HONEST_REPLY
+    assert named in prompts[1]
+
+
+def test_reply_naming_known_account_and_product_passes(db):
+    _seed_prototype(db)
+    snap = snapshot.build_snapshot(db, AS_OF)
+
+    assert answers.check_reply("Corner Cafe orders Whipping Cream and Butter. Oat Milk is DRY-OAT-1L.", snap) is None
+
+
+def test_thousands_separator_cannot_hide_a_number(db):
+    _seed_prototype(db)
+    snap = snapshot.build_snapshot(db, AS_OF)
+
+    assert answers.check_reply("Oat Milk sold 6,000 units.", snap) is not None
+
+
+def test_four_page_links_keep_three_and_unknown_route_is_dropped(db, monkeypatch):
+    _seed_prototype(db)
+    links = ["/nope", "/inventory", "/orders", "/offers", "/reports"]
+    _scripted_model(monkeypatch, [_reply(GOOD_REPLY, links)])
+
+    result = _ask(db, "where do I see this?")
+
+    assert [item["href"] for item in result["reply_view"]["links"]] == ["/inventory", "/orders", "/offers"]
+    assert len(result["reply_view"]["links"]) == answers.MAX_PAGE_LINKS
+
+
+def test_every_page_link_route_exists_in_the_dashboard():
+    app = REPO / "dashboard/app"
+    for href in answers.PAGE_LINKS:
+        assert (app / href.lstrip("/") / "page.tsx").is_file(), href
+
+
+def test_event_question_is_answered_from_snapshot_events(db, monkeypatch):
+    _seed_prototype(db)
+
+    def fake_invoke(agent_name, model, instruction, prompt, schema):
+        assert "Christmas | dates 2026-12-25 to 2026-12-26" in prompt
+        return _reply("Christmas runs from 2026-12-25 to 2026-12-26. Whipping Cream and Butter are affected.")
+
+    monkeypatch.setattr(agents, "invoke_llm", fake_invoke)
+
+    result = _ask(db, "any upcoming holidays we need to prepare for?")
+
+    assert "Christmas" in result["reply"]
+    assert result["reply_view"]["advice_only"] is True
+
+
+def test_change_request_gets_an_answer_and_changes_nothing(db, monkeypatch):
+    _seed_prototype(db)
+    _scripted_model(
+        monkeypatch,
+        [_reply("I cannot change that from chat. The minimum for Oat Milk is 20 now.", ["/inventory"])],
+    )
+    before = scalar(db, "select min_stock from products where sku = 'DRY-OAT-1L'")
+    jobs_before = scalar(db, "select count(*) from jobs")
+
+    result = _ask(db, "set oat milk minimum to 10")
+
+    assert "20" in result["reply"]
+    assert result["reply_view"]["links"] == [{"label": "Inventory", "href": "/inventory"}]
+    assert scalar(db, "select min_stock from products where sku = 'DRY-OAT-1L'") == before
+    assert scalar(db, "select count(*) from jobs") == jobs_before
+    assert scalar(db, "select count(*) from supplier_orders") == 0
+
+
+def test_reply_does_not_start_with_advice_only_text():
+    for reply in (
+        answers.point_to_button("Approve")[0],
+        answers.ask_what_meant()[0],
+        answers.cannot_help()[0],
+        answers.ai_failure_reply()[0],
+        answers.answer_prepare({"items": []})[0],
+    ):
+        assert "Advice only" not in reply
+
+
+@pytest.mark.parametrize(
+    "bad_reply",
+    [
+        "Oat Milk stock is seven thousand units.",
+        "Oat Milk stock is 2 thousand units.",
+        "Oat Milk costs about forty pesos a carton.",
+        "Oat Milk stock is one hundred and five units.",
+        "Maple Diner is our top Account with 60 units.",
+        "Our top Account is Corner Bakery with 60 units.",
+        "Oat Milk costs 5 for the Café tier.",
+        "Christmas runs from 2026-12-31 to 2026-12-31.",
+        "Oat Milk costs 28,5 for the Café tier and 60,5 units are in stock.",
+        "Arabica Beans cost .",
+        "Oat Milk minimum, stock 60.",
+        "Oat Milk stock is two dozen.",
+        "Oat Milk stock is seventy score.",
+        "Oat Milk stock is a gross.",
+        "Oat Milk stock is a couple.",
+        "Oat Milk stock is 2k.",
+        "Oat Milk stock is half of 60.",
+        "Oat Milk stock is a third of 60.",
+        "Oat Milk stock is \u00bd.",
+        "Oat Milk stock is 1/2.",
+        "Oat Milk discount ends 2027-02-01.",
+        "Christmas runs from 2026-12-31 to 2026-12-25.",
+        "Christmas runs from December 31.",
+        "Oat Milk stock is 1 000.",
+        "Oat Milk stock is 1.000.",
+        "Oat Milk stock: ",
+        "Oat Milk cost:",
+        "Oat Milk discount ends FEBRUARY 20.",
+        "Oat Milk discount ends february 20.",
+        "Oat Milk discount ends 20 feb.",
+        "Oat Milk discount ends 15 dec.",
+        "We have 2026 units in stock.",
+        "Total is 2027.",
+        "Oat Milk stock is 60M.",
+        "Oat Milk cost is 19m.",
+        "Fresh Milk stock is 2B.",
+        "Oat Milk stock is 60zz.",
+        "Oat Milk stock is 5kg.",
+        "Oat Milk stock is 1\u00a0000.",
+        "Oat Milk stock is 1\u202f000.",
+        "Oat Milk cost: **",
+        "Oat Milk stock is a quarter of 60.",
+    ],
+)
+def test_check_refuses_made_up_or_misplaced_values(db, bad_reply):
+    _seed_prototype(db)
+    snap = snapshot.build_snapshot(db, AS_OF)
+
+    assert answers.check_reply(bad_reply, snap) is not None
+
+
+@pytest.mark.parametrize(
+    "good_reply",
+    [
+        "Oat Milk has stock 60 and a minimum of 20.",
+        "The stock of Oat Milk is sixty and the minimum is twenty.",
+        "Christmas runs from 2026-12-25 to 2026-12-26.",
+        "We have no cost recorded for Arabica Beans.",
+        "Corner Cafe orders Whipping Cream and Butter.",
+        "Account Corner Cafe buys Whipping Cream. Yes, Hotel Chain prices are shown on the Inventory page.",
+        "Oat Milk is out of stock.",
+        "Oat Milk is the one with stock 60.",
+        "Oat Milk stock: 60.",
+        "Oat Milk: Stock: 60, Minimum: 20.",
+        "Fresh Milk stock, 40.",
+        "Fresh Milk is at 40, above the minimum.",
+        "Oat Milk is above its minimum.",
+        "Arabica Beans cost: not recorded.",
+        "Christmas runs from December 25 to 26 December.",
+        "Nothing is on the way from suppliers.",
+        "Currently Oat Milk stock is 60.",
+        "Based on the snapshot, Oat Milk stock is 60.",
+        "Items running low: Oat Milk.",
+        "Both Oat Milk and Fresh Milk are listed.",
+        "Oat Milk stock is 60 and the minimum is 20.",
+        "Christmas runs from Dec 25 to Dec 26.",
+        "Christmas runs from DECEMBER 25 to 26 dec.",
+        "Oat Milk cost: USD 19.",
+        "Oat Milk cost: **19**.",
+        "Oat Milk stock, currently 60.",
+        "Oat Milk: low stock, restock needed.",
+        "Oat Milk stock is 60, and 20 may be the minimum.",
+        "Arabica Beans come in a 1 kg Bag, so 20kg is not a pack.",
+        "Cocoa Powder sold 89 in the last 90 days, which is a quarter, and 81 in the last 30 days.",
+        "Cocoa Powder sold 89 over the last quarter.",
+    ],
+)
+def test_check_accepts_what_the_snapshot_holds(db, good_reply):
+    _seed_prototype(db)
+    snap = snapshot.build_snapshot(db, AS_OF)
+
+    assert answers.check_reply(good_reply, snap) is None
+
+
+def test_missing_value_is_written_as_not_recorded(db):
+    _seed_prototype(db)
+    db_text = snapshot.build_snapshot(db, AS_OF).text
+
+    assert "not recorded" in db_text
+    assert " none |" not in db_text.split("## Accounts")[0]
+
+
+def test_plan_figures_the_model_was_shown_are_allowed(db):
+    _seed_prototype(db)
+    snap = snapshot.build_snapshot(db, AS_OF)
+    inputs = store.load_team_inputs(db, AS_OF)
+    plan = answers.plan_figures(inputs, AS_OF)
+    reply = "Fresh Milk: expected sales 35, so order 2 packs."
+
+    assert answers.check_reply(reply, snap) is not None
+    assert answers.check_reply(reply, snap, plan) is None
+    assert answers.check_reply("Oat Milk: expected sales 35.", snap, plan) is not None
+
+
+def test_retry_that_switches_to_a_button_answer_is_kept(db, monkeypatch):
+    _seed_prototype(db)
+    _scripted_model(
+        monkeypatch,
+        [_reply("Approved order 999999."), context.ChatDecision(answer="point_to_button", button="Approve")],
+    )
+
+    result = _ask(db, "approve it")
+
+    assert result["reply_view"]["key"] == "point_to_button"
+    assert "Approve" in result["reply"]
+
+
+def test_year_in_a_month_label_is_not_an_amount_on_the_last_year_snapshot(db):
+    _load_sample_files(db)
+    snap = snapshot.build_snapshot(db, SAMPLE_DAY)
+    line = next(line for line in snap.text.splitlines() if line.startswith(f"SKU {SAMPLE_SKU} |"))
+    name = line.split(" | ")[1]
+    december = re.search(r"sold December 2025 (\S+)", line).group(1)
+
+    assert answers.check_reply(f"{name} sold {december} in December 2025.", snap) is None
+    assert answers.check_reply(f"In December 2025 {name} sold {december}.", snap) is None
+    assert answers.check_reply("We have 2026 units in stock.", snap) is not None
+    assert answers.check_reply(f"{name} sold 2025 units.", snap) is not None
+
+
+@pytest.mark.parametrize(
+    "template, named",
+    [
+        ("{name} sold 183 in March 2024.", "March 2024"),
+        ("{name} sold 183 in December 2024.", "December 2024"),
+        ("{name} sold Dec 7777 units.", "December 7777"),
+        ("May 2026 units of {name} are in stock.", "May 2026"),
+    ],
+)
+def test_month_and_year_the_snapshot_does_not_hold_is_refused(db, template, named):
+    _load_sample_files(db)
+    snap = snapshot.build_snapshot(db, SAMPLE_DAY)
+    name = next(line for line in snap.text.splitlines() if line.startswith(f"SKU {SAMPLE_SKU} |")).split(" | ")[1]
+
+    reason = answers.check_reply(template.format(name=name), snap)
+
+    assert reason is not None
+    assert "months that are not in the snapshot" in reason
+    assert f"months that are not in the snapshot: {named}" in reason
+
+
+def test_month_and_year_the_snapshot_holds_is_accepted_in_full_or_short_form(db):
+    _load_sample_files(db)
+    snap = snapshot.build_snapshot(db, SAMPLE_DAY)
+    line = next(line for line in snap.text.splitlines() if line.startswith(f"SKU {SAMPLE_SKU} |"))
+    name = line.split(" | ")[1]
+    december = re.search(r"sold December 2025 (\S+)", line).group(1)
+    november = re.search(r"sold November 2026 (\S+)", line).group(1)
+    change = re.search(r"change (\S+)", line).group(1)
+
+    assert answers.check_reply(f"{name} sold {december} in December 2025 and {november} in November 2026, a change of {change}.", snap) is None
+    assert answers.check_reply(f"{name} sold {december} in Dec 2025.", snap) is None
+    assert answers.check_reply(f"{name} sold {december} in DECEMBER 2025.", snap) is None
+
+
+def test_year_alone_is_still_refused_as_an_amount(db):
+    _load_sample_files(db)
+    snap = snapshot.build_snapshot(db, SAMPLE_DAY)
+
+    assert answers.check_reply("We have 2026 units in stock.", snap) is not None

@@ -9,16 +9,30 @@ from geco_bot.config import Settings
 STOP_CALLBACK = "followup:stop"
 STOP_BUTTON_TEXT = "Stop messages"
 STOP_REPLY_TEXT = "You won't get these messages any more."
+REORDER_CALLBACK = "followup:reorder"
+REORDER_BUTTON_TEXT = "Same as last time"
+REORDER_NO_ORDER_TEXT = "You don't have an earlier order to repeat yet. Send your order here any time."
+REORDER_NOTHING_SOLD_TEXT = "None of the products on your last order are available now. Send your order here any time."
+REORDER_HEADING = "Here is your last order at today's prices. Check it, then tap Confirm."
+
+
+def unit_changed_text(changed: list[tuple[str, str]]) -> str:
+    return "\n".join(f"We sell {name} by the {unit_name.lower()} now, so I left it out." for name, unit_name in changed)
 
 
 def stop_callback(follow_up_id: int) -> str:
     return f"{STOP_CALLBACK}:{follow_up_id}"
 
 
-def stop_markup(follow_up_id: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        [[InlineKeyboardButton(STOP_BUTTON_TEXT, callback_data=stop_callback(follow_up_id))]]
-    )
+def reorder_callback(follow_up_id: int) -> str:
+    return f"{REORDER_CALLBACK}:{follow_up_id}"
+
+
+def follow_up_markup(kind: str, follow_up_id: int) -> InlineKeyboardMarkup:
+    row = [InlineKeyboardButton(STOP_BUTTON_TEXT, callback_data=stop_callback(follow_up_id))]
+    if kind == "reminder":
+        row.append(InlineKeyboardButton(REORDER_BUTTON_TEXT, callback_data=reorder_callback(follow_up_id)))
+    return InlineKeyboardMarkup([row])
 
 
 def reminder_text() -> str:

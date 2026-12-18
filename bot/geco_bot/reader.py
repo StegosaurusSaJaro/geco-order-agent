@@ -15,7 +15,7 @@ from google.adk.sessions import InMemorySessionService
 from google.genai import types
 from pydantic import BaseModel, Field
 
-from geco_bot.learning import NO_MATCH, NUL, clean_text, known_words_text, normalize_word, resolve_output
+from geco_bot.learning import NO_MATCH, NUL, capped_text, clean_text, known_words_text, normalize_word, resolve_output
 
 log = logging.getLogger(__name__)
 
@@ -237,7 +237,7 @@ def check_lines(lines, catalog_by_sku: dict[str, dict]):
     kept, dropped, refused = [], [], []
     for line in lines:
         product = catalog_by_sku.get(line.sku)
-        label = clean_text(line.raw_text) or line.sku
+        label = capped_text(line.raw_text) or line.sku
         if product is None or line.quantity <= 0:
             dropped.append(label)
             continue

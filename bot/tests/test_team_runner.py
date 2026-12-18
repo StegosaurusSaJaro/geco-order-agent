@@ -44,7 +44,7 @@ def test_question_creates_no_jobs(db):
 
     row = _goal_row(db, goal_id)
     assert row["answered_at"] is not None
-    assert "advice" in row["reply"].lower()
+    assert "advice" not in row["reply"].lower()
 
     reply_view = row["reply_view"]
     assert set(reply_view.keys()) == set(runner.ReplyView.__annotations__.keys())

@@ -3,6 +3,7 @@
 import { useEffect, useState, useTransition } from 'react';
 import { useRouter } from 'next/navigation';
 import { Button } from '@/components/ui/button';
+import { useRouterNudge } from '@/lib/useRouterNudge';
 import { answerQuestionAction } from './actions';
 
 export type QuestionKind = 'product_fact' | 'policy';
@@ -60,6 +61,7 @@ export function QuestionForm({
   fact: ProductFact | null;
 }) {
   const router = useRouter();
+  const nudgeUntilServerDataArrives = useRouterNudge();
   const [choice, setChoice] = useState<'yes' | 'no' | null>(null);
   const [answer, setAnswer] = useState('');
   const [pending, startTransition] = useTransition();
@@ -75,10 +77,14 @@ export function QuestionForm({
             new CustomEvent(QUESTION_RESULT_EVENT, { detail: result.message })
           );
           router.refresh();
+          nudgeUntilServerDataArrives();
           return;
         }
         setError(result.message);
-        if (result.outcome === 'stale') router.refresh();
+        if (result.outcome === 'stale') {
+          router.refresh();
+          nudgeUntilServerDataArrives();
+        }
       } catch (err) {
         setError(
           err instanceof Error && err.message
