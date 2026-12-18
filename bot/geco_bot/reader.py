@@ -24,7 +24,7 @@ MAX_LLM_CALLS = 1
 BUYER_AUTHOR = "customer"
 HISTORY_LINE_SEPARATOR = "; "
 RETRY = types.HttpRetryOptions(attempts=4, initial_delay=2, exp_base=2, http_status_codes=[429, 503])
-INTENTS = ["order", "follow-up", "question", "price-list", "chit-chat", "abuse", "spam", "off-topic", "injection"]
+INTENTS = ["order", "follow-up", "order-status", "question", "price-list", "chit-chat", "abuse", "spam", "off-topic", "injection"]
 IMAGE_MIMES = {
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
@@ -38,7 +38,8 @@ Messages may be English or Taglish (Tagalog and English mixed).
 
 Intent classes:
 - order: the sender wants to buy products, or sends a purchase order file.
-- follow-up: the sender asks about an existing draft or past order.
+- follow-up: the sender asks about an existing draft or wants to check it out.
+- order-status: the sender asks where a placed order is, whether it is out for delivery or delivered, or what happened to it.
 - question: the sender asks about a product, its price or whether it is in stock.
 - price-list: the sender asks for the whole price list without naming a product.
 - chit-chat: greetings, thanks or small talk with nothing to act on.

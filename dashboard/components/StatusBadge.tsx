@@ -7,6 +7,7 @@ function dotClassForStatus(status: string): string {
     case 'needs_review':
       return 'bg-[var(--dot-amber)] ring-1 ring-foreground/15';
     case 'confirmed':
+    case 'out_for_delivery':
     case 'fulfilled':
       return 'bg-[var(--dot-green)]';
     case 'cancelled':

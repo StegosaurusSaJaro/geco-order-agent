@@ -33,6 +33,8 @@ import {
 } from '@/lib/format';
 import { getSupabaseConfig, requireUser } from '@/lib/supabase';
 import { cn } from '@/lib/utils';
+import { displayStatus } from '@/lib/orders';
+import { DeliveryActions } from './DeliveryActions';
 import { OrderReviewActions } from './OrderReviewActions';
 
 export const dynamic = 'force-dynamic';
@@ -49,6 +51,8 @@ type OrderDetailRow = {
   total: number | string;
   review_reasons: string[] | null;
   confirmed_at: string | null;
+  out_for_delivery_at: string | null;
+  delivered_at: string | null;
   created_at: string;
   customers: CustomerRow | CustomerRow[] | null;
 };
@@ -86,7 +90,7 @@ export default async function OrderDetailPage({ params }: { params: Promise<{ id
   const { data: orderData, error: orderError } = await supabase
     .from('orders')
     .select(
-      'id, conversation_id, status, source, po_number, version, currency, total, review_reasons, confirmed_at, created_at, customers(name, tiers(name))'
+      'id, conversation_id, status, source, po_number, version, currency, total, review_reasons, confirmed_at, out_for_delivery_at, delivered_at, created_at, customers(name, tiers(name))'
     )
     .eq('id', id)
     .maybeSingle();
@@ -143,6 +147,8 @@ export default async function OrderDetailPage({ params }: { params: Promise<{ id
   const customer = one(order.customers);
   const tier = one(customer?.tiers);
   const reviewReasons = Array.isArray(order.review_reasons) ? order.review_reasons : [];
+  const shownStatus = displayStatus(order.status, order.out_for_delivery_at);
+
   const meta = [
     ['Customer', customer?.name ?? '—'],
     ['Tier', tier ? <TierBadge name={tier.name} /> : '—'],
@@ -151,6 +157,10 @@ export default async function OrderDetailPage({ params }: { params: Promise<{ id
     ['Total', <span className="font-semibold tabular-nums">{formatCurrency(order.total, order.currency)}</span>],
     ['Created', formatDateTime(order.created_at)],
     ['Confirmed', formatDateTime(order.confirmed_at)],
+    ...(order.out_for_delivery_at
+      ? ([['Out for delivery', formatDateTime(order.out_for_delivery_at)]] as const)
+      : []),
+    ...(order.delivered_at ? ([['Delivered', formatDateTime(order.delivered_at)]] as const) : []),
   ] as const;
 
   return (
@@ -177,7 +187,7 @@ export default async function OrderDetailPage({ params }: { params: Promise<{ id
             <h1 className="text-xl font-semibold tracking-tight">
               Order <span className="font-mono">#{shortId(order.id)}</span>
             </h1>
-            <StatusBadge status={order.status} />
+            <StatusBadge status={shownStatus} />
           </div>
           <p className="mt-1 text-sm text-muted-foreground">
             {customer?.name ?? 'Unknown customer'} · v{order.version}
@@ -214,10 +224,12 @@ export default async function OrderDetailPage({ params }: { params: Promise<{ id
         reviewReasons={reviewReasons}
       />
 
+      <DeliveryActions orderId={order.id} status={shownStatus} />
+
       <Card className="gap-0 py-0 overflow-hidden">
         <CardHeader className="flex flex-row items-center justify-between gap-2 border-b py-4">
           <CardTitle className="text-base">Order Summary</CardTitle>
-          <StatusBadge status={order.status} />
+          <StatusBadge status={shownStatus} />
         </CardHeader>
         <CardContent className="py-5">
           <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4">

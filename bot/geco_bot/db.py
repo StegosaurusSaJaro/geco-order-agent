@@ -16,6 +16,10 @@ from geco_bot.receipt import order_ref
 
 RECENT_MESSAGE_COUNT = 6
 LINE_VERSION = 1
+DELIVERY_COLUMNS = {
+    "out_for_delivery": ("out_for_delivery_at", "out_for_delivery_notice_sent_at"),
+    "delivered": ("delivered_at", "delivered_notice_sent_at"),
+}
 UC31_STOP_ORDERS = 2
 _EXCLUDED_FLAGGED_SQL = (
     " and not exists (select 1 from screening_log s"
@@ -939,6 +943,38 @@ class Database:
                 "update orders set reject_notice_sent_at = null where id = %s",
                 (order_id,),
             )
+
+    def claim_due_delivery_notice(self, step: str) -> dict | None:
+        at_column, notice_column = DELIVERY_COLUMNS[step]
+        with self.pool.connection() as conn:
+            row = conn.execute(
+                f"update orders o set {notice_column} = now()"
+                " from conversations conv"
+                " where o.id = ("
+                "     select id from orders"
+                f"     where {at_column} is not null and {notice_column} is null"
+                f"     order by {at_column}"
+                "     limit 1"
+                "     for update skip locked"
+                " ) and conv.id = o.conversation_id"
+                " returning o.id::text, o.conversation_id::text, o.po_number, conv.telegram_chat_id"
+            ).fetchone()
+        return dict(row) if row else None
+
+    def clear_delivery_notice(self, step: str, order_id: str) -> None:
+        _, notice_column = DELIVERY_COLUMNS[step]
+        with self.pool.connection() as conn:
+            conn.execute(f"update orders set {notice_column} = null where id = %s", (order_id,))
+
+    def latest_order_status(self, customer_id: str) -> dict | None:
+        with self.pool.connection() as conn:
+            row = conn.execute(
+                "select id::text, po_number, status::text, out_for_delivery_at from orders"
+                " where customer_id = %s and status <> 'expired'"
+                " order by created_at desc limit 1",
+                (customer_id,),
+            ).fetchone()
+        return dict(row) if row else None
 
     def search_knowledge(
         self,
