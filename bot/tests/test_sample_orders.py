@@ -19,7 +19,17 @@ BUSINESS_OPEN_HOUR = 8
 BUSINESS_CLOSE_HOUR = 17
 BUSINESS_TIME_ZONE = "Asia/Manila"
 FIRST_ORDER_DAY = datetime(2025, 12, 1, tzinfo=timezone.utc)
-LAST_ORDER_DAY = datetime(2026, 12, 1, tzinfo=timezone.utc)
+LAST_ORDER_DAY = datetime(2026, 12, 20, tzinfo=timezone.utc)
+DECEMBER_FIRST = date(2026, 12, 1)
+DECEMBER_LAST_ORDER = date(2026, 12, 19)
+NOVEMBER_LAST_ORDER = date(2026, 11, 30)
+ACTIVE_IDS = tuple(f"10000000-0000-4000-8000-00000000000{n}" for n in (1, 2, 3, 5, 6, 7))
+QUIET_IDS = (
+    "10000000-0000-4000-8000-000000000004",
+    "10000000-0000-4000-8000-000000000008",
+    DEMO_ACCOUNT_1_ID,
+    DEMO_ACCOUNT_2_ID,
+)
 SAMPLE_PO_PREFIX = "SAMPLE-%"
 BUYERS_WITH_ORDERS = 10
 HOLD_FACTOR = 3
@@ -73,6 +83,27 @@ def _older_copy():
     assert older != text
     assert "do update" not in older
     return older
+
+
+def _earlier_copy():
+    text = ORDERS_SQL.read_text(encoding="utf-8")
+    earlier = text.replace(DECEMBER_LAST_ORDER.isoformat(), NOVEMBER_LAST_ORDER.isoformat())
+    assert earlier != text
+    return earlier
+
+
+def _order_days(db):
+    rows = _rows(
+        db,
+        "select customer_id::text as customer, count(*) as orders,"
+        " min((created_at at time zone 'Asia/Manila')::date) as first_day,"
+        " max((created_at at time zone 'Asia/Manila')::date) as last_day,"
+        " count(*) filter (where (created_at at time zone 'Asia/Manila')::date >= %s) as in_december"
+        " from orders where po_number like %s group by customer_id",
+        DECEMBER_FIRST,
+        SAMPLE_PO_PREFIX,
+    )
+    return {row["customer"]: row for row in rows}
 
 
 def _line_state(db):
@@ -314,3 +345,70 @@ def test_only_confirmed_or_fulfilled_in_date_range(db):
     assert bounds["dated"]
     assert bounds["december_2025"] > 0
     assert bounds["since_june"] > 0
+
+
+def test_active_accounts_order_in_december_and_quiet_ones_stop_in_november(db):
+    _load_all(db)
+
+    days = _order_days(db)
+    for account_id in ACTIVE_IDS:
+        assert days[account_id]["in_december"] >= 2
+        assert DECEMBER_FIRST <= days[account_id]["last_day"] <= DECEMBER_LAST_ORDER
+    for account_id in QUIET_IDS:
+        assert days[account_id]["in_december"] == 0
+        assert days[account_id]["last_day"] <= NOVEMBER_LAST_ORDER
+
+
+def test_stopped_accounts_look_the_same_on_demo_day_with_december_orders(db):
+    _load(db, SAMPLE_SQL)
+    with db.pool.connection() as conn:
+        conn.execute(_earlier_copy())
+    earlier = {b.customer_id: b for b in store.load_team_inputs(db, DEMO_DAY).buyers}
+
+    _load(db, ORDERS_SQL)
+
+    later = {b.customer_id: b for b in store.load_team_inputs(db, DEMO_DAY).buyers}
+    for account_id in QUIET_IDS:
+        if account_id in earlier:
+            assert later[account_id] == earlier[account_id]
+
+
+def test_december_load_adds_only_december_orders(db):
+    _load(db, SAMPLE_SQL)
+    with db.pool.connection() as conn:
+        conn.execute(_earlier_copy())
+    before_lines, before_totals = _line_state(db), _order_totals(db)
+    before_orders = _rows(db, "select * from orders where po_number like %s order by id", SAMPLE_PO_PREFIX)
+    before_conversations = scalar(db, "select count(*) from conversations")
+
+    _load(db, ORDERS_SQL)
+
+    after_lines, after_totals = _line_state(db), _order_totals(db)
+    assert before_totals and len(after_totals) > len(before_totals)
+    assert {k: v for k, v in after_lines.items() if k in before_lines} == before_lines
+    assert {k: v for k, v in after_totals.items() if k in before_totals} == before_totals
+    after_orders = {row["id"]: row for row in _rows(db, "select * from orders where po_number like %s", SAMPLE_PO_PREFIX)}
+    for row in before_orders:
+        assert after_orders[row["id"]] == row
+    added_days = _rows(
+        db,
+        "select distinct (created_at at time zone 'Asia/Manila')::date as day from orders"
+        " where po_number like %s and id::text <> all(%s)",
+        SAMPLE_PO_PREFIX,
+        [str(row["id"]) for row in before_orders],
+    )
+    assert added_days
+    assert all(DECEMBER_FIRST <= row["day"] <= DECEMBER_LAST_ORDER for row in added_days)
+    assert scalar(db, "select count(*) from conversations") == before_conversations
+
+
+def test_december_orders_change_no_stock_and_send_no_receipt(db):
+    _load(db, SAMPLE_SQL)
+    stock_before = _rows(db, "select sku, stock_qty from products order by sku")
+    _mark_seed_orders_sent(db)
+
+    _load(db, ORDERS_SQL)
+
+    assert _rows(db, "select sku, stock_qty from products order by sku") == stock_before
+    assert scalar(db, "select count(*) from orders where po_number like %s and receipt_sent_at is null", SAMPLE_PO_PREFIX) == 0
+    assert db.claim_due_receipt_order() is None

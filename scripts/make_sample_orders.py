@@ -2,7 +2,14 @@ from pathlib import Path
 
 OUTPUT = Path(__file__).resolve().parents[1] / "supabase" / "capstone_orders.sql"
 
-WINDOWS = (("2025-12-01", "2025-12-31"), ("2026-06-01", "2026-11-30"))
+WINDOWS = (("2025-12-01", "2025-12-31"), ("2026-06-01", "2026-12-19"))
+QUIET_FROM = "2026-11-30"
+QUIET_ACCOUNTS = (
+    "10000000-0000-4000-8000-000000000004",
+    "10000000-0000-4000-8000-000000000008",
+    "10000000-0000-4000-8000-000000000101",
+    "10000000-0000-4000-8000-000000000102",
+)
 FULFILLED_BEFORE = "2026-11-16"
 WEEK_DAYS = 7
 MAX_DAY_OFFSET = 4
@@ -53,6 +60,7 @@ def render():
     qty_span = QTY_MAX - QTY_MIN + 1
     rise_skus = ", ".join(f"'{sku}'" for sku in CHRISTMAS_SKUS)
     rise_start, rise_end = CHRISTMAS_RISE_DAYS
+    quiet_ids = ", ".join(f"'{customer}'" for customer in QUIET_ACCOUNTS)
     return f"""begin;
 
 create temp table sample_buyers (customer_id uuid, sku text, position int) on commit drop;
@@ -77,7 +85,8 @@ cross join (
 {window_selects}
 ) as w(day, last_day)
 where exists (select 1 from public.customers c where c.id = b.customer_id)
-  and w.day + {stable_hash("b.customer_id::text", MAX_DAY_OFFSET)} <= w.last_day;
+  and w.day + {stable_hash("b.customer_id::text", MAX_DAY_OFFSET)}
+    <= case when b.customer_id in ({quiet_ids}) then least(w.last_day, '{QUIET_FROM}'::date) else w.last_day end;
 
 create temp table sample_medians on commit drop as
 select kind, sku, round(percentile_cont(0.5) within group (order by order_qty)::numeric) as median_qty
