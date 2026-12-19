@@ -6,7 +6,7 @@ from typing import Literal, NotRequired, TypedDict
 from zoneinfo import ZoneInfo
 
 from geco_bot.db import Database
-from geco_bot.team import agents, answers, batch, calc, changes, context, snapshot, store
+from geco_bot.team import agents, answers, batch, calc, changes, context, event_stock, snapshot, store
 
 log = logging.getLogger(__name__)
 
@@ -130,6 +130,7 @@ class QuestionContext:
     typed_confirmation: bool = False
     snap: snapshot.Snapshot | None = None
     briefing: context.BriefingData | None = None
+    stock_check: event_stock.EventStockData | None = None
 
 
 def _question_loader(goal: dict, as_of: date):
@@ -142,9 +143,10 @@ def _question_loader(goal: dict, as_of: date):
         try:
             snap = snapshot.build_snapshot(source, as_of)
             briefing = context.load_briefing_data(source, as_of, inputs)
+            stock_data = event_stock.load(source, as_of)
         except Exception:
             return QuestionContext(inputs)
-        return QuestionContext(inputs, snap=snap, briefing=briefing)
+        return QuestionContext(inputs, snap=snap, briefing=briefing, stock_check=stock_data)
 
     return load
 
@@ -165,7 +167,7 @@ def _answer_from_snapshot(
             return current
         problem = answers.check_reply(current.reply, snap, plan)
         if problem is None and current.reply is not None:
-            return answers.answer_from_snapshot(current.reply, current.links)
+            return answers.answer_from_snapshot(current.reply, current.links, snap)
         if attempt == answers.MAX_REPLY_RETRIES:
             break
         try:
@@ -234,6 +236,8 @@ def handle_goal(db: Database, goal_id: int, as_of: date | None = None, *, goal: 
                     else:
                         plan_view = _apply_operations_items(output, fixed_plan)
                     reply, reply_view = answers.answer_prepare(plan_view, fixed_omitted)
+                elif decision.answer == "event_stock":
+                    reply, reply_view = event_stock.answer(loaded.stock_check, decision.event_names, decision.sku)
                 elif decision.answer == "why_amount":
                     reply, reply_view = answers.answer_question(db, "why_amount", effective_date, inputs=inputs, sku=decision.sku, staff_text=goal.get("staff_text") or "")
                 elif decision.answer in ("running_low", "gone_quiet", "offer_recipients", "saved_offers", "progress"):

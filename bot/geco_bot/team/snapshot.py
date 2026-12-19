@@ -20,6 +20,7 @@ MONTHS_PER_YEAR = 12
 PERCENT = Decimal(100)
 NUMBER_PATTERN = re.compile(r"\d+(?:\.\d+)?")
 LOCAL_DATE_SQL = f"(coalesce(o.confirmed_at, o.created_at) at time zone '{store.MANILA_TZ}')::date"
+MAX_TODAY_NAMES = 5
 
 
 @dataclass(frozen=True)
@@ -336,6 +337,165 @@ def _recent_order_lines(db: Database, as_of: date) -> list[str]:
     ]
 
 
+@dataclass(frozen=True)
+class _Period:
+    name: str
+    label: str
+    start: date
+    end: date
+    whole_year: bool
+
+
+def _sales_periods(as_of: date) -> list[_Period]:
+    month_start = date(as_of.year, as_of.month, 1)
+    last_month_start = _month_start(as_of.year, as_of.month - 1)
+    year_ago_start = _month_start(as_of.year - 1, as_of.month)
+    return [
+        _Period("today", as_of.isoformat(), as_of, as_of, False),
+        _Period("this month so far", _month_label(month_start), month_start, as_of, False),
+        _Period("last month", _month_label(last_month_start), last_month_start, month_start - timedelta(days=1), False),
+        _Period("same month last year", _month_label(year_ago_start), year_ago_start, _month_start(as_of.year - 1, as_of.month + 1) - timedelta(days=1), False),
+        _Period("this year so far", str(as_of.year), date(as_of.year, 1, 1), as_of, True),
+        _Period("last year", str(as_of.year - 1), date(as_of.year - 1, 1, 1), date(as_of.year - 1, 12, 31), True),
+    ]
+
+
+def _records_by_month(db: Database, as_of: date) -> dict[date, tuple[date, date]]:
+    rows = _query(
+        db,
+        "select date_trunc('month', d)::date as month_start, min(d) as first_day, max(d) as last_day"
+        f" from (select {LOCAL_DATE_SQL} as d from orders o where o.status in ('confirmed', 'fulfilled')) days"
+        " where d <= %s::date group by 1 order by 1",
+        as_of,
+    )
+    return {row["month_start"]: (row["first_day"], row["last_day"]) for row in rows}
+
+
+def _gap_label(start: date, end: date) -> str:
+    return _month_label(start) if start == end else f"{_month_label(start)} to {_month_label(end)}"
+
+
+def _partial_reason(period: _Period, records: dict[date, tuple[date, date]]) -> str | None:
+    if not records:
+        return None
+    first_day = min(first for first, _ in records.values())
+    last_day = max(last for _, last in records.values())
+    reasons = []
+    if period.start < first_day:
+        reasons.append(f"orders on record start in {_month_label(first_day)}")
+    if period.whole_year:
+        first_month = date(first_day.year, first_day.month, 1)
+        runs: list[list[date]] = []
+        month = max(period.start, first_month)
+        while month <= min(period.end, last_day):
+            if month not in records:
+                if runs and _month_start(runs[-1][-1].year, runs[-1][-1].month + 1) == month:
+                    runs[-1].append(month)
+                else:
+                    runs.append([month])
+            month = _month_start(month.year, month.month + 1)
+        labels = [f"for {_gap_label(run[0], run[-1])}" for run in runs]
+        if labels:
+            joined = labels[0] if len(labels) == 1 else f"{', '.join(labels[:-1])} and {labels[-1]}"
+            reasons.append(f"no orders on record {joined}")
+    return "; ".join(reasons) or None
+
+
+def _period_sales(db: Database, period: _Period) -> tuple[list[dict], dict]:
+    window = f"o.status in ('confirmed', 'fulfilled') and {LOCAL_DATE_SQL} between %s::date and %s::date"
+    totals = _query(
+        db,
+        f"select o.currency, sum(o.total) as total from orders o where {window} group by o.currency order by o.currency",
+        period.start,
+        period.end,
+    )
+    counts = _query(
+        db,
+        f"select count(*) as orders, count(distinct o.customer_id) as accounts from orders o where {window}",
+        period.start,
+        period.end,
+    )
+    return totals, (counts[0] if counts else {"orders": 0, "accounts": 0})
+
+
+def _sales_total_lines(db: Database, as_of: date) -> list[str]:
+    records = _records_by_month(db, as_of)
+    lines = []
+    for period in _sales_periods(as_of):
+        totals, counts = _period_sales(db, period)
+        total_text = ", ".join(f"{_fmt(Decimal(row['total']))} {_clean(row['currency'])}" for row in totals) or "0"
+        fields = [
+            f"{period.name} ({period.label})",
+            f"total {total_text}",
+            f"orders {counts['orders']}",
+            f"Accounts that ordered {counts['accounts']}",
+        ]
+        reason = _partial_reason(period, records)
+        if reason:
+            fields.append(f"partial total: {reason}")
+        lines.append(" | ".join(fields))
+    if records:
+        first_day = min(first for first, _ in records.values())
+        last_day = max(last for _, last in records.values())
+        lines.append(
+            " | ".join(
+                [
+                    "orders on record",
+                    f"first order {first_day}",
+                    f"last order {last_day}",
+                ]
+            )
+        )
+    else:
+        lines.append("orders on record | none")
+    return lines
+
+
+def _names_text(names: list[str]) -> str:
+    return ", ".join(dict.fromkeys(names[:MAX_TODAY_NAMES]))
+
+
+def _today_lines(db: Database) -> list[str]:
+    suppliers = [
+        _clean(row["supplier"])
+        for row in _query(db, "select supplier from supplier_orders where status = 'waiting' order by created_at, id")
+    ]
+    waiting_count = len(suppliers)
+    suppliers = [name for name in suppliers if name]
+    questions = [
+        _clean(row["name"])
+        for row in _query(
+            db,
+            "select c.name from open_questions q join conversations cv on cv.id = q.conversation_id"
+            " join customers c on c.id = cv.customer_id where q.answered_at is null order by q.created_at, q.id",
+        )
+    ]
+    held = [
+        _clean(row["name"])
+        for row in _query(
+            db,
+            "select c.name from orders o join customers c on c.id = o.customer_id"
+            " where o.status = 'needs_review' order by o.updated_at, o.id",
+        )
+    ]
+    answers_waiting = _query(
+        db,
+        "select count(*) as n from knowledge_entries where audience = 'buyers' and status = 'unconfirmed' and replaced_by is null",
+    )
+    lines = []
+    for label, names, count, names_label in (
+        ("supplier orders waiting for Staff", suppliers, waiting_count, "suppliers"),
+        ("open Buyer questions", questions, len(questions), "Accounts"),
+        ("orders held for review", held, len(held), "Accounts"),
+    ):
+        fields = [f"{label} {count}"]
+        if names:
+            fields.append(f"{names_label} {_names_text(names)}")
+        lines.append(" | ".join(fields))
+    lines.append(f"answers waiting to be confirmed {answers_waiting[0]['n'] if answers_waiting else 0}")
+    return lines
+
+
 def _section(title: str, lines: list[str]) -> str:
     return "\n".join([f"## {title}", *(lines or ["none"])])
 
@@ -347,9 +507,13 @@ def build_snapshot(db: Database, as_of: date) -> Snapshot:
     events = _event_lines(db)
     supplier = _supplier_order_lines(db)
     recent = _recent_order_lines(db, as_of)
+    today = _today_lines(db)
+    sales_totals = _sales_total_lines(db, as_of)
 
     def render(account_lines: list[str], recent_lines: list[str], note: str | None) -> str:
         sections = [
+            _section("Today", today),
+            _section("Sales totals", sales_totals),
             _section("Products", product_lines),
             _section("Accounts", account_lines),
             _section("Offers", offers),

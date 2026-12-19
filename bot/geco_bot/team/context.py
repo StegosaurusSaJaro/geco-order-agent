@@ -10,6 +10,7 @@ from geco_bot.team import agents, changes, store
 
 MAX_BRIEFING_REPLY_LEN = 500
 MAX_CHAT_REPLY_LEN = 1500
+MAX_EVENT_NAMES = 5
 
 CHAT_DECISION_ANSWERS = (
     "reply",
@@ -19,6 +20,7 @@ CHAT_DECISION_ANSWERS = (
     "why_amount",
     "saved_offers",
     "prepare",
+    "event_stock",
     "progress",
     "change",
     "point_to_button",
@@ -36,6 +38,7 @@ class ChatDecision(BaseModel):
         "why_amount",
         "saved_offers",
         "prepare",
+        "event_stock",
         "progress",
         "change",
         "point_to_button",
@@ -43,6 +46,7 @@ class ChatDecision(BaseModel):
         "cannot_help",
     ]
     sku: str | None = None
+    event_names: list[str] = Field(default_factory=list, max_length=MAX_EVENT_NAMES)
     button: Literal["Do all", "Approve", "Reject"] | None = None
     question: str | None = Field(default=None, max_length=200)
     items: list[agents.OperationsPlanItem] = Field(default_factory=list)

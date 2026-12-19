@@ -355,7 +355,7 @@ SEVENTH_SKU = "DRY-EGG-30"
 KAPE = "10000000-0000-4000-8000-000000000001"
 BISTRO = "10000000-0000-4000-8000-000000000004"
 CRESTVIEW = "10000000-0000-4000-8000-000000000008"
-HEADINGS = ["Products", "Accounts", "Offers", "Events", "Supplier orders", "Recent orders"]
+HEADINGS = ["Today", "Sales totals", "Products", "Accounts", "Offers", "Events", "Supplier orders", "Recent orders"]
 
 
 def at(year, month, day, hour=12, minute=0):
@@ -732,3 +732,167 @@ def test_names_that_clean_to_nothing_stay_out_of_the_sets(db):
     assert "" not in snap.product_names
     assert "" not in snap.account_names
     assert FIRST_SKU in snap.skus
+
+
+TODAY = date(2026, 12, 19)
+SALES_PERIODS = (
+    ("today", "2026-12-19", date(2026, 12, 19), date(2026, 12, 19)),
+    ("this month so far", "December 2026", date(2026, 12, 1), date(2026, 12, 19)),
+    ("last month", "November 2026", date(2026, 11, 1), date(2026, 11, 30)),
+    ("same month last year", "December 2025", date(2025, 12, 1), date(2025, 12, 31)),
+    ("this year so far", "2026", date(2026, 1, 1), date(2026, 12, 19)),
+    ("last year", "2025", date(2025, 1, 1), date(2025, 12, 31)),
+)
+SALES_SQL = (
+    "select o.currency, sum(o.total) as total, count(*) as n, count(distinct o.customer_id) as accounts from orders o"
+    " where o.status in ('confirmed', 'fulfilled')"
+    " and (coalesce(o.confirmed_at, o.created_at) at time zone 'Asia/Manila')::date between %s and %s"
+    " group by o.currency order by o.currency"
+)
+COUNT_SQL = (
+    "select count(*) as n, count(distinct o.customer_id) as accounts from orders o where o.status in ('confirmed', 'fulfilled')"
+    " and (coalesce(o.confirmed_at, o.created_at) at time zone 'Asia/Manila')::date between %s and %s"
+)
+PARTIAL = "partial total: "
+
+
+def _sales_line(lines, name):
+    return _line_for([line for line in lines if line.startswith(f"{name} (")], f"{name} (")
+
+
+def _expected_sales_line(db, name, label, start, end):
+    totals = _rows(db, SALES_SQL, start, end)
+    counts = _rows(db, COUNT_SQL, start, end)[0]
+    total_text = ", ".join(f"{normalize_number(str(row['total']))} {row['currency']}" for row in totals) or "0"
+    return f"{name} ({label}) | total {total_text} | orders {counts['n']} | Accounts that ordered {counts['accounts']}"
+
+
+def test_sales_totals_match_sql_for_every_period(db):
+    _load(db)
+    lines = _section(build_snapshot(db, TODAY).text, "Sales totals")
+
+    for name, label, start, end in SALES_PERIODS:
+        line = _sales_line(lines, name)
+        assert line.split(f" | {PARTIAL}")[0] == _expected_sales_line(db, name, label, start, end)
+    month = _sales_line(lines, "this month so far")
+    assert "total 0 " not in month
+    assert " USD" in month
+
+
+def test_sales_total_uses_the_currency_on_the_orders(db):
+    _load(db)
+    with db.pool.connection() as conn:
+        conn.execute(
+            "update orders set currency = 'SGD' where (coalesce(confirmed_at, created_at) at time zone 'Asia/Manila')::date"
+            " between '2026-12-01' and '2026-12-19'"
+        )
+    lines = _section(build_snapshot(db, TODAY).text, "Sales totals")
+
+    month = _sales_line(lines, "this month so far")
+    assert " SGD |" in month
+    assert "USD" not in month
+    assert "USD" in _sales_line(lines, "last month")
+    today = _sales_line(lines, "today")
+    assert today == "today (2026-12-19) | total 0 | orders 0 | Accounts that ordered 0"
+
+
+def _delete_orders(db, condition):
+    local = "(coalesce(confirmed_at, created_at) at time zone 'Asia/Manila')::date"
+    with db.pool.connection() as conn:
+        conn.execute(f"delete from order_lines where order_id in (select id from orders where {condition.format(d=local)})")
+        conn.execute(f"delete from order_messages where order_id in (select id from orders where {condition.format(d=local)})")
+        conn.execute(f"delete from orders where {condition.format(d=local)}")
+
+
+def test_partial_reasons_are_worked_out_for_each_period(db):
+    _load(db)
+    lines = _section(build_snapshot(db, TODAY).text, "Sales totals")
+
+    months_2026 = {r["m"] for r in _rows(db, "select extract(month from (coalesce(confirmed_at, created_at) at time zone 'Asia/Manila')::date)::int as m from orders where status in ('confirmed', 'fulfilled') and extract(year from (coalesce(confirmed_at, created_at) at time zone 'Asia/Manila')::date) = 2026")}
+    assert months_2026 == set(range(6, 13))
+    assert _sales_line(lines, "last year").endswith(f" | {PARTIAL}orders on record start in December 2025")
+    assert _sales_line(lines, "this year so far").endswith(f" | {PARTIAL}no orders on record for January 2026 to May 2026")
+    for name in ("today", "this month so far", "last month", "same month last year"):
+        assert PARTIAL not in _sales_line(lines, name)
+    first_day = scalar(db, "select min((coalesce(confirmed_at, created_at) at time zone 'Asia/Manila')::date) from orders where status in ('confirmed', 'fulfilled')")
+    last_day = scalar(db, "select max((coalesce(confirmed_at, created_at) at time zone 'Asia/Manila')::date) from orders where status in ('confirmed', 'fulfilled') and (coalesce(confirmed_at, created_at) at time zone 'Asia/Manila')::date <= %s", TODAY)
+    assert _line_for(lines, "orders on record |") == f"orders on record | first order {first_day} | last order {last_day}"
+
+
+def test_both_partial_reasons_and_separate_gaps_are_listed_together(db):
+    _load(db)
+    _delete_orders(db, "{d} < '2026-07-10'")
+    _delete_orders(db, "{d} >= '2026-08-01' and {d} < '2026-09-01'")
+    _delete_orders(db, "{d} >= '2026-10-01' and {d} < '2026-11-01'")
+    lines = _section(build_snapshot(db, TODAY).text, "Sales totals")
+
+    assert _sales_line(lines, "this year so far").endswith(
+        f" | {PARTIAL}orders on record start in July 2026; no orders on record for August 2026 and for October 2026"
+    )
+    assert _sales_line(lines, "last year").endswith(f" | {PARTIAL}orders on record start in July 2026")
+
+
+def test_consecutive_empty_months_are_one_gap(db):
+    _load(db)
+    _delete_orders(db, "{d} >= '2026-06-01' and {d} < '2026-08-01'")
+    lines = _section(build_snapshot(db, TODAY).text, "Sales totals")
+
+    assert _sales_line(lines, "this year so far").endswith(" | partial total: no orders on record for January 2026 to July 2026")
+
+
+def test_month_that_began_before_the_first_order_is_marked(db):
+    _load(db)
+    _delete_orders(db, "{d} < '2025-12-10'")
+    lines = _section(build_snapshot(db, TODAY).text, "Sales totals")
+
+    assert _sales_line(lines, "same month last year").endswith(f" | {PARTIAL}orders on record start in December 2025")
+    assert PARTIAL not in _sales_line(lines, "last month")
+
+
+def test_orders_on_record_when_there_are_none(db):
+    with db.pool.connection() as conn:
+        conn.execute("delete from order_lines")
+        conn.execute("delete from order_messages")
+        conn.execute("delete from orders")
+    snap = build_snapshot(db, TODAY)
+
+    assert _line_for(_section(snap.text, "Sales totals"), "orders on record") == "orders on record | none"
+
+
+def test_today_counts_work_waiting_for_staff(db):
+    _load(db)
+    with db.pool.connection() as conn:
+        conversation_id = conn.execute("select id from conversations limit 1").fetchone()["id"]
+        conn.execute("insert into open_questions (conversation_id, question, kind, food_safety) values (%s, 'Is it halal?', 'policy', false)", (conversation_id,))
+        conn.execute(
+            "insert into knowledge_entries (title, topic, answer, audience, source, status, check_again_on)"
+            " values ('Delivery days', 'delivery', 'Mondays', 'buyers', 'staff', 'unconfirmed', '2027-01-01')"
+        )
+        goal_id = conn.execute("insert into goals (kind, staff_text) values ('question', 'x') returning id").fetchone()["id"]
+        job_id = conn.execute("insert into jobs (goal_id, agent, task, reason) values (%s, 'restock', 'restock:x', 'low') returning id", (goal_id,)).fetchone()["id"]
+        conn.execute("insert into supplier_orders (job_id, supplier) values (%s, 'Dairy Direct')", (job_id,))
+    lines = _section(build_snapshot(db, TODAY).text, "Today")
+
+    held = scalar(db, "select count(*) from orders where status = 'needs_review'")
+    assert _line_for(lines, "supplier orders waiting for Staff") == "supplier orders waiting for Staff 1 | suppliers Dairy Direct"
+    assert _line_for(lines, "open Buyer questions").startswith("open Buyer questions 1 | Accounts ")
+    assert _line_for(lines, "orders held for review").startswith(f"orders held for review {held} | Accounts ")
+    assert _line_for(lines, "answers waiting to be confirmed") == "answers waiting to be confirmed 1"
+
+
+def test_new_sections_keep_the_snapshot_under_its_cap(db):
+    _load(db)
+    text = build_snapshot(db, TODAY).text
+
+    assert len(text) <= MAX_SNAPSHOT_CHARS
+    for title in ("Today", "Sales totals"):
+        assert f"## {title}\n" in text
+
+
+def test_the_snapshot_holds_no_event_stock_check_or_expected_sales_figure(db):
+    _load(db)
+    text = build_snapshot(db, TODAY).text
+
+    assert "Event stock check" not in text
+    assert "expected sales" not in text
+    assert "short by" not in text

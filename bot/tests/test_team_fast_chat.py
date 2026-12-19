@@ -4,11 +4,12 @@ import threading
 from zoneinfo import ZoneInfo
 
 import psycopg
+import pytest
 from psycopg_pool import ConnectionPool
 
 from conftest import scalar
 from geco_bot.main import OrderBot, build_app
-from geco_bot.team import agents, context, runner, snapshot, store
+from geco_bot.team import agents, batch, context, runner, snapshot, store
 from test_team_sql import pause, staff_call
 from test_team_store import AS_OF, _seed_prototype
 
@@ -16,6 +17,7 @@ MANILA = ZoneInfo("Asia/Manila")
 BIZ_NOW = datetime(2026, 12, 16, 9, 0, tzinfo=MANILA)
 AS_OF_NOW = datetime(AS_OF.year, AS_OF.month, AS_OF.day, 9, 0, tzinfo=MANILA)
 MAX_TRIPS_BEFORE_AI = 10
+TRIPS_BEFORE_EVENT_STOCK = 9
 TYPED_QUESTION = "How are Whipping Cream sales this month?"
 POLL_ROUNDS = 150
 POLL_SECONDS = 0.02
@@ -70,6 +72,22 @@ def test_typed_question_reaches_the_ai_in_a_few_trips(db, monkeypatch):
 
     assert len(trips_at_call) == 1
     assert trips_at_call[0] <= MAX_TRIPS_BEFORE_AI, f"{trips_at_call[0]} trips before the AI call"
+
+
+def test_the_event_stock_reads_add_no_trip(db, monkeypatch):
+    _seed_prototype(db)
+    goal_id = _ask(db)
+    counter = TripCounter(monkeypatch)
+    trips_at_call: list[int] = []
+
+    def fake_invoke(agent_name, model, instruction, prompt, schema):
+        trips_at_call.append(counter.total)
+        return context.ChatDecision(answer="cannot_help")
+
+    monkeypatch.setattr(agents, "invoke_llm", fake_invoke)
+    runner.handle_goal(db, goal_id, AS_OF)
+
+    assert trips_at_call == [TRIPS_BEFORE_EVENT_STOCK]
 
 
 def test_retry_reloads_nothing(db, monkeypatch):
@@ -282,3 +300,34 @@ def test_shutdown_waits_for_the_running_answer(db, reader, monkeypatch):
         assert scalar(db, "select answered_at is not null from goals where id = %s", goal_id) is True
 
     asyncio.run(run_test())
+
+
+def test_a_loader_that_writes_through_read_together_is_refused(db):
+    _seed_prototype(db)
+    before = scalar(db, "select stock_qty from products where sku = 'DRY-WHL-1L'")
+
+    def writing_loader(source):
+        with source.pool.connection() as conn:
+            conn.execute("update products set stock_qty = 0 where sku = 'DRY-WHL-1L'")
+            return conn.execute("select count(*) as n from products").fetchone()["n"]
+
+    with pytest.raises(psycopg.errors.ReadOnlySqlTransaction):
+        batch.read_together(db, writing_loader)
+
+    assert scalar(db, "select stock_qty from products where sku = 'DRY-WHL-1L'") == before
+
+
+def test_a_fallback_reply_never_replaces_a_saved_one(db, monkeypatch):
+    _seed_prototype(db)
+    goal_id = _ask(db)
+    goal = store.load_goal(db, goal_id)
+    view = {"advice_only": True, "items": [], "missed_work": [], "refused_items": []}
+
+    def save_then_fail(_db, saved_goal_id, as_of=None, *, goal=None):
+        store.save_goal_reply(db, saved_goal_id, "Saved answer", view, finished=True, only_if_unanswered=True)
+        raise RuntimeError("late failure")
+
+    monkeypatch.setattr(runner, "handle_goal", save_then_fail)
+
+    assert runner._handle_waiting_goal(db, goal, AS_OF) == runner.FALLBACK
+    assert scalar(db, "select reply from goals where id = %s", goal_id) == "Saved answer"
