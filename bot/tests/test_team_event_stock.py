@@ -17,6 +17,10 @@ CHRISTMAS_SKU_COUNT = 6
 CHRISTMAS_PERIOD = "Expected sales cover 20 December 2026 to 26 December 2026."
 NEW_YEAR_PERIOD = "Expected sales cover 20 December 2026 to 2 January 2027."
 NO_EVENT_SOON = "No Event starts in the next 30 days, so there is no Event stock to check."
+UNKNOWN_EVENT_REPLY = (
+    "We have no Event by that name in our records. "
+    "Our Events are Christmas, New Year, Chinese New Year, Valentine's Day and Holy Week."
+)
 STAFF_QUESTION = "Do we have enough stock for Christmas?"
 
 
@@ -319,14 +323,72 @@ def test_event_names_match_ignoring_case_and_outer_spaces(db):
     assert _reply(db, ["CHRISTMAS", "christmas"]) == _reply(db, ["Christmas"])
 
 
-def test_a_name_our_records_do_not_hold_gets_the_ask_what_meant_reply(db):
+def test_a_name_our_records_do_not_hold_gets_the_no_such_event_reply(db):
     _load(db)
-    expected = answers.ask_what_meant()
+    expected = (UNKNOWN_EVENT_REPLY, event_stock._reply_view())
 
     assert event_stock.answer(_data(db), ["Christmass"]) == expected
-    assert event_stock.answer(_data(db), ["Christmas", "Easter"]) == expected
+    assert event_stock.answer(_data(db), ["Easter"]) == expected
     assert event_stock.answer(_data(db), ["Christ"]) == expected
-    assert event_stock.answer(_data(db), ["Christmas"], "NOT-A-SKU") == expected
+    assert event_stock.answer(_data(db), ["Christmas"], "NOT-A-SKU") == answers.ask_what_meant()
+
+
+def test_the_no_such_event_reply_never_repeats_the_name_and_lists_events_not_over(db):
+    _load(db)
+
+    reply = _reply(db, ["Easter"])
+
+    assert "Easter" not in reply
+    assert reply == UNKNOWN_EVENT_REPLY
+    assert "Christmas" in reply and "Holy Week" in reply
+    assert "is over" not in reply
+    last_day = _reply(db, ["Easter"], as_of=date(2026, 12, 26))
+    assert "Christmas" not in last_day and "New Year" in last_day
+
+
+def test_with_no_event_left_the_no_such_event_reply_has_no_list(db):
+    _load(db)
+    with db.pool.connection() as conn:
+        conn.execute("delete from events where name <> 'Christmas'")
+
+    assert _reply(db, ["Easter"], as_of=date(2027, 4, 15)) == "We have no Event by that name in our records."
+
+
+def test_known_names_are_answered_and_the_unknown_sentence_comes_last_without_the_list(db):
+    _load(db)
+
+    reply = _reply(db, ["Easter", "Christmas"])
+
+    assert reply == _reply(db, ["Christmas"]) + "\n\nWe have no Event by that name in our records."
+    assert "Easter" not in reply
+
+
+def test_a_name_shared_by_an_over_event_and_a_current_one_answers_only_the_current_one(db):
+    _load(db)
+    with db.pool.connection() as conn:
+        conn.execute(
+            "insert into events (name, starts_on, ends_on, sales_rise_from, sales_rise_to, multiplier, affected_skus)"
+            " values ('Christmas', '2025-12-24', '2025-12-26', '2025-12-20', '2025-12-26', 2, %s)",
+            ([CREAM],),
+        )
+    expected = _reply(db, ["Christmas"], as_of=TODAY)
+
+    assert "is over" not in expected
+    assert expected.splitlines()[1] == CHRISTMAS_PERIOD
+    assert "\n\n" not in expected
+    assert expected.splitlines()[0] == "We have enough stock for Christmas on every product we track for it."
+
+
+def test_is_over_is_said_only_when_every_event_with_that_name_is_over(db):
+    _load(db)
+    with db.pool.connection() as conn:
+        conn.execute(
+            "insert into events (name, starts_on, ends_on, sales_rise_from, sales_rise_to, multiplier, affected_skus)"
+            " values ('Christmas', '2025-12-24', '2025-12-26', '2025-12-20', '2025-12-26', 2, %s)",
+            ([CREAM],),
+        )
+
+    assert _reply(db, ["Christmas"], as_of=date(2026, 12, 26)) == "Christmas is over, so there is no stock to check for it."
 
 
 def test_no_event_in_the_next_30_days(db):
@@ -510,13 +572,14 @@ def test_a_failed_first_answer_that_retries_as_event_stock_saves_the_codes_text(
     assert scalar(db, "select reply from goals where id = %s", goal_id) == expected
 
 
-def test_an_unknown_event_name_through_handle_goal_asks_what_was_meant(db, monkeypatch):
+def test_an_unknown_event_name_through_handle_goal_gets_the_no_such_event_reply(db, monkeypatch):
     _load(db)
     _faked_model(monkeypatch, context.ChatDecision(answer="event_stock", event_names=["Easter"]))
 
     _, result = _handle(db)
 
-    assert result["reply_view"]["key"] == "ask_what_meant"
+    assert result["reply"] == UNKNOWN_EVENT_REPLY
+    assert result["reply_view"]["key"] == "event_stock"
 
 
 def test_the_ai_is_told_to_use_event_stock_and_never_state_event_figures():

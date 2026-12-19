@@ -222,26 +222,50 @@ def _reply_view() -> dict:
     return {**answers.empty_advice_view(), "key": "event_stock", "links": answers.clean_page_links([INVENTORY_LINK])}
 
 
+def _unknown_name_reply(data: EventStockData, with_list: bool) -> str:
+    text = "We have no Event by that name in our records."
+    if not with_list:
+        return text
+    names = list(dict.fromkeys(event.name for event in data.events if event.state != OVER))
+    if not names:
+        return text
+    listed = names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
+    return f"{text} Our Events are {listed}." if len(names) > 1 else f"{text} Our only Event is {listed}."
+
+
+def _chosen_events(data: EventStockData, event_names: list[str]) -> tuple[list[EventStockEvent], bool]:
+    chosen: list[EventStockEvent] = []
+    unknown = False
+    for wanted in dict.fromkeys(name.strip().casefold() for name in event_names):
+        matching = [event for event in data.events if event.name.strip().casefold() == wanted]
+        if not matching:
+            unknown = True
+            continue
+        current = [event for event in matching if event.state != OVER]
+        chosen.extend(current or matching[:1])
+    return sorted(chosen, key=lambda event: data.events.index(event)), unknown
+
+
 def answer(data: EventStockData, event_names: list[str], sku: str | None = None) -> tuple[str, dict]:
     product = None
     if sku is not None and sku.strip():
         product = _find_sku(data, sku)
         if product is None:
             return answers.ask_what_meant()
-    chosen = data.events
+    unknown = False
     if event_names:
-        wanted = {name.strip().casefold() for name in event_names}
-        known = {event.name.strip().casefold() for event in data.events}
-        if not wanted <= known:
-            return answers.ask_what_meant()
-        chosen = tuple(event for event in data.events if event.name.strip().casefold() in wanted)
+        chosen, unknown = _chosen_events(data, event_names)
+        if not chosen:
+            return _unknown_name_reply(data, True), _reply_view()
     else:
-        chosen = tuple(event for event in chosen if event.state == CHECK)
+        chosen = [event for event in data.events if event.state == CHECK]
         if not chosen:
             return NO_EVENT_REPLY, _reply_view()
         if product is not None:
-            chosen = tuple(event for event in chosen if any(row.sku == product[0] for row in event.rows))
+            chosen = [event for event in chosen if any(row.sku == product[0] for row in event.rows)]
             if not chosen:
                 return f"No Event in the next {EVENT_LOOKAHEAD_DAYS} days tracks {product[1]}.", _reply_view()
     blocks = [_event_block(event, product[0] if product else None, product[1] if product else None) for event in chosen]
+    if unknown:
+        blocks.append(_unknown_name_reply(data, False))
     return "\n\n".join(blocks), _reply_view()
