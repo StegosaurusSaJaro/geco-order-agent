@@ -963,3 +963,60 @@ def test_new_sections_keep_the_snapshot_under_its_cap(db):
     assert len(text) <= MAX_SNAPSHOT_CHARS
     for title in ("Today", "Sales totals", "Event stock check"):
         assert f"## {title}\n" in text
+
+
+def test_event_stock_check_rounds_expected_sales_up_to_whole_units(db, monkeypatch):
+    _load(db)
+    with db.pool.connection() as conn:
+        conn.execute("update products set stock_qty = 0 where sku = 'DRY-CRM-1L'")
+    monkeypatch.setattr(snapshot.calc, "expected_sales", lambda product, events, as_of: Decimal("15.3"))
+
+    line = _check_line(db, "Christmas", "DRY-CRM-1L")
+
+    assert "expected sales 16 for 2026-12-20 to 2026-12-26" in line
+    assert line.endswith(" | short by 16")
+
+
+def test_event_stock_check_runs_to_the_end_of_a_sales_rise_that_outlasts_the_event(db):
+    _load(db)
+    with db.pool.connection() as conn:
+        conn.execute("update events set sales_rise_to = '2027-01-20' where name = 'Christmas'")
+    inputs = store.load_team_inputs(db, TODAY)
+    product = next(p for p in inputs.products if p.sku == "DRY-CRM-1L")
+    expected, end = _expected_through(product, inputs.events, TODAY, date(2027, 1, 20))
+    assert end == date(2027, 1, 23)
+
+    line = _check_line(db, "Christmas", "DRY-CRM-1L")
+
+    assert f"expected sales {_ceil(expected)} for 2026-12-20 to 2027-01-23" in line
+
+
+def test_event_stock_check_counts_stock_on_the_way(db):
+    _load(db)
+    with db.pool.connection() as conn:
+        conn.execute("update products set stock_qty = 5 where sku = 'DRY-CRM-1L'")
+    inputs = store.load_team_inputs(db, TODAY)
+    product = next(p for p in inputs.products if p.sku == "DRY-CRM-1L")
+    expected, _ = _expected_through(product, inputs.events, TODAY, date(2026, 12, 26))
+    on_the_way = 36
+    assert 5 + product.on_the_way_qty < expected <= 5 + product.on_the_way_qty + on_the_way
+    _supplier_order(db, "sent", [("DRY-CRM-1L", 12, 3, 3)], decided=at(2026, 12, 14))
+
+    line = _check_line(db, "Christmas", "DRY-CRM-1L")
+
+    assert f"on the way {normalize_number(str(product.on_the_way_qty + on_the_way))}" in line
+    assert line.endswith(" | enough")
+
+
+def test_event_that_is_over_by_the_first_day_of_the_window_gets_no_check_line(db):
+    _load(db)
+    last_day = date(2026, 12, 26)
+
+    def names(as_of):
+        return {line.split(" | ")[0] for line in _event_check_lines(db, as_of)}
+
+    assert "Christmas" in names(date(2026, 12, 25))
+    assert names(last_day) == {"New Year"}
+    with db.pool.connection() as conn:
+        conn.execute("update events set sales_rise_to = '2026-12-28' where name = 'Christmas'")
+    assert "Christmas" in names(last_day)

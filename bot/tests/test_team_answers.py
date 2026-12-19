@@ -827,3 +827,109 @@ def test_a_tidied_reply_in_the_history_does_not_fail_the_next_answer(db):
 
     assert answers.check_reply(tidied, snap) is None
     assert answers.check_reply(f"We said: {tidied}", snap) is None
+
+
+def test_an_event_figure_beside_the_wrong_event_is_refused(db):
+    _load_sample_files(db)
+    with db.pool.connection() as conn:
+        conn.execute("update products set stock_qty = 5 where sku = 'COF-ARB-1K'")
+    snap = snapshot.build_snapshot(db, BULLET_DAY)
+    product = _product(snap, "COF-ARB-1K")
+    name = product["name"]
+    christmas, new_year = _event_check(snap, "Christmas", "COF-ARB-1K"), _event_check(snap, "New Year", "COF-ARB-1K")
+    short_christmas, short_new_year = (check[3].removeprefix("short by ") for check in (christmas, new_year))
+    assert christmas[0] != new_year[0] and short_christmas != short_new_year
+
+    assert answers.check_reply(f"For Christmas, {name} has expected sales of {christmas[0]}.", snap) is None
+    assert answers.check_reply(f"For Christmas, {name} has expected sales of {new_year[0]}.", snap) is not None
+    assert answers.check_reply(f"For New Year, {name} has expected sales of {new_year[0]}.", snap) is None
+    assert answers.check_reply(f"For New Year, {name} has expected sales of {christmas[0]}.", snap) is not None
+    assert answers.check_reply(f"For Christmas, {name} is short by {short_christmas}.", snap) is None
+    assert answers.check_reply(f"For Christmas, {name} is short by {short_new_year}.", snap) is not None
+    assert answers.check_reply(f"For Christmas, {name} has stock {product['stock']} and a minimum stock of {product['minimum']}.", snap) is None
+    assert answers.check_reply(
+        f"{name} has expected sales of {christmas[0]} for Christmas and {new_year[0]} for New Year.", snap
+    ) is None
+    assert answers.check_reply(f"{name} has expected sales of {new_year[0]}.", snap) is None
+
+
+def test_a_month_that_only_a_partial_reason_names_carries_no_sales_figure(db):
+    snap = _bullet_snapshot(db)
+    year = _sales(snap, "this year so far")
+    total = f"{year['total']} {year['currency']}"
+
+    for reply in (
+        f"In May 2026 we sold {total}.",
+        f"May 2026 had {year['orders']} orders.",
+        f"January 2026 came to {total} from {year['orders']} orders.",
+        f"- In January 2026 there were {year['accounts']} Accounts that ordered.",
+    ):
+        assert answers.check_reply(reply, snap) is not None, reply
+    for reply in (
+        "This is a partial total: no orders on record for January 2026 to May 2026.",
+        f"We have sold {total} so far this year, with no orders on record for January 2026 to May 2026.",
+        "Our records have no orders from January 2026 to May 2026.",
+        f"This year so far we have {year['orders']} orders, and there were none from January 2026 to May 2026.",
+    ):
+        assert answers.check_reply(reply, snap) is None, reply
+
+
+def test_a_year_is_a_label_at_the_start_or_before_total_and_sales(db):
+    snap = _bullet_snapshot(db)
+    year = _sales(snap, "this year so far")
+    last = _sales(snap, "last year")
+
+    for reply in (
+        f"The 2026 total is {year['total']} {year['currency']}.",
+        f"- 2025: {last['total']} {last['currency']}, {last['orders']} orders",
+        f"2026 sales: {year['total']} {year['currency']}.",
+        f"Our records show:\n- 2026: {year['total']} {year['currency']}\n- 2025: {last['total']} {last['currency']}",
+    ):
+        assert answers.check_reply(reply, snap) is None, reply
+    for reply in (
+        "We have 2026 units in stock.",
+        f"The 2025 total is {year['total']} {year['currency']}.",
+        f"- 2026: {last['total']} {last['currency']}",
+        f"2025 sales: {year['total']} {year['currency']}.",
+    ):
+        assert answers.check_reply(reply, snap) is not None, reply
+
+
+def test_other_wordings_of_a_period_take_that_periods_total(db):
+    snap = _bullet_snapshot(db)
+    month, last_month = _sales(snap, "this month so far"), _sales(snap, "last month")
+    year, last_year = _sales(snap, "this year so far"), _sales(snap, "last year")
+    cases = (
+        ("Month to date we sold", month, last_month),
+        ("The month so far we sold", month, last_month),
+        ("The current month total is", month, last_month),
+        ("The year so far we sold", year, last_year),
+        ("This calendar year we sold", year, last_year),
+        ("Last calendar year we sold", last_year, year),
+    )
+
+    for start, true, wrong in cases:
+        assert answers.check_reply(f"{start} {true['total']} {true['currency']}.", snap) is None, start
+        assert answers.check_reply(f"{start} {wrong['total']} {wrong['currency']}.", snap) is not None, start
+
+
+def test_tidy_leaves_an_impossible_date_as_it_is(db):
+    snap = _bullet_snapshot(db)
+
+    assert answers.tidy_reply("Last order 2026-13-40.", snap) == "Last order 2026-13-40."
+    assert answers.tidy_reply("Last order 2026-00-05.", snap) == "Last order 2026-00-05."
+    assert answers.tidy_reply("Last order 2026-02-30 and 2026-12-20.", snap) == "Last order 2026-02-30 and 20 December 2026."
+
+
+def test_a_stock_heading_before_bullets_is_not_a_blank_value(db):
+    snap = _bullet_snapshot(db)
+    cream = _product(snap, "DRY-CRM-1L")
+
+    assert answers.check_reply(f"Stock:\n- {cream['name']}: stock {cream['stock']}.", snap) is None
+
+
+def test_two_thousand_twenty_six_so_far_is_a_year_label(db):
+    snap = _bullet_snapshot(db)
+    year = _sales(snap, "this year so far")
+
+    assert answers.check_reply(f"2026 so far we have sold {year['total']} {year['currency']}.", snap) is None

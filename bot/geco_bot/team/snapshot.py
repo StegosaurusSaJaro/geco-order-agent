@@ -517,6 +517,8 @@ def _event_stock_lines(db: Database, as_of: date) -> list[str]:
         if window is None:
             continue
         horizon = max(row["ends_on"], window.sales_rise_to)
+        if horizon < calc.period_window(as_of)[0]:
+            continue
         shifts = [timedelta(days=0)]
         while calc.period_window(as_of + shifts[-1])[1] < horizon:
             shifts.append(shifts[-1] + timedelta(days=calc.DAYS_IN_WEEK))
