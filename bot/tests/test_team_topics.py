@@ -341,7 +341,7 @@ def test_recent_orders_zero_one_many_and_every_status(clean):
     order(clean, acme, "confirmed", "10", "2026-12-10")
     assert text(clean, "recent_orders") == "Here is the most recent order.\n- Acme Cafe: 10.00 USD, confirmed, 10 December 2026"
     statuses = [row["s"] for row in run(clean, "select unnest(enum_range(null::order_status))::text as s")]
-    assert set(statuses) - {"draft"} == set(topics.ORDER_STATUS_WORDS)
+    assert set(statuses) == {"draft", "needs_review", "confirmed", "fulfilled", "cancelled", "expired"}
     for index, status in enumerate(statuses):
         order(clean, acme, status, f"{index + 1}", f"2026-12-{11 + index:02d}")
     order(clean, acme, "confirmed", "500", "2026-12-25")

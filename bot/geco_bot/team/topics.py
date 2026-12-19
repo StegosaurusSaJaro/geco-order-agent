@@ -25,20 +25,8 @@ REVIEW_REASON_WORDS = {
     "price_mismatch": "the price does not match the current price",
     "quantity": "the quantity is unusual for this Account",
 }
-ORDER_STATUS_WORDS = {
-    "needs_review": "held for review",
-    "confirmed": "confirmed",
-    "fulfilled": "fulfilled",
-    "cancelled": "cancelled",
-    "expired": "expired",
-}
-FLAG_WORDS = {
-    "rate_limited": "sending too many messages",
-    "abuse": "abuse",
-    "spam": "spam",
-    "off_topic": "off topic",
-    "injection": "an attempt to change the bot's rules",
-}
+ORDER_STATUS_WORDS = {"needs_review": "held for review"}
+FLAG_WORDS = {"rate_limited": "sending too many messages", "injection": "an attempt to change the bot's rules"}
 QUESTIONS = {
     "brief_today": "What should I do first today?",
     "open_questions": "Any open questions?",
@@ -55,7 +43,6 @@ QUESTIONS = {
     "recent_orders": "What are the latest orders?",
     "account_list": "Who are our Accounts?",
 }
-WHAT_I_CAN_DO_EXAMPLES = ("brief_today", "low_stock", "open_questions", "quiet_accounts", "supplier_orders")
 
 
 @dataclass(frozen=True)
@@ -190,10 +177,6 @@ def _recent_orders(db: Database, as_of: date) -> list[dict]:
     )
 
 
-def _held_reasons(row: dict) -> str:
-    return _and([_words(x, REVIEW_REASON_WORDS) for x in row["review_reasons"]]) or "no reason is recorded"
-
-
 SIMPLE_TOPICS = {
     "open_questions": (
         _open_questions, "/questions", "No Buyer questions are waiting for Staff.",
@@ -203,7 +186,7 @@ SIMPLE_TOPICS = {
     "held_orders": (
         _held_orders, "/orders", "No orders are held for review.",
         lambda n: f"{_is(n, 'order')} held for review.",
-        lambda r, d: f"{_clean(r['name'])}: {_money(r['total'], r['currency'])}, {_day(r['day'])}, held because {_held_reasons(r)}",
+        lambda r, d: f"{_clean(r['name'])}: {_money(r['total'], r['currency'])}, {_day(r['day'])}, held because {_and([_words(x, REVIEW_REASON_WORDS) for x in r['review_reasons']]) or 'no reason is recorded'}",
     ),
     "signups": (
         _signups, "/signups", "No sign-ups are waiting for approval.",
@@ -255,9 +238,8 @@ def _low_products(db: Database, as_of: date) -> list[calc.ProductStock]:
 def _supplier_orders(db: Database, statuses: list[str]) -> list[dict]:
     orders = _query(
         db,
-        "select id, supplier, status, (decided_at at time zone %s)::date as decided_day from supplier_orders"
+        f"select id, supplier, status, (decided_at at time zone '{store.MANILA_TZ}')::date as decided_day from supplier_orders"
         " where status = any(%s) order by created_at, id",
-        store.MANILA_TZ,
         statuses,
     )
     by_order = defaultdict(list)
@@ -300,14 +282,8 @@ def brief_today(db: Database, as_of: date) -> LookupAnswer:
     soon = [e for e in _events(db) if e["ends_on"] >= as_of and (e["starts_on"] - as_of).days <= BRIEF_EVENT_DAYS]
     if soon:
         facts.append(f"{_clean(soon[0]['name'])} {_event_when(soon[0], as_of)} ({_range(soon[0]['starts_on'], soon[0]['ends_on'])}).")
-    sold = _query(
-        db,
-        "select o.currency, sum(o.total) as total, count(*) as orders from orders o"
-        f" where {SOLD_SQL} and {LOCAL_DATE_SQL} between %s::date and %s::date group by o.currency order by o.currency",
-        list(SOLD_STATUSES),
-        as_of.replace(day=1),
-        as_of,
-    )
+    sold_sql = f"select o.currency, sum(o.total) as total, count(*) as orders from orders o where {SOLD_SQL} and {LOCAL_DATE_SQL} between %s::date and %s::date group by o.currency order by o.currency"
+    sold = _query(db, sold_sql, list(SOLD_STATUSES), as_of.replace(day=1), as_of)
     if sold:
         facts.append(f"Sales so far in {as_of:%B %Y}: {_and([_money(r['total'], r['currency']) for r in sold])} from {_count(sum(r['orders'] for r in sold), 'order')}.")
     if len(facts) > MAX_BRIEF_LINES:
@@ -329,16 +305,8 @@ def low_stock(db: Database, as_of: date) -> LookupAnswer:
 
 def quiet_accounts(db: Database, as_of: date) -> LookupAnswer:
     quiet = sorted((b for b in store.load_buyers(db, as_of) if calc.is_quiet_buyer(b)), key=lambda b: (-b.days_since_order, b.name))
-    never = [
-        _clean(r["name"])
-        for r in _query(
-            db,
-            "select c.name from customers c where not exists (select 1 from orders o where o.customer_id = c.id"
-            f" and {SOLD_SQL} and {LOCAL_DATE_SQL} <= %s::date) order by c.name, c.id",
-            list(SOLD_STATUSES),
-            as_of,
-        )
-    ]
+    never_sql = f"select c.name from customers c where not exists (select 1 from orders o where o.customer_id = c.id and {SOLD_SQL} and {LOCAL_DATE_SQL} <= %s::date) order by c.name, c.id"
+    never = [_clean(r["name"]) for r in _query(db, never_sql, list(SOLD_STATUSES), as_of)]
     facts = [f"{_clean(b.name)}: last order {_day(as_of - timedelta(days=b.days_since_order))}, {_count(b.days_since_order, 'day')} ago" for b in quiet]
     sentence = f"{_count(len(quiet), 'Account')} {'has' if len(quiet) == 1 else 'have'} gone quiet, the longest first." if quiet else "No Accounts have gone quiet."
     answer = _answer("quiet_accounts", sentence, facts, "/conversations")
@@ -364,14 +332,11 @@ def supplier_orders(db: Database, as_of: date) -> LookupAnswer:
 
 
 def offers(db: Database, as_of: date) -> LookupAnswer:
-    zone = store.MANILA_TZ
+    zone = f"at time zone '{store.MANILA_TZ}'"
     rows = _query(
         db,
-        "select p.name, o.discount_pct, o.min_completed_orders, (o.starts_at at time zone %s)::date as start_day, (o.ends_at at time zone %s)::date as end_day"
-        " from offers o join products p on p.sku = o.sku where o.active and (o.ends_at at time zone %s)::date >= %s::date order by o.starts_at, o.id",
-        zone,
-        zone,
-        zone,
+        f"select p.name, o.discount_pct, o.min_completed_orders, (o.starts_at {zone})::date as start_day, (o.ends_at {zone})::date as end_day"
+        f" from offers o join products p on p.sku = o.sku where o.active and (o.ends_at {zone})::date >= %s::date order by o.starts_at, o.id",
         as_of,
     )
     if not rows:
@@ -413,7 +378,7 @@ def account_list(db: Database, as_of: date) -> LookupAnswer:
 
 def what_i_can_do(db: Database, as_of: date) -> LookupAnswer:
     sentence = "I can look up what is waiting for Staff, stock, Accounts, orders, Offers and Events. You could ask:"
-    return _answer("what_i_can_do", sentence, [QUESTIONS[key] for key in WHAT_I_CAN_DO_EXAMPLES], "/orders")
+    return _answer("what_i_can_do", sentence, [QUESTIONS[key] for key in ("brief_today", "low_stock", "open_questions", "quiet_accounts", "supplier_orders")], "/orders")
 
 
 TOPIC_ANSWERS = {
