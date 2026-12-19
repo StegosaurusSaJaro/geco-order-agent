@@ -60,10 +60,11 @@ from (select distinct customer_id from sample_buyers) b
 cross join (
   select generate_series('2025-12-01'::date, '2025-12-31'::date, interval '7 days')::date, '2025-12-31'::date
   union all
-  select generate_series('2026-06-01'::date, '2026-11-30'::date, interval '7 days')::date, '2026-11-30'::date
+  select generate_series('2026-06-01'::date, '2026-12-19'::date, interval '7 days')::date, '2026-12-19'::date
 ) as w(day, last_day)
 where exists (select 1 from public.customers c where c.id = b.customer_id)
-  and w.day + ((('x' || substr(md5(b.customer_id::text), 1, 8))::bit(32)::bigint) % 4)::int <= w.last_day;
+  and w.day + ((('x' || substr(md5(b.customer_id::text), 1, 8))::bit(32)::bigint) % 4)::int
+    <= case when b.customer_id in ('10000000-0000-4000-8000-000000000004', '10000000-0000-4000-8000-000000000008', '10000000-0000-4000-8000-000000000101', '10000000-0000-4000-8000-000000000102') then least(w.last_day, '2026-11-30'::date) else w.last_day end;
 
 create temp table sample_medians on commit drop as
 select kind, sku, round(percentile_cont(0.5) within group (order by order_qty)::numeric) as median_qty
