@@ -61,6 +61,15 @@ def _seed_due_receipt(db) -> str:
     return order["id"]
 
 
+def test_config_question_seconds_default(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test-token")
+    monkeypatch.setenv("SUPABASE_DB_URL", "postgresql://postgres@127.0.0.1/test")
+    monkeypatch.delenv("QUESTION_SECONDS", raising=False)
+    assert load_settings().question_seconds == 1.0
+    monkeypatch.setenv("QUESTION_SECONDS", "0.5")
+    assert load_settings().question_seconds == 0.5
+
+
 def test_config_team_seconds_default(monkeypatch):
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test-token")
     monkeypatch.setenv("SUPABASE_DB_URL", "postgresql://postgres@127.0.0.1/test")
@@ -300,7 +309,7 @@ def test_product_covered_by_stock_plus_on_the_way_gets_no_job(db):
     assert "restock:DRY-WHL-1L" not in restock_tasks
 
 
-def test_waiting_question_answered_before_next_job_runs(db, monkeypatch):
+def test_team_pass_leaves_waiting_question_to_question_loop(db, monkeypatch):
     _seed_prototype(db)
     _clear_team(db)
 
@@ -310,28 +319,16 @@ def test_waiting_question_answered_before_next_job_runs(db, monkeypatch):
     j2 = store.create_job(db, goal_id, "restock", "restock:DRY-CRM-1L", "low stock")
     q_id = staff_call(db, "select create_goal('question', 'What is running low?', 'What is running low?')")
 
-    events_order: list[str] = []
-    orig_handle_goal = runner.handle_goal
-    orig_run_next_job = runner.run_next_job
-
-    def wrapped_handle(d, gid, as_of=None):
-        events_order.append(f"goal:{gid}")
-        return orig_handle_goal(d, gid, as_of=as_of)
-
-    def wrapped_run(d, as_of=None):
-        events_order.append("job")
-        return orig_run_next_job(d, as_of=as_of)
-
-    monkeypatch.setattr(runner, "handle_goal", wrapped_handle)
-    monkeypatch.setattr(runner, "run_next_job", wrapped_run)
     monkeypatch.setattr(agents, "run_job", lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("offline")))
 
     result = runner.run_team_pass(db, now=AS_OF_NOW, business_days=ALL_DAYS)
-    assert q_id in result["answered"]
-    assert events_order == [f"goal:{q_id}", "job"]
-    assert scalar(db, "select answered_at is not null from goals where id = %s", q_id) is True
+    assert result["answered"] == []
+    assert scalar(db, "select answered_at is null from goals where id = %s", q_id) is True
     assert scalar(db, "select status from jobs where id = %s", j1) == "completed"
     assert scalar(db, "select status from jobs where id = %s", j2) == "queued"
+
+    assert runner.answer_next_question(db, now=AS_OF_NOW) == q_id
+    assert scalar(db, "select answered_at is not null from goals where id = %s", q_id) is True
 
 
 def test_opening_text_variants_and_finished_turn(db, monkeypatch):
@@ -487,8 +484,8 @@ def test_failed_waiting_question_gets_fixed_reply_and_no_retry(db, monkeypatch):
         raise RuntimeError("transient error")
 
     monkeypatch.setattr(team_answers, "answer_question", boom)
-    runner.run_team_pass(db, now=AS_OF_NOW, business_days=())
-    runner.run_team_pass(db, now=AS_OF_NOW, business_days=())
+    assert runner.answer_next_question(db, now=AS_OF_NOW) == q_id
+    assert runner.answer_next_question(db, now=AS_OF_NOW) is None
 
     row = store.load_goal(db, q_id)
     assert calls["n"] == 1

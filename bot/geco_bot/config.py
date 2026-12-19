@@ -26,6 +26,7 @@ class Settings:
     business_end_hour: int = 17
     business_timezone: str = "Asia/Manila"
     team_seconds: float = 5.0
+    question_seconds: float = 1.0
 
 
 def load_settings() -> Settings:
@@ -51,4 +52,5 @@ def load_settings() -> Settings:
         business_end_hour=int(os.environ.get("BUSINESS_END_HOUR") or "17"),
         business_timezone=os.environ.get("BUSINESS_TIMEZONE") or "Asia/Manila",
         team_seconds=float(os.environ.get("TEAM_SECONDS") or "5"),
+        question_seconds=float(os.environ.get("QUESTION_SECONDS") or "1"),
     )

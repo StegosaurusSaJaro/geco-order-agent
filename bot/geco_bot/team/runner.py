@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from datetime import date, datetime
 import logging
 import threading
@@ -5,7 +6,7 @@ from typing import Literal, NotRequired, TypedDict
 from zoneinfo import ZoneInfo
 
 from geco_bot.db import Database
-from geco_bot.team import agents, answers, calc, changes, context, snapshot, store
+from geco_bot.team import agents, answers, batch, calc, changes, context, snapshot, store
 
 log = logging.getLogger(__name__)
 
@@ -14,6 +15,9 @@ MAX_TASK_LEN = 60
 MAX_ACTION_LEN = 200
 MAX_REASON_LEN = 300
 MAX_PLAN_ITEMS = 20
+ANSWERED = "answered"
+FALLBACK = "fallback"
+STUCK = "stuck"
 
 
 class PlanItemView(TypedDict):
@@ -120,6 +124,31 @@ def _apply_operations_items(output: agents.OperationsOutput, fixed_plan: ReplyVi
     return ReplyView(advice_only=True, items=selected_items, missed_work=fixed_plan["missed_work"], refused_items=[])
 
 
+@dataclass(frozen=True)
+class QuestionContext:
+    inputs: store.TeamInputs
+    typed_confirmation: bool = False
+    snap: snapshot.Snapshot | None = None
+    briefing: context.BriefingData | None = None
+
+
+def _question_loader(goal: dict, as_of: date):
+    def load(source) -> QuestionContext:
+        inputs = store.load_team_inputs(source, as_of)
+        if goal.get("suggested_question") in answers.QUESTION_TO_KEY:
+            return QuestionContext(inputs)
+        if changes.is_bare_confirmation(goal.get("staff_text")) and changes.has_pending_card(source):
+            return QuestionContext(inputs, typed_confirmation=True)
+        try:
+            snap = snapshot.build_snapshot(source, as_of)
+            briefing = context.load_briefing_data(source, as_of, inputs)
+        except Exception:
+            return QuestionContext(inputs)
+        return QuestionContext(inputs, snap=snap, briefing=briefing)
+
+    return load
+
+
 def _answer_from_snapshot(
     db: Database,
     goal: dict,
@@ -127,6 +156,7 @@ def _answer_from_snapshot(
     snap: snapshot.Snapshot,
     decision: context.ChatDecision,
     inputs: store.TeamInputs,
+    briefing: context.BriefingData | None = None,
 ) -> tuple[str, dict] | context.ChatDecision:
     plan = answers.plan_figures(inputs, as_of)
     current = decision
@@ -139,21 +169,23 @@ def _answer_from_snapshot(
         if attempt == answers.MAX_REPLY_RETRIES:
             break
         try:
-            current = context.decide_chat(db, goal, as_of, failure_reason=problem, snapshot_text=snap.text)
+            current = context.decide_chat(db, goal, as_of, failure_reason=problem, snapshot_text=snap.text, data=briefing)
         except Exception:
             break
     return answers.could_not_answer()
 
 
-def handle_goal(db: Database, goal_id: int, as_of: date | None = None) -> dict:
+def handle_goal(db: Database, goal_id: int, as_of: date | None = None, *, goal: dict | None = None) -> dict:
     effective_date = _default_as_of(as_of)
-    goal = store.load_goal(db, goal_id)
+    if goal is None:
+        goal = store.load_goal(db, goal_id)
     if goal is None:
         raise ValueError(f"Goal {goal_id} not found")
     store.mark_goal_picked_up(db, goal_id)
     kind = goal["kind"]
     if kind == "question":
-        inputs = store.load_team_inputs(db, effective_date)
+        loaded = batch.read_together(db, _question_loader(goal, effective_date))
+        inputs = loaded.inputs
         suggested_question = goal.get("suggested_question")
         if suggested_question in answers.QUESTION_TO_KEY:
             key = answers.QUESTION_TO_KEY[suggested_question]
@@ -164,17 +196,19 @@ def handle_goal(db: Database, goal_id: int, as_of: date | None = None) -> dict:
                 reply, reply_view = answers.answer_question(db, key, effective_date, inputs=inputs, staff_text=goal.get("staff_text") or "")
             else:
                 reply, reply_view = answers.answer_question(db, key, effective_date, inputs=inputs)
-        elif changes.is_bare_confirmation(goal.get("staff_text")) and changes.has_pending_card(db):
+        elif loaded.typed_confirmation:
             reply, reply_view = changes.typed_confirmation_reply()
         else:
             try:
-                snap = snapshot.build_snapshot(db, effective_date)
-                decision = context.decide_chat(db, goal, effective_date, snapshot_text=snap.text)
+                snap = loaded.snap
+                if snap is None or loaded.briefing is None:
+                    raise RuntimeError("Business snapshot could not be loaded")
+                decision = context.decide_chat(db, goal, effective_date, snapshot_text=snap.text, data=loaded.briefing)
             except Exception:
                 reply, reply_view = answers.ai_failure_reply()
             else:
                 if decision.answer == "reply":
-                    settled = _answer_from_snapshot(db, goal, effective_date, snap, decision, inputs)
+                    settled = _answer_from_snapshot(db, goal, effective_date, snap, decision, inputs, loaded.briefing)
                     if isinstance(settled, context.ChatDecision):
                         decision = settled
                     else:
@@ -188,7 +222,7 @@ def handle_goal(db: Database, goal_id: int, as_of: date | None = None) -> dict:
                     reason = _validate_operations_output(output, fixed_plan)
                     if reason is not None:
                         try:
-                            retry_decision = context.decide_chat(db, goal, effective_date, failure_reason=reason)
+                            retry_decision = context.decide_chat(db, goal, effective_date, failure_reason=reason, data=loaded.briefing)
                         except Exception:
                             plan_view = fixed_plan
                         else:
@@ -212,7 +246,7 @@ def handle_goal(db: Database, goal_id: int, as_of: date | None = None) -> dict:
                     reply, reply_view = answers.ask_what_meant()
                 else:
                     reply, reply_view = answers.cannot_help()
-        store.save_goal_reply(db, goal_id, reply, reply_view, finished=True)
+        store.save_goal_reply(db, goal_id, reply, reply_view, finished=True, only_if_unanswered=True)
         return {"goal_id": goal_id, "reply": reply, "reply_view": reply_view, "job_ids": []}
     if kind == "goal":
         plan = store.load_latest_question_plan(db, before_goal_id=goal_id)
@@ -548,6 +582,47 @@ def _sync_open_goals(db: Database) -> None:
         sync_goal_turns(db, goal_id)
 
 
+def _handle_waiting_goal(db: Database, goal: dict, as_of: date) -> str:
+    try:
+        handle_goal(db, goal["id"], as_of=as_of, goal=goal)
+        return ANSWERED
+    except Exception:
+        log.exception("Failed to handle waiting goal %s", goal["id"])
+    try:
+        store.mark_goal_picked_up(db, goal["id"])
+        existing_jobs = store.load_goal_jobs(db, goal["id"]) if goal["kind"] == "goal" else []
+        if existing_jobs:
+            store.save_goal_reply(
+                db,
+                goal["id"],
+                f"Work started ({len(existing_jobs)} job(s) queued).",
+                ReplyView(advice_only=False, items=[], missed_work=[], refused_items=[]),
+                finished=False,
+            )
+        else:
+            store.save_goal_reply(
+                db,
+                goal["id"],
+                "Sorry, I could not answer that. Please ask again.",
+                answers.empty_advice_view(),
+                finished=True,
+                only_if_unanswered=goal["kind"] == "question",
+            )
+    except Exception:
+        log.exception("Failed to save fallback reply for goal %s", goal["id"])
+        return STUCK
+    return FALLBACK
+
+
+def answer_next_question(db: Database, now: datetime | None = None, business_timezone: str = "Asia/Manila") -> int | None:
+    goal = store.load_next_waiting_question(db)
+    if goal is None:
+        return None
+    as_of = _local_now(now, business_timezone).astimezone(calc.MANILA_TZ).date()
+    outcome = _handle_waiting_goal(db, goal, as_of)
+    return None if outcome == STUCK else goal["id"]
+
+
 def run_team_pass(
     db: Database,
     now: datetime | None = None,
@@ -563,34 +638,10 @@ def run_team_pass(
     paused = store.load_agents_paused(db)
     answered: list[int] = []
     for goal in store.load_waiting_goals(db):
-        if paused and goal["kind"] != "question":
+        if paused:
             continue
-        try:
-            handle_goal(db, goal["id"], as_of=as_of)
+        if _handle_waiting_goal(db, goal, as_of) == ANSWERED:
             answered.append(goal["id"])
-        except Exception:
-            log.exception("Failed to handle waiting goal %s", goal["id"])
-            try:
-                store.mark_goal_picked_up(db, goal["id"])
-                existing_jobs = store.load_goal_jobs(db, goal["id"]) if goal["kind"] == "goal" else []
-                if existing_jobs:
-                    store.save_goal_reply(
-                        db,
-                        goal["id"],
-                        f"Work started ({len(existing_jobs)} job(s) queued).",
-                        ReplyView(advice_only=False, items=[], missed_work=[], refused_items=[]),
-                        finished=False,
-                    )
-                else:
-                    store.save_goal_reply(
-                        db,
-                        goal["id"],
-                        "Sorry, I could not answer that. Please ask again.",
-                        answers.empty_advice_view(),
-                        finished=True,
-                    )
-            except Exception:
-                log.exception("Failed to save fallback reply for goal %s", goal["id"])
     if store.load_agents_paused(db) or (stop_event is not None and stop_event.is_set()):
         _sync_open_goals(db)
         return {"answered": answered, "opening_id": None, "job": None}
