@@ -119,3 +119,61 @@ export async function approveOrderAction(orderId: string): Promise<ReviewActionS
 export async function rejectOrderAction(orderId: string): Promise<ReviewActionState> {
   return reviewOrder(orderId, 'reject');
 }
+
+export type DeliveryStep = 'out_for_delivery' | 'delivered';
+
+export type DeliveryActionState = {
+  ok: boolean;
+  message: string;
+};
+
+const DELIVERY_SUCCESS_MESSAGES: Record<DeliveryStep, string> = {
+  out_for_delivery: 'Marked out for delivery. The Buyer will be messaged.',
+  delivered: 'Marked delivered. The Buyer will be messaged.',
+};
+
+const DELIVERY_REFUSAL_MESSAGES: Record<string, string> = {
+  not_found: 'Order not found.',
+  not_confirmed: 'Only a confirmed order can be delivered.',
+  not_out: 'Mark the order out for delivery first.',
+  already_out: 'The order is already out for delivery.',
+  already_delivered: 'The order is already delivered.',
+};
+
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isDeliveryStep(value: unknown): value is DeliveryStep {
+  return value === 'out_for_delivery' || value === 'delivered';
+}
+
+export async function deliveryStepAction(
+  orderId: string,
+  step: DeliveryStep
+): Promise<DeliveryActionState> {
+  const { supabase } = await requireUser();
+  if (typeof orderId !== 'string' || !UUID_PATTERN.test(orderId)) {
+    return { ok: false, message: 'Invalid order.' };
+  }
+  if (!isDeliveryStep(step)) {
+    return { ok: false, message: 'Invalid delivery step.' };
+  }
+  const { data, error } = await supabase.rpc('set_delivery_step', {
+    p_order_id: orderId,
+    p_step: step,
+  });
+
+  if (error) {
+    return { ok: false, message: error.message };
+  }
+
+  revalidatePath(`/orders/${orderId}`);
+  revalidatePath('/orders');
+
+  if (data === step) {
+    return { ok: true, message: DELIVERY_SUCCESS_MESSAGES[step] };
+  }
+
+  const reason = typeof data === 'string' ? DELIVERY_REFUSAL_MESSAGES[data] : undefined;
+  return { ok: false, message: reason ?? 'Unexpected delivery response.' };
+}

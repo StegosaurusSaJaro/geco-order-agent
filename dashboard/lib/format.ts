@@ -38,7 +38,14 @@ export function shortId(id: string): string {
   return id.replace(/-/g, '').slice(-8);
 }
 
+const STATUS_LABELS: Record<string, string> = {
+  fulfilled: 'Delivered',
+  out_for_delivery: 'Out for delivery',
+};
+
 export function statusLabel(status: string): string {
+  const fixed = STATUS_LABELS[status];
+  if (fixed) return fixed;
   return status
     .split('_')
     .filter(Boolean)

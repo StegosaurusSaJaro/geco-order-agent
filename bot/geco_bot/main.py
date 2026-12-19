@@ -26,7 +26,7 @@ from telegram.error import BadRequest, Forbidden, NetworkError, TelegramError, T
 from telegram.ext import Application, CallbackQueryHandler, ContextTypes, MessageHandler, filters
 from telegram.request import HTTPXRequest
 
-from geco_bot import answers, curator, followups, learning, onboarding, orders
+from geco_bot import answers, curator, delivery, followups, learning, onboarding, orders
 from geco_bot.config import Settings, load_settings
 from geco_bot.db import Customer, Database
 from geco_bot.reader import Reader, check_lines
@@ -370,6 +370,17 @@ class OrderBot:
         if reading.intent == "follow-up" and not reading.edit_draft and has_draft:
             body, order_id, token = self._render_draft(customer, draft)
             return Reply(join(said, body), order_id, draft_token=token, follow_ups=extra_follow_ups)
+        if reading.intent == "order-status" and not reading.edit_draft:
+            latest = self.db.latest_order_status(customer.id)
+            if has_draft:
+                body, order_id, token = self._render_draft(customer, draft)
+                return Reply(
+                    join(delivery.placed_status_text(latest), body),
+                    order_id,
+                    draft_token=token,
+                    follow_ups=extra_follow_ups,
+                )
+            return Reply(delivery.status_text(latest), follow_ups=extra_follow_ups)
         if (
             reading.intent in DRAFT_REMINDER_INTENTS
             and not reading.edit_draft
@@ -1463,6 +1474,12 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0, team_seconds
                 raise
             except Exception:
                 log.exception("Reject notice poll failed")
+            try:
+                await delivery.process_delivery_notices(application, bot.db)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("Delivery notice poll failed")
             try:
                 await process_answers(application, bot.db, model=bot.reader.models[0])
             except asyncio.CancelledError:

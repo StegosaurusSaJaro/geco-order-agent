@@ -15,6 +15,12 @@ export const ORDER_STATUSES = [
 
 export type OrderStatus = (typeof ORDER_STATUSES)[number];
 
+export const OUT_FOR_DELIVERY = 'out_for_delivery';
+
+export function displayStatus(status: string, outForDeliveryAt: string | null): string {
+  return status === 'confirmed' && outForDeliveryAt ? OUT_FOR_DELIVERY : status;
+}
+
 export type OrderFilters = {
   from: string;
   to: string;
