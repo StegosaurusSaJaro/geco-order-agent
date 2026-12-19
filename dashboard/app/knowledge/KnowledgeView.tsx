@@ -365,8 +365,15 @@ export function KnowledgeView({
     );
   };
 
+  const toEntries = (ids: number[]) =>
+    ids.map((id) => entryById.get(id)).filter((item): item is KnowledgeEntryItem => Boolean(item));
+  const selectedConflicts = selectedEntry ? toEntries(conflictsByEntry.get(selectedEntry.id) ?? []) : [];
+  const selectedRelated = selectedEntry ? toEntries(relatedByEntry.get(selectedEntry.id) ?? []) : [];
+  const settleConfirmsSelected = selectedWaiting && selectedConflicts.length === 1;
+
   const settleSelected = (other: KnowledgeEntryItem, mode: SettleMode) => {
     if (!selectedEntry) return;
+    const confirmedNow = settleConfirmsSelected;
     runAction(
       () =>
         settleAnswersAction({
@@ -377,18 +384,18 @@ export function KnowledgeView({
           otherStatus: other.status,
           keepAnswer: selectedEntry.answer,
           otherAnswer: other.answer,
+          confirmedNow,
         }),
-      mode === 'keep'
-        ? `Kept: ${selectedEntry.title}`
-        : `Marked still correct: ${selectedEntry.title}`,
+      confirmedNow
+        ? mode === 'keep'
+          ? `Kept and confirmed: ${selectedEntry.title}. Buyers now get this answer.`
+          : `Marked still correct and confirmed: ${selectedEntry.title}. Buyers now get this answer.`
+        : mode === 'keep'
+          ? `Kept: ${selectedEntry.title}`
+          : `Marked still correct: ${selectedEntry.title}`,
       null
     );
   };
-
-  const toEntries = (ids: number[]) =>
-    ids.map((id) => entryById.get(id)).filter((item): item is KnowledgeEntryItem => Boolean(item));
-  const selectedConflicts = selectedEntry ? toEntries(conflictsByEntry.get(selectedEntry.id) ?? []) : [];
-  const selectedRelated = selectedEntry ? toEntries(relatedByEntry.get(selectedEntry.id) ?? []) : [];
   const selectedWordings = selectedEntry?.wordings
     ? selectedEntry.wordings.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
     : [];
@@ -601,13 +608,17 @@ export function KnowledgeView({
                       <button type="button" onClick={() => selectEntry(other.id)} className="font-medium text-red-900 underline underline-offset-2 cursor-pointer">{other.title}</button>
                     </div>
                     <p className="mt-1 break-words">“{other.answer}”</p>
-                    <p className="mt-1 text-red-950/80">Settle it before you confirm.</p>
+                    <p className="mt-1 text-red-950/80">
+                      {settleConfirmsSelected
+                        ? 'Settling this also confirms the answer, and Buyers will get it.'
+                        : 'Settle it before you confirm.'}
+                    </p>
                     <div className="mt-2.5 flex flex-wrap gap-2">
                       <Button type="button" disabled={pending} onClick={() => settleSelected(other, 'keep')}>
-                        Keep this one
+                        {settleConfirmsSelected ? 'Keep and confirm this one' : 'Keep this one'}
                       </Button>
                       <Button type="button" variant="outline" disabled={pending} onClick={() => settleSelected(other, 'still_correct')}>
-                        Still correct
+                        {settleConfirmsSelected ? 'Still correct, confirm it' : 'Still correct'}
                       </Button>
                       <Button
                         type="button"

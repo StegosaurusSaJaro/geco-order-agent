@@ -60,7 +60,6 @@ STALE_DRAFT_REPLY = "This draft has changed. Here is the latest one:"
 STALE_EDIT_NOT_SAVED = "Your last change was not saved. Send it again if you still need it."
 REFUSED_EDIT_UNCHANGED = "Your draft is unchanged. To change anything else, send that part again."
 CURATION_SHUTDOWN_TIMEOUT_SECONDS = curator.CURATION_TIMEOUT_SECONDS + 5
-STAFF_ENTRIES_PER_PASS = 5
 STAFF_ENTRY_RETRY_SECONDS = 300
 UNSENT_TIMEOUTS = (httpx.ConnectTimeout, httpx.PoolTimeout)
 
@@ -926,6 +925,14 @@ async def _run_curation(
             curating_ids.discard(item["id"])
 
 
+def _has_pending_curation(app: Application) -> bool:
+    bot_data = getattr(app, "bot_data", None)
+    if not isinstance(bot_data, dict):
+        return False
+    pending = bot_data.get("pending_curations")
+    return bool(pending) and any(not task.done() for task in pending)
+
+
 def _schedule_curation(
     app: Application, db: Database, item: dict, *, model: str, ai_fn, staff_added: bool = False
 ) -> None:
@@ -942,7 +949,14 @@ def _schedule_curation(
     if curating_ids is not None:
         curating_ids.add(question_id)
     task = asyncio.create_task(
-        _run_curation(db, item, model=model, ai_fn=ai_fn, curating_ids=curating_ids, staff_added=staff_added)
+        _run_curation(
+            db,
+            item,
+            model=model,
+            ai_fn=ai_fn,
+            curating_ids=curating_ids,
+            staff_added=staff_added,
+        )
     )
     if pending is not None:
         pending.add(task)
@@ -960,15 +974,16 @@ async def process_answers(
     model: str = "gemini-3.5-flash-lite",
     ai_fn=None,
 ) -> int:
+    if _has_pending_curation(app):
+        return 0
     handled = 0
     while (item := db.claim_due_answer()) is not None:
         handled += 1
         if item.get("kind") == "policy":
             _schedule_curation(app, db, item, model=model, ai_fn=ai_fn)
-    for _ in range(STAFF_ENTRIES_PER_PASS):
-        item = db.claim_staff_entry(STAFF_ENTRY_RETRY_SECONDS)
-        if item is None:
-            break
+            return handled
+    item = db.claim_staff_entry(STAFF_ENTRY_RETRY_SECONDS)
+    if item is not None:
         _schedule_curation(app, db, item, model=model, ai_fn=ai_fn, staff_added=True)
     return handled
 
