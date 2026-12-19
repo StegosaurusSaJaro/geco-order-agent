@@ -1,6 +1,7 @@
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import date
+import logging
 import os
 from pathlib import Path
 import re
@@ -17,6 +18,8 @@ from pydantic import BaseModel
 
 from geco_bot.db import Database
 from geco_bot.team import calc, store
+
+log = logging.getLogger(__name__)
 
 APP_NAME = "geco-bot"
 MAX_LLM_CALLS = 1
@@ -195,6 +198,20 @@ def _build_follow_up_prompt(inputs: store.TeamInputs, as_of: date, job: dict | N
     return "\n".join(lines)
 
 
+def invoke_with_fallback(agent_name: str, instruction: str, prompt: str, schema: type[BaseModel], models: Sequence[str] | None = None, *, validate: Callable[[BaseModel], BaseModel] | None = None) -> BaseModel:
+    candidate_models = list(models) if models is not None else [os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite"), os.environ.get("GEMINI_FALLBACK_MODEL", "gemini-3.1-flash-lite")]
+    last_error: Exception | None = None
+    for model in candidate_models:
+        try:
+            result = invoke_llm(agent_name, model, instruction, prompt, schema)
+            return validate(result) if validate is not None else result
+        except Exception as exc:
+            log.warning("Model %s failed for %s: %s", model, agent_name, type(exc).__name__)
+            last_error = exc
+    assert last_error is not None
+    raise last_error
+
+
 def run_job(db: Database, agent: Literal["operations", "restock", "follow_up"], as_of: date, *, job: dict | None = None, failure_reason: str | None = None, instructions: dict[str, str] | None = None, models: Sequence[str] | None = None) -> BaseModel:
     if agent not in AGENT_NAMES:
         raise ValueError(f"Unknown agent: {agent}")
@@ -204,12 +221,4 @@ def run_job(db: Database, agent: Literal["operations", "restock", "follow_up"], 
     builders = {"operations": _build_operations_prompt, "restock": _build_restock_prompt, "follow_up": _build_follow_up_prompt}
     prompt = builders[agent](inputs, as_of, job, failure_reason)
     schema = AGENT_SCHEMAS[agent]
-    candidate_models = list(models) if models is not None else [os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite"), os.environ.get("GEMINI_FALLBACK_MODEL", "gemini-3.1-flash-lite")]
-    last_error: Exception | None = None
-    for model in candidate_models:
-        try:
-            return invoke_llm(agent, model, instruction, prompt, schema)
-        except Exception as exc:
-            last_error = exc
-    assert last_error is not None
-    raise last_error
+    return invoke_with_fallback(agent, instruction, prompt, schema, models)
