@@ -17,6 +17,7 @@ MANILA = ZoneInfo("Asia/Manila")
 BIZ_NOW = datetime(2026, 12, 16, 9, 0, tzinfo=MANILA)
 AS_OF_NOW = datetime(AS_OF.year, AS_OF.month, AS_OF.day, 9, 0, tzinfo=MANILA)
 MAX_TRIPS_BEFORE_AI = 10
+TRIPS_BEFORE_EVENT_STOCK = 9
 TYPED_QUESTION = "How are Whipping Cream sales this month?"
 POLL_ROUNDS = 150
 POLL_SECONDS = 0.02
@@ -71,6 +72,22 @@ def test_typed_question_reaches_the_ai_in_a_few_trips(db, monkeypatch):
 
     assert len(trips_at_call) == 1
     assert trips_at_call[0] <= MAX_TRIPS_BEFORE_AI, f"{trips_at_call[0]} trips before the AI call"
+
+
+def test_the_event_stock_reads_add_no_trip(db, monkeypatch):
+    _seed_prototype(db)
+    goal_id = _ask(db)
+    counter = TripCounter(monkeypatch)
+    trips_at_call: list[int] = []
+
+    def fake_invoke(agent_name, model, instruction, prompt, schema):
+        trips_at_call.append(counter.total)
+        return context.ChatDecision(answer="cannot_help")
+
+    monkeypatch.setattr(agents, "invoke_llm", fake_invoke)
+    runner.handle_goal(db, goal_id, AS_OF)
+
+    assert trips_at_call == [TRIPS_BEFORE_EVENT_STOCK]
 
 
 def test_retry_reloads_nothing(db, monkeypatch):

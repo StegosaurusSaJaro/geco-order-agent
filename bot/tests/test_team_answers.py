@@ -587,11 +587,6 @@ def _product(snap, sku):
     }
 
 
-def _event_check(snap, event, sku):
-    line = next(line for line in snap.text.splitlines() if line.startswith(f"{event} | ") and f"(SKU {sku})" in line)
-    return re.search(r"expected sales (\S+) for (\S+) to (\S+) \| (.+)$", line).groups()
-
-
 def test_bulleted_answer_with_true_figures_is_accepted(db):
     snap = _bullet_snapshot(db)
     month = _sales(snap, "this month so far")
@@ -608,14 +603,12 @@ def test_bulleted_answer_with_true_figures_is_accepted(db):
     assert answers.check_reply(reply, snap) is None
 
 
-def test_bullets_about_stock_and_the_event_check_are_accepted(db):
+def test_bullets_about_stock_are_accepted(db):
     snap = _bullet_snapshot(db)
     cream = _product(snap, "DRY-CRM-1L")
-    expected, start, end, verdict = _event_check(snap, "Christmas", "DRY-CRM-1L")
     reply = (
         "Items with low stock:\n"
         f"- {cream['name']}: stock {cream['stock']} against a minimum stock of {cream['minimum']}.\n"
-        f"- {cream['name']} expected sales {expected} for {start} to {end}, {verdict}.\n"
         "Please check items under their minimum stock."
     )
 
@@ -660,17 +653,6 @@ def test_a_figure_from_another_products_line_is_refused(db):
 
     assert answers.check_reply(f"- {cream['name']}: stock {cream['stock']}.", snap) is None
     assert answers.check_reply(f"- {cream['name']}: stock {butter['stock']}.", snap) is not None
-
-
-def test_an_event_figure_from_another_products_line_is_refused(db):
-    snap = _bullet_snapshot(db)
-    cream = _product(snap, "DRY-CRM-1L")
-    espresso = _event_check(snap, "Christmas", "COF-ARB-1K")
-    cream_check = _event_check(snap, "Christmas", "DRY-CRM-1L")
-    assert espresso[0] != cream_check[0]
-
-    assert answers.check_reply(f"- {cream['name']} expected sales {cream_check[0]} for {cream_check[1]} to {cream_check[2]}.", snap) is None
-    assert answers.check_reply(f"- {cream['name']} expected sales {espresso[0]} for {espresso[1]} to {espresso[2]}.", snap) is not None
 
 
 def test_a_figure_from_another_accounts_line_is_refused(db):
@@ -829,28 +811,18 @@ def test_a_tidied_reply_in_the_history_does_not_fail_the_next_answer(db):
     assert answers.check_reply(f"We said: {tidied}", snap) is None
 
 
-def test_an_event_figure_beside_the_wrong_event_is_refused(db):
+def test_a_product_and_an_event_in_one_sentence_use_only_their_own_lines(db):
     _load_sample_files(db)
-    with db.pool.connection() as conn:
-        conn.execute("update products set stock_qty = 5 where sku = 'COF-ARB-1K'")
     snap = snapshot.build_snapshot(db, BULLET_DAY)
     product = _product(snap, "COF-ARB-1K")
     name = product["name"]
-    christmas, new_year = _event_check(snap, "Christmas", "COF-ARB-1K"), _event_check(snap, "New Year", "COF-ARB-1K")
-    short_christmas, short_new_year = (check[3].removeprefix("short by ") for check in (christmas, new_year))
-    assert christmas[0] != new_year[0] and short_christmas != short_new_year
+    cream = _product(snap, "DRY-CRM-1L")
+    assert cream["stock"] != product["stock"]
 
-    assert answers.check_reply(f"For Christmas, {name} has expected sales of {christmas[0]}.", snap) is None
-    assert answers.check_reply(f"For Christmas, {name} has expected sales of {new_year[0]}.", snap) is not None
-    assert answers.check_reply(f"For New Year, {name} has expected sales of {new_year[0]}.", snap) is None
-    assert answers.check_reply(f"For New Year, {name} has expected sales of {christmas[0]}.", snap) is not None
-    assert answers.check_reply(f"For Christmas, {name} is short by {short_christmas}.", snap) is None
-    assert answers.check_reply(f"For Christmas, {name} is short by {short_new_year}.", snap) is not None
     assert answers.check_reply(f"For Christmas, {name} has stock {product['stock']} and a minimum stock of {product['minimum']}.", snap) is None
-    assert answers.check_reply(
-        f"{name} has expected sales of {christmas[0]} for Christmas and {new_year[0]} for New Year.", snap
-    ) is None
-    assert answers.check_reply(f"{name} has expected sales of {new_year[0]}.", snap) is None
+    assert answers.check_reply(f"For Christmas, {name} has stock {cream['stock']}.", snap) is not None
+    assert answers.check_reply(f"For Christmas, {name} has expected sales of 41.", snap) is not None
+    assert answers.check_reply(f"For New Year, {name} has expected sales of 78.", snap) is not None
 
 
 def test_a_month_that_only_a_partial_reason_names_carries_no_sales_figure(db):

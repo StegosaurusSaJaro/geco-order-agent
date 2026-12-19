@@ -1,11 +1,11 @@
 from dataclasses import dataclass
 import calendar
 from datetime import date, timedelta
-from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Decimal
 import re
 
 from geco_bot.db import Database
-from geco_bot.team import calc, store
+from geco_bot.team import store
 from geco_bot.team.agents import sanitize_prompt_name
 
 MAX_SNAPSHOT_CHARS = 40000
@@ -20,7 +20,6 @@ MONTHS_PER_YEAR = 12
 PERCENT = Decimal(100)
 NUMBER_PATTERN = re.compile(r"\d+(?:\.\d+)?")
 LOCAL_DATE_SQL = f"(coalesce(o.confirmed_at, o.created_at) at time zone '{store.MANILA_TZ}')::date"
-EVENT_LOOKAHEAD_DAYS = 30
 MAX_TODAY_NAMES = 5
 
 
@@ -497,56 +496,6 @@ def _today_lines(db: Database) -> list[str]:
     return lines
 
 
-def _whole_units(value: Decimal) -> str:
-    return _fmt(value.to_integral_value(rounding=ROUND_CEILING))
-
-
-def _event_stock_lines(db: Database, as_of: date) -> list[str]:
-    products = {p.sku: p for p in store.load_products(db, as_of)}
-    windows = store.load_events(db)
-    rows = _query(
-        db,
-        "select id, name, starts_on, ends_on from events where starts_on <= %s::date and ends_on >= %s::date order by starts_on, id",
-        as_of + timedelta(days=EVENT_LOOKAHEAD_DAYS),
-        as_of,
-    )
-    by_id = {window.id: window for window in windows}
-    lines = []
-    for row in rows:
-        window = by_id.get(row["id"])
-        if window is None:
-            continue
-        horizon = max(row["ends_on"], window.sales_rise_to)
-        if horizon < calc.period_window(as_of)[0]:
-            continue
-        shifts = [timedelta(days=0)]
-        while calc.period_window(as_of + shifts[-1])[1] < horizon:
-            shifts.append(shifts[-1] + timedelta(days=calc.DAYS_IN_WEEK))
-        period_start = calc.period_window(as_of)[0]
-        period_end = calc.period_window(as_of + shifts[-1])[1]
-        for sku in sorted(window.affected_skus):
-            product = products.get(sku)
-            if product is None:
-                continue
-            expected = sum((calc.expected_sales(product, windows, as_of + shift) for shift in shifts), Decimal(0))
-            available = product.stock_qty + product.on_the_way_qty
-            verdict = "enough" if available >= expected else f"short by {_whole_units(expected - available)}"
-            lines.append(
-                " | ".join(
-                    [
-                        _clean(row["name"]),
-                        f"{_clean(product.name)} (SKU {_clean(product.sku)})",
-                        f"stock {_fmt(product.stock_qty)}",
-                        f"on the way {_fmt(product.on_the_way_qty)}",
-                        f"expected sales {_whole_units(expected)} for {period_start} to {period_end}",
-                        verdict,
-                    ]
-                )
-            )
-    return lines
-
-
-
 def _section(title: str, lines: list[str]) -> str:
     return "\n".join([f"## {title}", *(lines or ["none"])])
 
@@ -560,7 +509,6 @@ def build_snapshot(db: Database, as_of: date) -> Snapshot:
     recent = _recent_order_lines(db, as_of)
     today = _today_lines(db)
     sales_totals = _sales_total_lines(db, as_of)
-    event_stock = _event_stock_lines(db, as_of)
 
     def render(account_lines: list[str], recent_lines: list[str], note: str | None) -> str:
         sections = [
@@ -570,7 +518,6 @@ def build_snapshot(db: Database, as_of: date) -> Snapshot:
             _section("Accounts", account_lines),
             _section("Offers", offers),
             _section("Events", events),
-            _section("Event stock check", event_stock),
             _section("Supplier orders", supplier),
             _section("Recent orders", recent_lines),
         ]

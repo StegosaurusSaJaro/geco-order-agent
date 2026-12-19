@@ -1,11 +1,11 @@
 from datetime import date, datetime, timedelta, timezone
-from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Decimal
 import itertools
 import re
 import uuid
 
 from conftest import REPO, scalar
-from geco_bot.team import answers, calc, snapshot, store
+from geco_bot.team import answers, snapshot
 from geco_bot.team.snapshot import MAX_SNAPSHOT_CHARS, build_snapshot, normalize_number
 
 SAMPLE_SQL = REPO / "supabase/capstone_sample.sql"
@@ -355,7 +355,7 @@ SEVENTH_SKU = "DRY-EGG-30"
 KAPE = "10000000-0000-4000-8000-000000000001"
 BISTRO = "10000000-0000-4000-8000-000000000004"
 CRESTVIEW = "10000000-0000-4000-8000-000000000008"
-HEADINGS = ["Today", "Sales totals", "Products", "Accounts", "Offers", "Events", "Event stock check", "Supplier orders", "Recent orders"]
+HEADINGS = ["Today", "Sales totals", "Products", "Accounts", "Offers", "Events", "Supplier orders", "Recent orders"]
 
 
 def at(year, month, day, hour=12, minute=0):
@@ -880,143 +880,19 @@ def test_today_counts_work_waiting_for_staff(db):
     assert _line_for(lines, "answers waiting to be confirmed") == "answers waiting to be confirmed 1"
 
 
-def _event_check_lines(db, as_of):
-    return _section(build_snapshot(db, as_of).text, "Event stock check")
-
-
-def _expected_through(product, events, as_of, horizon):
-    total = Decimal(0)
-    shift = timedelta(days=0)
-    while True:
-        total += calc.expected_sales(product, events, as_of + shift)
-        if calc.period_window(as_of + shift)[1] >= horizon:
-            return total, calc.period_window(as_of + shift)[1]
-        shift += timedelta(days=7)
-
-
-def _ceil(value):
-    return normalize_number(str(value.to_integral_value(rounding=ROUND_CEILING)))
-
-
-def _check_line(db, event, sku):
-    return _line_for([l for l in _event_check_lines(db, TODAY) if l.startswith(f"{event} |")], f"SKU {sku}")
-
-
-def test_event_stock_check_equals_the_calc_figure_when_enough(db):
-    _load(db)
-    inputs = store.load_team_inputs(db, TODAY)
-    product = next(p for p in inputs.products if p.sku == "DRY-CRM-1L")
-    expected, end = _expected_through(product, inputs.events, TODAY, date(2026, 12, 26))
-
-    line = _check_line(db, "Christmas", "DRY-CRM-1L")
-
-    assert f"expected sales {_ceil(expected)} for 2026-12-20 to {end}" in line
-    assert f"stock {normalize_number(str(product.stock_qty))}" in line
-    assert line.endswith(" | enough")
-    assert product.stock_qty + product.on_the_way_qty >= expected
-
-
-def test_event_stock_check_says_short_by_in_whole_units(db):
-    _load(db)
-    with db.pool.connection() as conn:
-        conn.execute("update products set stock_qty = 5 where sku = 'DRY-CRM-1L'")
-    inputs = store.load_team_inputs(db, TODAY)
-    product = next(p for p in inputs.products if p.sku == "DRY-CRM-1L")
-    expected, _ = _expected_through(product, inputs.events, TODAY, date(2026, 12, 26))
-    assert expected != expected.to_integral_value()
-
-    line = _check_line(db, "Christmas", "DRY-CRM-1L")
-
-    assert line.endswith(f" | short by {_ceil(expected - product.stock_qty - product.on_the_way_qty)}")
-    assert "." not in line.split("expected sales ")[1].split(" for ")[0]
-    assert "stock 5 |" in line
-
-
-def test_event_stock_check_counts_sales_before_and_during_the_event(db):
-    _load(db)
-    with db.pool.connection() as conn:
-        conn.execute("update products set stock_qty = 20 where sku = 'DRY-CRM-1L'")
-    inputs = store.load_team_inputs(db, TODAY)
-    product = next(p for p in inputs.products if p.sku == "DRY-CRM-1L")
-    new_year_week_alone = calc.expected_sales(product, inputs.events, date(2026, 12, 29))
-    total, end = _expected_through(product, inputs.events, TODAY, date(2027, 1, 1))
-    assert new_year_week_alone <= 20 < total
-
-    line = _check_line(db, "New Year", "DRY-CRM-1L")
-
-    assert f"expected sales {_ceil(total)} for 2026-12-20 to {end}" in line
-    assert line.endswith(f" | short by {_ceil(total - 20)}")
-
-
-def test_event_stock_check_covers_only_events_starting_within_30_days(db):
-    _load(db)
-    names = {line.split(" | ")[0] for line in _event_check_lines(db, TODAY)}
-
-    assert names == {"Christmas", "New Year"}
-    assert _event_check_lines(db, date(2027, 4, 15)) == ["none"]
-
-
 def test_new_sections_keep_the_snapshot_under_its_cap(db):
     _load(db)
     text = build_snapshot(db, TODAY).text
 
     assert len(text) <= MAX_SNAPSHOT_CHARS
-    for title in ("Today", "Sales totals", "Event stock check"):
+    for title in ("Today", "Sales totals"):
         assert f"## {title}\n" in text
 
 
-def test_event_stock_check_rounds_expected_sales_up_to_whole_units(db, monkeypatch):
+def test_the_snapshot_holds_no_event_stock_check_or_expected_sales_figure(db):
     _load(db)
-    with db.pool.connection() as conn:
-        conn.execute("update products set stock_qty = 0 where sku = 'DRY-CRM-1L'")
-    monkeypatch.setattr(snapshot.calc, "expected_sales", lambda product, events, as_of: Decimal("15.3"))
+    text = build_snapshot(db, TODAY).text
 
-    line = _check_line(db, "Christmas", "DRY-CRM-1L")
-
-    assert "expected sales 16 for 2026-12-20 to 2026-12-26" in line
-    assert line.endswith(" | short by 16")
-
-
-def test_event_stock_check_runs_to_the_end_of_a_sales_rise_that_outlasts_the_event(db):
-    _load(db)
-    with db.pool.connection() as conn:
-        conn.execute("update events set sales_rise_to = '2027-01-20' where name = 'Christmas'")
-    inputs = store.load_team_inputs(db, TODAY)
-    product = next(p for p in inputs.products if p.sku == "DRY-CRM-1L")
-    expected, end = _expected_through(product, inputs.events, TODAY, date(2027, 1, 20))
-    assert end == date(2027, 1, 23)
-
-    line = _check_line(db, "Christmas", "DRY-CRM-1L")
-
-    assert f"expected sales {_ceil(expected)} for 2026-12-20 to 2027-01-23" in line
-
-
-def test_event_stock_check_counts_stock_on_the_way(db):
-    _load(db)
-    with db.pool.connection() as conn:
-        conn.execute("update products set stock_qty = 5 where sku = 'DRY-CRM-1L'")
-    inputs = store.load_team_inputs(db, TODAY)
-    product = next(p for p in inputs.products if p.sku == "DRY-CRM-1L")
-    expected, _ = _expected_through(product, inputs.events, TODAY, date(2026, 12, 26))
-    on_the_way = 36
-    assert 5 + product.on_the_way_qty < expected <= 5 + product.on_the_way_qty + on_the_way
-    _supplier_order(db, "sent", [("DRY-CRM-1L", 12, 3, 3)], decided=at(2026, 12, 14))
-
-    line = _check_line(db, "Christmas", "DRY-CRM-1L")
-
-    assert f"on the way {normalize_number(str(product.on_the_way_qty + on_the_way))}" in line
-    assert line.endswith(" | enough")
-
-
-def test_event_that_is_over_by_the_first_day_of_the_window_gets_no_check_line(db):
-    _load(db)
-    last_day = date(2026, 12, 26)
-
-    def names(as_of):
-        return {line.split(" | ")[0] for line in _event_check_lines(db, as_of)}
-
-    assert "Christmas" in names(date(2026, 12, 25))
-    assert names(last_day) == {"New Year"}
-    with db.pool.connection() as conn:
-        conn.execute("update events set sales_rise_to = '2026-12-28' where name = 'Christmas'")
-    assert "Christmas" in names(last_day)
+    assert "Event stock check" not in text
+    assert "expected sales" not in text
+    assert "short by" not in text

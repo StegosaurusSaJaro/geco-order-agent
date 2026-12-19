@@ -1,5 +1,5 @@
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
 import re
@@ -530,7 +530,6 @@ class _Entity:
     numbers: frozenset[str]
     dates: frozenset[str]
     own_numbers: frozenset[str] = frozenset()
-    by_event: dict[str, frozenset[str]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, eq=False)
@@ -585,16 +584,9 @@ def _numbers_of(lines) -> frozenset[str]:
     return frozenset().union(*(extract_numbers(_blank_dates(line)) for line in lines))
 
 
-def _entity(kind: str, terms: tuple[str, ...], lines: set[str], event_check_lines: list[str]) -> _Entity:
+def _entity(kind: str, terms: tuple[str, ...], lines: set[str]) -> _Entity:
     own_numbers = _numbers_of(lines)
-    by_event: dict[str, frozenset[str]] = {}
-    if kind == "product":
-        own_numbers = _numbers_of(line for line in lines if line not in event_check_lines)
-        for line in lines:
-            if line in event_check_lines:
-                event = line.split(FIELD_SEPARATOR)[0].strip().lower()
-                by_event[event] = by_event.get(event, frozenset()) | _numbers_of([line])
-    elif kind == "event":
+    if kind == "event":
         own_numbers = _numbers_of(
             FIELD_SEPARATOR.join(part for part in line.split(FIELD_SEPARATOR) if not part.startswith("products ")) for line in lines
         )
@@ -604,7 +596,6 @@ def _entity(kind: str, terms: tuple[str, ...], lines: set[str], event_check_line
         numbers=_numbers_of(lines),
         dates=frozenset().union(*(snapshot_dates(line) for line in lines)),
         own_numbers=own_numbers,
-        by_event=by_event,
     )
 
 
@@ -612,7 +603,7 @@ def _build_catalog(snapshot: Snapshot) -> _Catalog:
     sections = _snapshot_sections(snapshot.text)
     phrase_texts: set[str] = set(sections) | set(PAGE_LINKS.values())
     entity_terms: list[tuple[str, tuple[str, ...], list[str]]] = []
-    offer_like_lines = [*sections.get("Offers", []), *sections.get("Supplier orders", []), *sections.get("Event stock check", [])]
+    offer_like_lines = [*sections.get("Offers", []), *sections.get("Supplier orders", [])]
     for line in sections.get("Products", []):
         fields = line.split(FIELD_SEPARATOR)
         sku = fields[0].removeprefix("SKU ").strip().lower()
@@ -646,7 +637,7 @@ def _build_catalog(snapshot: Snapshot) -> _Catalog:
     merged: dict[tuple[str, tuple[str, ...]], set[str]] = {}
     for kind, terms, lines in entity_terms:
         merged.setdefault((kind, terms), set()).update(lines)
-    entities = [_entity(kind, terms, lines, sections.get("Event stock check", [])) for (kind, terms), lines in merged.items()]
+    entities = [_entity(kind, terms, lines) for (kind, terms), lines in merged.items()]
     phrases = frozenset(tokens for tokens in (_name_tokens(text) for text in phrase_texts) if tokens)
     name_texts = sorted({term for _, terms, _ in entity_terms for term in terms} | phrase_texts, key=len, reverse=True)
     name_pattern = re.compile("|".join(rf"(?<!\w){re.escape(text)}(?!\w)" for text in name_texts if text)) if any(name_texts) else None
@@ -938,7 +929,7 @@ def _entity_number_problems(reply: str, catalog: _Catalog, plan: PlanFigures, al
             product = products[0]
             allowed = product.own_numbers | _period_allowed(sentence, catalog)[1]
             for event in events:
-                allowed |= event.own_numbers | product.by_event.get(event.terms[0], frozenset())
+                allowed |= event.own_numbers
             allowed |= frozenset().union(*(plan.by_name.get(term, frozenset()) for term in product.terms))
             wrong = sorted(reply_numbers(sentence, catalog, allowed) - allowed - already_unknown)
             if wrong:
