@@ -68,8 +68,12 @@ def supplier_order(db, supplier, status, lines, decided=None):
         run(db, "insert into supplier_order_lines (supplier_order_id, sku, pack_size, drafted_packs, approved_packs) values (%s, %s, %s, %s, %s)", so, sku, pack_size, drafted, approved)
 
 
-def event(db, name, start, end, rise_from, rise_to, multiplier="1.50"):
-    run(db, "insert into events (name, starts_on, ends_on, sales_rise_from, sales_rise_to, multiplier) values (%s, %s, %s, %s, %s, %s)", name, start, end, rise_from, rise_to, Decimal(multiplier))
+def event(db, name, start, end, rise_from, rise_to, multiplier="1.50", skus=(OAT,)):
+    run(db, "insert into events (name, starts_on, ends_on, sales_rise_from, sales_rise_to, multiplier, affected_skus) values (%s, %s, %s, %s, %s, %s, %s)", name, start, end, rise_from, rise_to, Decimal(multiplier), list(skus))
+
+
+def offer(db, sku, start, end, pct="10", minimum=0):
+    run(db, "insert into offers (sku, discount_pct, starts_at, ends_at, min_completed_orders) values (%s, %s, %s, %s, %s)", sku, Decimal(pct), start, end, minimum)
 
 
 def stock(db, sku, qty, minimum):
@@ -195,7 +199,7 @@ def test_quiet_accounts_only_never_ordered(clean):
 def test_supplier_orders_zero_one_many(clean):
     assert text(clean, "supplier_orders") == "No supplier orders are waiting for approval or on the way."
     supplier_order(clean, "Dairy Direct", "waiting", [(OAT, 12, 4, None)])
-    assert text(clean, "supplier_orders") == "1 supplier order: 1 waiting for approval.\n- Waiting for approval, Dairy Direct: 4 packs of Oat Milk 1L"
+    assert text(clean, "supplier_orders") == "1 supplier order: 1 waiting for approval.\n- Dairy Direct: waiting for approval, 4 packs of Oat Milk 1L"
     run(clean, "update products set supplier_days = 3 where sku = %s", ARABICA)
     run(clean, "update products set supplier_days = 5 where sku = 'SAU-CAR-750'")
     supplier_order(clean, "Bean Co", "sent", [(ARABICA, 10, 3, 3), ("SAU-CAR-750", 6, 2, 1)], at("2026-12-18"))
@@ -204,9 +208,9 @@ def test_supplier_orders_zero_one_many(clean):
     supplier_order(clean, None, "waiting", [])
     assert text(clean, "supplier_orders") == (
         "3 supplier orders: 2 waiting for approval and 1 on the way.\n"
-        "- Waiting for approval, Dairy Direct: 4 packs of Oat Milk 1L\n"
-        "- Waiting for approval, supplier not recorded: no products\n"
-        "- On the way, Bean Co: 3 packs of House Espresso Arabica Beans and 1 pack of Salted Caramel Syrup 750ml, expected about 23 December 2026"
+        "- Dairy Direct: waiting for approval, 4 packs of Oat Milk 1L\n"
+        "- Supplier not recorded: waiting for approval, no products\n"
+        "- Bean Co: on the way, 3 packs of House Espresso Arabica Beans and 1 pack of Salted Caramel Syrup 750ml, expected about 23 December 2026"
     )
 
 
@@ -221,19 +225,19 @@ def test_offers_zero_one_many(clean):
         run(clean, "insert into offers (sku, discount_pct, starts_at, ends_at, min_completed_orders, active) values (%s, %s, %s, %s, %s, %s)", sku, Decimal(pct), at(start, "00:00"), at(end, "23:59"), minimum, active)
     assert text(clean, "offers") == (
         "2 Offers: 1 running now and 1 coming.\n"
-        "- Running now, Oat Milk 1L: 10% off, 15 to 31 December 2026, at least 2 completed orders\n"
-        "- Coming, House Espresso Arabica Beans: 15% off, 2 to 8 January 2027, no minimum of completed orders"
+        "- Oat Milk 1L: 10% off, running now, 15 to 31 December 2026, at least 2 completed orders\n"
+        "- House Espresso Arabica Beans: 15% off, coming, 2 to 8 January 2027, no minimum of completed orders"
     )
     run(clean, "update offers set min_completed_orders = 1 where sku = %s", OAT)
     run(clean, "update offers set ends_at = %s where sku = %s", at("2027-01-03", "23:59"), OAT)
-    assert "- Running now, Oat Milk 1L: 10% off, 15 December 2026 to 3 January 2027, at least 1 completed order\n" in text(clean, "offers") + "\n"
+    assert "- Oat Milk 1L: 10% off, running now, 15 December 2026 to 3 January 2027, at least 1 completed order\n" in text(clean, "offers") + "\n"
 
 
 def test_events_zero_one_many(clean):
     assert text(clean, "events") == "No Events are coming, and none ended in the last 30 days."
     event(clean, "Christmas", "2026-12-24", "2026-12-26", "2026-12-20", "2026-12-26")
     assert text(clean, "events") == (
-        "1 Event is coming or on now.\n- Coming, Christmas: starts in 4 days, 24 to 26 December 2026; sales expected at 1.5 times the usual from 20 to 26 December 2026"
+        "1 Event is coming or on now.\n- Christmas: starts in 4 days, 24 to 26 December 2026; sales expected at 1.5 times the usual for Oat Milk 1L from 20 to 26 December 2026"
     )
     event(clean, "Fiesta", "2026-12-08", "2026-12-10", "2026-12-06", "2026-12-10", "2")
     event(clean, "Old Fair", "2026-10-01", "2026-10-02", "2026-10-01", "2026-10-02")
@@ -241,10 +245,10 @@ def test_events_zero_one_many(clean):
     event(clean, "Right Now", "2026-12-19", "2026-12-21", "2026-12-19", "2026-12-21", "1.25")
     assert text(clean, "events") == (
         "3 Events are coming or on now. 1 Event ended in the last 30 days.\n"
-        "- Coming, Right Now: is on now, 19 to 21 December 2026; sales expected at 1.25 times the usual from 19 to 21 December 2026\n"
-        "- Coming, Tomorrow Day: starts tomorrow, 21 December 2026; sales expected at 3 times the usual from 21 December 2026\n"
-        "- Coming, Christmas: starts in 4 days, 24 to 26 December 2026; sales expected at 1.5 times the usual from 20 to 26 December 2026\n"
-        "- Past, Fiesta: ended 10 days ago, 8 to 10 December 2026"
+        "- Right Now: is on now, 19 to 21 December 2026; sales expected at 1.25 times the usual for Oat Milk 1L from 19 to 21 December 2026\n"
+        "- Tomorrow Day: starts tomorrow, 21 December 2026; sales expected at 3 times the usual for Oat Milk 1L from 21 December 2026\n"
+        "- Christmas: starts in 4 days, 24 to 26 December 2026; sales expected at 1.5 times the usual for Oat Milk 1L from 20 to 26 December 2026\n"
+        "- Fiesta: ended 10 days ago, 8 to 10 December 2026"
     )
 
 
@@ -391,28 +395,39 @@ def test_brief_today_one_of_each_and_the_rest(clean):
     )
 
 
-def test_brief_today_starts_with_the_next_thing_and_caps_at_seven_lines(clean):
+def test_brief_today_starts_with_the_next_thing_and_never_hides_a_line(clean):
     bistro = account(clean, "Bistro Verde")
     order(clean, bistro, "needs_review", "100", "2026-12-19", ["total"])
     assert text(clean, "brief_today") == "Start with the held order from Bistro Verde: it does not go through until Staff approve or reject it.\n- 1 order is held for review."
+    assert answer_topic(clean, "brief_today", AS_OF).links == ["/orders"]
     supplier_order(clean, "Dairy Direct", "waiting", [(OAT, 12, 4, None)])
     run(clean, "insert into signups (telegram_user_id, telegram_chat_id, status, business_name, submitted_at) values (1, 1, 'pending', 'New Co', %s)", at("2026-12-19"))
     run(clean, "insert into screening_log (telegram_user_id, decision, reason, latency_ms, status) values (9, 'spam', 'x', 1, 'held')")
-    run(clean, "insert into knowledge_entries (title, topic, answer, audience, source, status, check_again_on) values ('T', 't', 'a', 'buyers', 's', 'unconfirmed', '2027-06-01')")
+    run(clean, "insert into screening_log (telegram_user_id, decision, reason, latency_ms, status) values (10, 'spam', 'x', 1, 'held')")
+    run(clean, "insert into knowledge_entries (title, topic, answer, audience, source, status, check_again_on) values ('T', 't', 'a', 'buyers', 's', 'unconfirmed', '2026-01-01')")
     question(clean, bistro, "Hello?", at("2026-12-19"))
     stock(clean, OAT, 5, 20)
     event(clean, "Christmas", "2026-12-24", "2026-12-26", "2026-12-20", "2026-12-26")
     order(clean, bistro, "confirmed", "250.50", "2026-12-05")
-    lines = text(clean, "brief_today").splitlines()
-    assert lines[0].startswith("Start with the oldest Buyer question")
-    assert len(lines) == 7 and lines[-1] == "- And 4 more."
-    assert lines[1:6] == [
-        "- 1 Buyer question is waiting for an answer (the oldest, from Bistro Verde, was asked yesterday at 12:00).",
-        "- 1 order is held for review.",
-        "- 1 supplier order is waiting for approval.",
-        "- 1 sign-up is waiting for approval.",
-        "- 1 flagged message is waiting for review.",
-    ]
+    result = answer_topic(clean, "brief_today", AS_OF)
+    assert result.links == ["/questions"]
+    assert result.text == (
+        "Start with the oldest Buyer question, from Bistro Verde: a Buyer is waiting for an answer.\n"
+        "- 1 Buyer question is waiting for an answer (the oldest, from Bistro Verde, was asked yesterday at 12:00).\n"
+        "- 1 order is held for review.\n"
+        "- 1 supplier order is waiting for approval.\n"
+        "- Also waiting: 1 sign-up, 2 flagged messages and 1 answer to confirm.\n"
+        "- 1 product is under its minimum stock.\n"
+        "- Christmas starts in 4 days (24 to 26 December 2026).\n"
+        "- Sales so far in December 2026: 250.50 USD from 1 order."
+    )
+
+
+def test_brief_today_first_line_never_claims_buyers_already_get_a_saved_answer(clean):
+    run(clean, "insert into knowledge_entries (title, topic, answer, audience, source, status, check_again_on) values ('Old', 't', 'a', 'buyers', 's', 'unconfirmed', '2026-01-01')")
+    result = answer_topic(clean, "brief_today", AS_OF)
+    assert result.text == "Start with the saved answers: Staff should check they are right.\n- Also waiting: 1 answer to confirm."
+    assert result.links == ["/knowledge"]
 
 
 def test_brief_today_names_every_event_in_the_next_14_days(clean):
@@ -431,3 +446,159 @@ def test_quiet_accounts_no_orders_at_all_ignores_accounts_with_any_real_order(cl
     order(clean, drafted, "draft", "10", "2026-12-15")
     account(clean, "Nothing")
     assert text(clean, "quiet_accounts") == "No Accounts have gone quiet.\n- No orders at all, 2 Accounts: Draft Only and Nothing"
+
+
+def product_names(db, count):
+    rows = run(db, "select sku, name from products where active order by sku limit %s", count)
+    return [r["sku"] for r in rows], [r["name"] for r in rows]
+
+
+def test_events_name_their_products_and_claim_no_rise_without_any(clean):
+    event(clean, "Quiet Day", "2026-12-22", "2026-12-23", "2026-12-22", "2026-12-23", "2", skus=())
+    assert text(clean, "events") == "1 Event is coming or on now.\n- Quiet Day: starts in 2 days, 22 to 23 December 2026"
+    skus, names = product_names(clean, 5)
+    run(clean, "truncate events")
+    event(clean, "Four", "2026-12-22", "2026-12-23", "2026-12-21", "2026-12-23", "2", skus=skus[:4])
+    event(clean, "Five", "2026-12-24", "2026-12-25", "2026-12-23", "2026-12-25", "2", skus=skus)
+    lines = text(clean, "events").splitlines()
+    assert lines[1] == f"- Four: starts in 2 days, 22 to 23 December 2026; sales expected at 2 times the usual for {', '.join(names[:3])} and {names[3]} from 21 to 23 December 2026"
+    assert lines[2] == f"- Five: starts in 4 days, 24 to 25 December 2026; sales expected at 2 times the usual for {', '.join(names[:3])} and 2 more products from 23 to 25 December 2026"
+
+
+def test_events_edges_of_coming_and_past(clean):
+    event(clean, "Ends Today", "2026-12-18", "2026-12-20", "2026-12-18", "2026-12-20")
+    event(clean, "Thirty Ago", "2026-11-19", "2026-11-20", "2026-11-19", "2026-11-20")
+    event(clean, "Thirty One Ago", "2026-11-18", "2026-11-19", "2026-11-18", "2026-11-19")
+    event(clean, "Older Past", "2026-12-08", "2026-12-10", "2026-12-08", "2026-12-10")
+    event(clean, "Newer Past", "2026-12-14", "2026-12-15", "2026-12-14", "2026-12-15")
+    assert text(clean, "events").splitlines() == [
+        "1 Event is coming or on now. 3 Events ended in the last 30 days.",
+        "- Ends Today: is on now, 18 to 20 December 2026; sales expected at 1.5 times the usual for Oat Milk 1L from 18 to 20 December 2026",
+        "- Newer Past: ended 5 days ago, 14 to 15 December 2026",
+        "- Older Past: ended 10 days ago, 8 to 10 December 2026",
+        "- Thirty Ago: ended 30 days ago, 19 to 20 November 2026",
+    ]
+
+
+def test_moment_is_now_held_inside_the_day():
+    now = at("2026-12-20", "15:30")
+    assert topics._moment(date(2026, 12, 20), now) == now
+    assert topics._moment(date(2026, 12, 10), now) == at("2026-12-11", "00:00") - timedelta(microseconds=1)
+    assert topics._moment(date(2026, 12, 25), now) == at("2026-12-25", "00:00")
+
+
+def test_offers_running_means_running_at_this_moment_on_a_past_day(clean):
+    as_of = date(2026, 12, 10)
+    offer(clean, OAT, at("2026-12-01", "00:00"), at("2026-12-10", "00:00"))
+    offer(clean, ARABICA, at("2026-12-01", "00:00"), at("2026-12-10", "09:00"))
+    offer(clean, "SAU-CAR-750", at("2026-12-05", "00:00"), at("2026-12-11", "00:00"), "5")
+    assert answer_topic(clean, "offers", as_of).text == (
+        "1 Offer: 1 running now.\n- Salted Caramel Syrup 750ml: 5% off, running now, 5 to 10 December 2026, no minimum of completed orders"
+    )
+
+
+def test_offers_starting_or_ending_exactly_at_the_moment(clean):
+    as_of = date(2099, 1, 1)
+    offer(clean, OAT, at("2098-12-01", "00:00"), at("2099-01-01", "00:00"))
+    offer(clean, ARABICA, at("2099-01-01", "00:00"), at("2099-01-05", "00:00"), "15")
+    offer(clean, "SAU-CAR-750", at("2099-01-01", "10:00"), at("2099-01-05", "00:00"), "5")
+    assert answer_topic(clean, "offers", as_of).text == (
+        "2 Offers: 1 running now and 1 coming.\n"
+        "- House Espresso Arabica Beans: 15% off, running now, 1 to 4 January 2099, no minimum of completed orders\n"
+        "- Salted Caramel Syrup 750ml: 5% off, coming, 1 to 4 January 2099, no minimum of completed orders"
+    )
+
+
+def test_supplier_orders_leave_out_lines_approved_at_zero_packs(clean):
+    supplier_order(clean, "Bean Co", "sent", [(OAT, 12, 3, 0), (ARABICA, 10, 2, 2)], at("2026-12-18"))
+    assert text(clean, "supplier_orders") == "1 supplier order: 1 on the way.\n- Bean Co: on the way, 2 packs of House Espresso Arabica Beans"
+
+
+def test_signups_with_blank_names_say_name_not_recorded(clean):
+    run(clean, "insert into signups (telegram_user_id, telegram_chat_id, status, business_name, telegram_name, submitted_at) values (1, 1, 'pending', '  ', '  ', %s)", at("2026-12-19", "10:00"))
+    run(clean, "insert into signups (telegram_user_id, telegram_chat_id, status, business_name, telegram_name, submitted_at) values (2, 2, 'pending', '  ', 'bob', %s)", at("2026-12-19", "11:00"))
+    assert text(clean, "signups").splitlines()[1:] == ["- Name not recorded: applied yesterday at 10:00", "- bob: applied yesterday at 11:00"]
+
+
+def test_double_quotes_in_names_and_reasons_become_single_quotes(clean):
+    bistro = account(clean, 'Mal"icious Cafe')
+    question(clean, bistro, "Is it halal?", at("2026-12-18"))
+    order(clean, bistro, "needs_review", "5", "2026-12-18", ['evil "quoted" reason'])
+    assert text(clean, "open_questions").splitlines()[1] == "- Mal'icious Cafe: \"Is it halal?\", asked 2 days ago"
+    assert text(clean, "held_orders").splitlines()[1] == "- Mal'icious Cafe: 5.00 USD, 18 December 2026, held because evil 'quoted' reason"
+
+
+def test_quiet_accounts_stay_within_eight_facts_and_name_at_most_eight_never_ordered(clean):
+    last_orders = [date(2026, 10, 1) + timedelta(days=index) for index in range(12)]
+    for index, last in enumerate(last_orders):
+        owner = account(clean, f"Quiet {index:02d}", telegram=1000 + index)
+        order(clean, owner, "confirmed", "10", (last - timedelta(days=10)).isoformat())
+        order(clean, owner, "confirmed", "10", last.isoformat())
+    for index in range(30):
+        account(clean, f"Never {index:02d}")
+    lines = text(clean, "quiet_accounts").splitlines()
+    quiet = [f"- Quiet {index:02d}: last order {last.day} {last:%B %Y}, {(AS_OF - last).days} days ago" for index, last in enumerate(last_orders)]
+    never = "- No orders at all, 30 Accounts: " + ", ".join(f"Never {index:02d}" for index in range(8)) + " and 22 more"
+    assert lines == ["12 Accounts have gone quiet, the longest first.", *quiet[:7], never, "- And 5 more."]
+
+
+def test_old_events_and_brief_event_window_edges(clean):
+    event(clean, "Ended Yesterday", "2026-12-18", "2026-12-19", "2026-12-18", "2026-12-19")
+    event(clean, "Ends Today", "2026-12-19", "2026-12-20", "2026-12-19", "2026-12-20")
+    event(clean, "Day Fourteen", "2027-01-03", "2027-01-04", "2027-01-03", "2027-01-04")
+    event(clean, "Day Fifteen", "2027-01-04", "2027-01-05", "2027-01-04", "2027-01-05")
+    assert text(clean, "brief_today") == (
+        "Nothing is waiting for Staff today.\n- Ends Today is on now (19 to 20 December 2026) and Day Fourteen starts in 14 days (3 to 4 January 2027)."
+    )
+
+
+def test_brief_today_names_three_events_then_counts_the_rest(clean):
+    for index in range(5):
+        day = f"2026-12-{21 + index}"
+        event(clean, f"Event {index}", day, day, day, day)
+    assert text(clean, "brief_today").splitlines()[1] == (
+        "- Event 0 starts tomorrow (21 December 2026), Event 1 starts in 2 days (22 December 2026), Event 2 starts in 3 days (23 December 2026) and 2 more Events."
+    )
+
+
+def test_brief_sales_run_from_the_first_of_the_month_to_as_of_only(clean):
+    bistro = account(clean, "Bistro Verde")
+    order(clean, bistro, "confirmed", "1", "2026-11-30")
+    order(clean, bistro, "confirmed", "10", "2026-12-01")
+    order(clean, bistro, "confirmed", "100", "2026-12-20")
+    order(clean, bistro, "confirmed", "1000", "2026-12-21")
+    assert text(clean, "brief_today") == "Nothing is waiting for Staff today.\n- Sales so far in December 2026: 110.00 USD from 2 orders."
+
+
+def test_answers_to_confirm_leave_out_staff_answers_and_replaced_ones(clean):
+    def entry(title, audience="buyers"):
+        return run(clean, "insert into knowledge_entries (title, topic, answer, audience, source, status, check_again_on) values (%s, 't', 'a', %s, 's', 'unconfirmed', '2027-06-01') returning id", title, audience)[0]["id"]
+
+    entry("Shown")
+    entry("For Staff", "staff")
+    newer, old = entry("Newer"), entry("Replaced")
+    run(clean, "update knowledge_entries set replaced_by = %s where id = %s", newer, old)
+    assert [line.split(":")[0] for line in text(clean, "answers_to_confirm").splitlines()[1:]] == ['- "Shown"', '- "Newer"']
+
+
+def test_unknown_words_are_grouped_by_question_kind_as_well_as_word(clean):
+    owner = account(clean, "Alpha Cafe")
+    for kind in ("did_you_mean", "not_sold"):
+        run(clean, "insert into word_log (customer_id, word, question_kind, status, created_at) values (%s, 'tray', %s, 'pending', %s)", owner[0], kind, at("2026-12-19"))
+    assert text(clean, "unknown_words") == (
+        "2 words the bot did not understand are waiting for Staff.\n"
+        '- "tray": from Alpha Cafe, first seen yesterday at 12:00\n'
+        '- "tray": from Alpha Cafe, first seen yesterday at 12:00'
+    )
+
+
+def test_recent_orders_sort_by_when_they_were_confirmed(clean):
+    acme = account(clean, "Acme Cafe")
+    for total, created, confirmed in (("1", "2026-12-05", "2026-12-06"), ("2", "2026-12-01", "2026-12-12")):
+        run(
+            clean,
+            "insert into orders (customer_id, conversation_id, status, source, currency, total, confirmed_at, created_at, updated_at)"
+            " values (%s, %s, 'confirmed', 'text', 'USD', %s, %s, %s, %s)",
+            acme[0], acme[1], Decimal(total), at(confirmed), at(created), at(confirmed),
+        )
+    assert text(clean, "recent_orders").splitlines()[1:] == ["- Acme Cafe: 2.00 USD, confirmed, 12 December 2026", "- Acme Cafe: 1.00 USD, confirmed, 6 December 2026"]
