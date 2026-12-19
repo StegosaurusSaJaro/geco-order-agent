@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { startGoalAction } from './actions';
+import { ReplyText } from './ReplyText';
 
 export type PlanItemView = {
   item: string;
@@ -79,7 +80,7 @@ export function PlanCard({ kind, reply, replyView, alreadyStarted = false }: Pla
 
   return (
     <div className="min-w-0">
-      {reply ? <p className="whitespace-pre-wrap break-words text-sm leading-relaxed">{reply}</p> : null}
+      {reply ? <ReplyText reply={reply} /> : null}
       {kind === 'question' && items.length > 0 ? (
         <div className="mt-2 overflow-hidden rounded-lg border border-border bg-card">
           <div className="divide-y divide-border">

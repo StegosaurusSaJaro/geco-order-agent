@@ -5,7 +5,7 @@ from decimal import ROUND_HALF_UP, Decimal
 import re
 
 from geco_bot.db import Database
-from geco_bot.team import store
+from geco_bot.team import calc, store
 from geco_bot.team.agents import sanitize_prompt_name
 
 MAX_SNAPSHOT_CHARS = 40000
@@ -20,6 +20,9 @@ MONTHS_PER_YEAR = 12
 PERCENT = Decimal(100)
 NUMBER_PATTERN = re.compile(r"\d+(?:\.\d+)?")
 LOCAL_DATE_SQL = f"(coalesce(o.confirmed_at, o.created_at) at time zone '{store.MANILA_TZ}')::date"
+EVENT_LOOKAHEAD_DAYS = 30
+MAX_TODAY_NAMES = 5
+DISPLAY_PLACES = Decimal("0.01")
 
 
 @dataclass(frozen=True)
@@ -336,6 +339,198 @@ def _recent_order_lines(db: Database, as_of: date) -> list[str]:
     ]
 
 
+@dataclass(frozen=True)
+class _Period:
+    name: str
+    label: str
+    start: date
+    end: date
+    whole_year: bool
+
+
+def _sales_periods(as_of: date) -> list[_Period]:
+    month_start = date(as_of.year, as_of.month, 1)
+    last_month_start = _month_start(as_of.year, as_of.month - 1)
+    year_ago_start = _month_start(as_of.year - 1, as_of.month)
+    return [
+        _Period("today", as_of.isoformat(), as_of, as_of, False),
+        _Period("this month so far", _month_label(month_start), month_start, as_of, False),
+        _Period("last month", _month_label(last_month_start), last_month_start, month_start - timedelta(days=1), False),
+        _Period("same month last year", _month_label(year_ago_start), year_ago_start, _month_start(as_of.year - 1, as_of.month + 1) - timedelta(days=1), False),
+        _Period("this year so far", str(as_of.year), date(as_of.year, 1, 1), as_of, True),
+        _Period("last year", str(as_of.year - 1), date(as_of.year - 1, 1, 1), date(as_of.year - 1, 12, 31), True),
+    ]
+
+
+def _records_by_month(db: Database, as_of: date) -> dict[date, tuple[date, date]]:
+    rows = _query(
+        db,
+        "select date_trunc('month', d)::date as month_start, min(d) as first_day, max(d) as last_day"
+        f" from (select {LOCAL_DATE_SQL} as d from orders o where o.status in ('confirmed', 'fulfilled')) days"
+        " where d <= %s::date group by 1 order by 1",
+        as_of,
+    )
+    return {row["month_start"]: (row["first_day"], row["last_day"]) for row in rows}
+
+
+def _is_partly_covered(period: _Period, records: dict[date, tuple[date, date]]) -> bool:
+    if not records:
+        return False
+    first_day = min(first for first, _ in records.values())
+    last_day = max(last for _, last in records.values())
+    if period.start < first_day:
+        return True
+    if not period.whole_year:
+        return False
+    month = date(period.start.year, 1, 1)
+    while month <= min(period.end, last_day):
+        if month >= date(first_day.year, first_day.month, 1) and month not in records:
+            return True
+        month = _month_start(month.year, month.month + 1)
+    return False
+
+
+def _period_sales(db: Database, period: _Period) -> tuple[list[dict], dict]:
+    window = f"o.status in ('confirmed', 'fulfilled') and {LOCAL_DATE_SQL} between %s::date and %s::date"
+    totals = _query(
+        db,
+        f"select o.currency, sum(o.total) as total from orders o where {window} group by o.currency order by o.currency",
+        period.start,
+        period.end,
+    )
+    counts = _query(
+        db,
+        f"select count(*) as orders, count(distinct o.customer_id) as accounts from orders o where {window}",
+        period.start,
+        period.end,
+    )
+    return totals, (counts[0] if counts else {"orders": 0, "accounts": 0})
+
+
+def _sales_total_lines(db: Database, as_of: date) -> list[str]:
+    records = _records_by_month(db, as_of)
+    lines = []
+    partly: list[str] = []
+    for period in _sales_periods(as_of):
+        totals, counts = _period_sales(db, period)
+        total_text = ", ".join(f"{_fmt(Decimal(row['total']))} {_clean(row['currency'])}" for row in totals) or "0"
+        fields = [
+            f"{period.name} ({period.label})",
+            f"total {total_text}",
+            f"orders {counts['orders']}",
+            f"Accounts that ordered {counts['accounts']}",
+        ]
+        if _is_partly_covered(period, records):
+            fields.append("partly covered by records")
+            partly.append(f"{period.name} ({period.label})")
+        lines.append(" | ".join(fields))
+    if records:
+        first_day = min(first for first, _ in records.values())
+        last_day = max(last for _, last in records.values())
+        lines.append(
+            " | ".join(
+                [
+                    "orders on record",
+                    f"first order {first_day}",
+                    f"last order {last_day}",
+                    f"partly covered by records: {', '.join(partly) or 'none'}",
+                ]
+            )
+        )
+    else:
+        lines.append("orders on record | none")
+    return lines
+
+
+def _names_text(names: list[str]) -> str:
+    return ", ".join(dict.fromkeys(names[:MAX_TODAY_NAMES]))
+
+
+def _today_lines(db: Database) -> list[str]:
+    suppliers = [
+        _clean(row["supplier"])
+        for row in _query(db, "select supplier from supplier_orders where status = 'waiting' order by created_at, id")
+    ]
+    waiting_count = len(suppliers)
+    suppliers = [name for name in suppliers if name]
+    questions = [
+        _clean(row["name"])
+        for row in _query(
+            db,
+            "select c.name from open_questions q join conversations cv on cv.id = q.conversation_id"
+            " join customers c on c.id = cv.customer_id where q.answered_at is null order by q.created_at, q.id",
+        )
+    ]
+    held = [
+        _clean(row["name"])
+        for row in _query(
+            db,
+            "select c.name from orders o join customers c on c.id = o.customer_id"
+            " where o.status = 'needs_review' order by o.updated_at, o.id",
+        )
+    ]
+    answers_waiting = _query(
+        db,
+        "select count(*) as n from knowledge_entries where audience = 'buyers' and status = 'unconfirmed' and replaced_by is null",
+    )
+    lines = []
+    for label, names, count, names_label in (
+        ("supplier orders waiting for Staff", suppliers, waiting_count, "suppliers"),
+        ("open Buyer questions", questions, len(questions), "Accounts"),
+        ("orders held for review", held, len(held), "Accounts"),
+    ):
+        fields = [f"{label} {count}"]
+        if names:
+            fields.append(f"{names_label} {_names_text(names)}")
+        lines.append(" | ".join(fields))
+    lines.append(f"answers waiting to be confirmed {answers_waiting[0]['n'] if answers_waiting else 0}")
+    return lines
+
+
+def _display(value: Decimal) -> str:
+    return _fmt(value.quantize(DISPLAY_PLACES, rounding=ROUND_HALF_UP))
+
+
+def _event_stock_lines(db: Database, as_of: date) -> list[str]:
+    products = {p.sku: p for p in store.load_products(db, as_of)}
+    windows = store.load_events(db)
+    rows = _query(
+        db,
+        "select id, name, starts_on, ends_on from events where starts_on <= %s::date and ends_on >= %s::date order by starts_on, id",
+        as_of + timedelta(days=EVENT_LOOKAHEAD_DAYS),
+        as_of,
+    )
+    by_id = {window.id: window for window in windows}
+    lines = []
+    for row in rows:
+        window = by_id.get(row["id"])
+        if window is None:
+            continue
+        first_day = max(as_of + timedelta(days=1), window.sales_rise_from)
+        shifted_as_of = first_day - timedelta(days=1)
+        period_start, period_end = calc.period_window(shifted_as_of)
+        for sku in sorted(window.affected_skus):
+            product = products.get(sku)
+            if product is None:
+                continue
+            expected = calc.expected_sales(product, windows, shifted_as_of)
+            available = product.stock_qty + product.on_the_way_qty
+            verdict = "enough" if available >= expected else f"short by {_display(expected - available)}"
+            lines.append(
+                " | ".join(
+                    [
+                        _clean(row["name"]),
+                        f"{_clean(product.name)} (SKU {_clean(product.sku)})",
+                        f"stock {_fmt(product.stock_qty)}",
+                        f"on the way {_fmt(product.on_the_way_qty)}",
+                        f"expected sales {_display(expected)} for {period_start} to {period_end}",
+                        verdict,
+                    ]
+                )
+            )
+    return lines
+
+
 def _section(title: str, lines: list[str]) -> str:
     return "\n".join([f"## {title}", *(lines or ["none"])])
 
@@ -347,13 +542,19 @@ def build_snapshot(db: Database, as_of: date) -> Snapshot:
     events = _event_lines(db)
     supplier = _supplier_order_lines(db)
     recent = _recent_order_lines(db, as_of)
+    today = _today_lines(db)
+    sales_totals = _sales_total_lines(db, as_of)
+    event_stock = _event_stock_lines(db, as_of)
 
     def render(account_lines: list[str], recent_lines: list[str], note: str | None) -> str:
         sections = [
+            _section("Today", today),
+            _section("Sales totals", sales_totals),
             _section("Products", product_lines),
             _section("Accounts", account_lines),
             _section("Offers", offers),
             _section("Events", events),
+            _section("Event stock check", event_stock),
             _section("Supplier orders", supplier),
             _section("Recent orders", recent_lines),
         ]

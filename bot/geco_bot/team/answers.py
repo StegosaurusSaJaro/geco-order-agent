@@ -66,6 +66,9 @@ DAY_MONTH_PATTERN = re.compile(
     rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+(?:of\s+)?{MONTH_NAME_PATTERN}\b(?:,?\s+(\d{{4}})\b)?", re.IGNORECASE
 )
 MONTH_YEAR_PATTERN = re.compile(rf"\b{MONTH_NAME_PATTERN}\.?\s+(\d{{4}})\b", re.IGNORECASE)
+YEAR_LABEL_PATTERN = re.compile(
+    r"\((\d{4})\)|\b(?:in|for|during|since|year)\s+(\d{4})(?![\w-])|(?<![\w-])(\d{4})(?=\s+so far)", re.IGNORECASE
+)
 FRACTION_SIGN_PATTERN = re.compile(r"[\u00bc-\u00be\u2150-\u215f\u2189]|\d\s*/\s*\d")
 PERIOD_WORDS = frozenset(
     "day days week weeks month months year years sales sold selling period season term calendar fiscal quarterly".split()
@@ -87,6 +90,15 @@ NUMBER_TOKEN_PATTERN = re.compile(r"\d+(?:\.\d+)?|[^\W\d_]+")
 SECTION_HEADING_PATTERN = re.compile(r"^## (.+)$")
 TIER_PRICE_PATTERN = re.compile(r"(.+) price (?:not recorded|\S+)")
 FIELD_SEPARATOR = " | "
+PERIOD_PHRASES = {
+    "same month last year": r"same month (?:of )?last year",
+    "this month so far": r"this month(?: so far)?|so far this month",
+    "last month": r"last month|previous month",
+    "this year so far": r"this year(?: so far)?|so far this year|year[- ]to[- ]date",
+    "last year": r"last year|previous year",
+    "today": r"today",
+}
+PERIOD_LINE_PATTERN = re.compile(r"(.+?) \((.+)\)")
 CONTRACTION_PARTS = frozenset({"s", "m", "re", "ll", "d", "t", "ve"})
 SENTENCE_OPENERS = frozenset(
     "the we you it there our your this that yes no sorry sure "
@@ -120,13 +132,17 @@ LONE_ONE_PREVIOUS_WORDS = frozenset("the this that no any each every which anoth
 LONE_ONE_NEXT_WORDS = frozenset("of that which who".split())
 MISSING_VALUE_WORDS = ("cost", "costs", "price", "prices", "stock", "minimum", "sold", "total")
 MISSING_VALUE_PATTERN = re.compile(r"\b(" + "|".join(MISSING_VALUE_WORDS) + r")\b", re.IGNORECASE)
-MISSING_VALUE_SAFE_PREVIOUS_WORDS = {"stock": frozenset({"of", "in", "on"}), "total": frozenset({"in"})}
+MISSING_VALUE_SAFE_PREVIOUS_WORDS = {
+    "stock": frozenset({"of", "in", "on", "minimum", "low", "enough", "more", "new", "extra", "safety"}),
+    "total": frozenset({"in"}),
+}
 MISSING_VALUE_ANY_SAFE_PREVIOUS_WORDS = frozenset(
     "the its their our your a an this that of per no any each every than above below under over with without".split()
 )
 MISSING_VALUE_ENDERS = ".!?;)\n"
 MISSING_VALUE_SEPARATORS = ",:"
 MISSING_VALUE_EMPHASIS = " \t*_`~"
+BULLET_LEAD_PATTERN = re.compile(r"\n[^\S\n]*- \S")
 HONEST_REPLY = "I could not answer that from what I have in front of me. Try asking it another way."
 
 _WHICH_PRODUCT_REPLY = (
@@ -507,11 +523,22 @@ class _Entity:
 
 
 @dataclass(frozen=True, eq=False)
+class _PeriodRef:
+    name: str
+    phrase: re.Pattern
+    label: re.Pattern | None
+    label_is_year: bool
+    numbers: frozenset[str]
+
+
+@dataclass(frozen=True, eq=False)
 class _Catalog:
     phrases: frozenset[tuple[str, ...]]
     max_phrase_length: int
     entities: list[_Entity]
     name_pattern: re.Pattern | None
+    periods: tuple[_PeriodRef, ...] = ()
+    today_numbers: frozenset[str] = frozenset()
 
 
 def _name_tokens(text: str) -> tuple[str, ...]:
@@ -544,7 +571,7 @@ def _build_catalog(snapshot: Snapshot) -> _Catalog:
     sections = _snapshot_sections(snapshot.text)
     phrase_texts: set[str] = set(sections) | set(PAGE_LINKS.values())
     entity_terms: list[tuple[str, tuple[str, ...], list[str]]] = []
-    offer_like_lines = [*sections.get("Offers", []), *sections.get("Supplier orders", [])]
+    offer_like_lines = [*sections.get("Offers", []), *sections.get("Supplier orders", []), *sections.get("Event stock check", [])]
     for line in sections.get("Products", []):
         fields = line.split(FIELD_SEPARATOR)
         sku = fields[0].removeprefix("SKU ").strip().lower()
@@ -595,6 +622,8 @@ def _build_catalog(snapshot: Snapshot) -> _Catalog:
         max_phrase_length=max((len(tokens) for tokens in phrases), default=1),
         entities=entities,
         name_pattern=name_pattern,
+        periods=_period_refs(sections.get("Sales totals", [])),
+        today_numbers=frozenset().union(*(extract_numbers(_blank_dates(line)) for line in sections.get("Today", []))),
     )
 
 
@@ -631,7 +660,17 @@ def _blank_day_dates(text: str) -> str:
 
 
 def _blank_dates(text: str) -> str:
-    return MONTH_YEAR_PATTERN.sub(" ", _blank_day_dates(text))
+    return YEAR_LABEL_PATTERN.sub(" ", MONTH_YEAR_PATTERN.sub(" ", _blank_day_dates(text)))
+
+
+def _year_labels(text: str) -> frozenset[str]:
+    without_months = MONTH_YEAR_PATTERN.sub(" ", _blank_day_dates(text))
+    return frozenset(year for match in YEAR_LABEL_PATTERN.finditer(without_months) for year in match.groups() if year)
+
+
+def _year_problems(reply: str, snapshot_text: str) -> list[str]:
+    held = _year_labels(snapshot_text) | {year for _, year in _month_years(snapshot_text)}
+    return sorted(_year_labels(reply) - held)
 
 
 def _month_years(text: str) -> frozenset[tuple[int, str]]:
@@ -866,8 +905,80 @@ def _entity_number_problems(reply: str, catalog: _Catalog, plan: PlanFigures, al
     return problems
 
 
+def _period_refs(lines: list[str]) -> tuple[_PeriodRef, ...]:
+    by_name: dict[str, tuple[str, str]] = {}
+    for line in lines:
+        match = PERIOD_LINE_PATTERN.match(line.split(FIELD_SEPARATOR)[0])
+        if match and match.group(1) in PERIOD_PHRASES:
+            by_name[match.group(1)] = (match.group(2), line)
+    refs = []
+    for name, phrase in PERIOD_PHRASES.items():
+        if name not in by_name:
+            continue
+        label, line = by_name[name]
+        month_year = MONTH_YEAR_PATTERN.fullmatch(label)
+        if month_year:
+            label_pattern = re.compile(rf"\b{re.escape(month_year.group(1).lower()[:3])}[a-z]*\.?\s+{month_year.group(2)}\b")
+        elif label.isdigit():
+            label_pattern = re.compile(rf"(?<![\w-]){label}(?![\w-])")
+        else:
+            label_pattern = None
+        refs.append(
+            _PeriodRef(
+                name=name,
+                phrase=re.compile(rf"\b(?:{phrase})\b"),
+                label=label_pattern,
+                label_is_year=label.isdigit(),
+                numbers=extract_numbers(_blank_dates(line)),
+            )
+        )
+    return tuple(refs)
+
+
+def _periods_in(sentence: str, catalog: _Catalog) -> list[_PeriodRef]:
+    masked = sentence.lower()
+    found: list[_PeriodRef] = []
+
+    def take(ref: _PeriodRef, pattern: re.Pattern) -> None:
+        nonlocal masked
+        if pattern.search(masked):
+            masked = pattern.sub(lambda match: " " * len(match.group(0)), masked)
+            if ref not in found:
+                found.append(ref)
+
+    for ref in catalog.periods:
+        take(ref, ref.phrase)
+    for ref in catalog.periods:
+        if ref.label is not None and not ref.label_is_year:
+            take(ref, ref.label)
+    for ref in catalog.periods:
+        if ref.label is not None and ref.label_is_year:
+            take(ref, ref.label)
+    return found
+
+
+def _period_number_problems(reply: str, catalog: _Catalog, already_unknown: set[str]) -> list[str]:
+    problems: list[str] = []
+    for sentence in SENTENCE_SPLIT_PATTERN.split(reply):
+        mentioned = _periods_in(sentence, catalog)
+        if not mentioned:
+            continue
+        entity_numbers = frozenset().union(*(entity.numbers for entity in _entities_in(sentence, catalog)))
+        allowed = frozenset().union(*(ref.numbers for ref in mentioned)) | entity_numbers
+        if any(ref.name == "today" for ref in mentioned):
+            allowed |= catalog.today_numbers
+        others = frozenset().union(*(ref.numbers for ref in catalog.periods if ref not in mentioned))
+        wrong = sorted((reply_numbers(sentence, catalog, allowed) & others) - allowed - already_unknown)
+        if wrong:
+            names = " and ".join(ref.name for ref in mentioned)
+            problems.append(f"numbers that are not on the snapshot line for {names}: {', '.join(wrong[:MAX_REASON_ITEMS])}")
+    return problems
+
+
 def _is_blank_after(text: str) -> bool:
     text = text.lstrip(MISSING_VALUE_EMPHASIS)
+    if BULLET_LEAD_PATTERN.match(text):
+        return False
     if not text or text[0] in MISSING_VALUE_ENDERS + MISSING_VALUE_SEPARATORS:
         return True
     return MISSING_VALUE_PATTERN.match(text) is not None
@@ -939,7 +1050,11 @@ def check_reply(reply: str | None, snapshot: Snapshot, plan: PlanFigures = NO_PL
     unknown_months = _month_year_problems(_month_years(reply), _month_years(snapshot.text))
     if unknown_months:
         problems.append(f"months that are not in the snapshot: {', '.join(unknown_months[:MAX_REASON_ITEMS])}")
+    unknown_years = _year_problems(reply, snapshot.text)
+    if unknown_years:
+        problems.append(f"years that are not in the snapshot: {', '.join(unknown_years[:MAX_REASON_ITEMS])}")
     problems.extend(_entity_number_problems(reply, catalog, plan, set(unknown_numbers)))
+    problems.extend(_period_number_problems(reply, catalog, set(unknown_numbers)))
     glued = _glued_suffixes(reply, snapshot)
     if glued:
         problems.append(f"a number with a unit or suffix the snapshot does not hold: {', '.join(glued[:MAX_REASON_ITEMS])}")
