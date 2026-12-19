@@ -252,14 +252,14 @@ def test_signups_zero_one_many(clean):
     assert text(clean, "signups") == "No sign-ups are waiting for approval."
     run(clean, "insert into signups (telegram_user_id, telegram_chat_id, status, business_name, contact_name, submitted_at) values (1, 1, 'pending', 'Sunrise, Bakery', 'Ana', %s)", at("2026-12-19", "10:00"))
     run(clean, "insert into signups (telegram_user_id, telegram_chat_id, status, business_name) values (2, 2, 'collecting', 'Not Done')")
-    assert text(clean, "signups") == "1 sign-up is waiting for approval.\n- Sunrise, Bakery, contact Ana, applied yesterday at 10:00"
+    assert text(clean, "signups") == "1 sign-up is waiting for approval.\n- Sunrise, Bakery: contact Ana, applied yesterday at 10:00"
     run(clean, "insert into signups (telegram_user_id, telegram_chat_id, status, telegram_name, submitted_at) values (3, 3, 'pending', 'bob', %s)", at("2026-12-20", "08:15"))
     run(clean, "insert into signups (telegram_user_id, telegram_chat_id, status, submitted_at) values (4, 4, 'pending', %s)", at("2026-12-17", "08:15"))
     assert text(clean, "signups") == (
         "3 sign-ups are waiting for approval.\n"
-        "- name not recorded, applied 3 days ago\n"
-        "- Sunrise, Bakery, contact Ana, applied yesterday at 10:00\n"
-        "- bob, applied today at 08:15"
+        "- Name not recorded: applied 3 days ago\n"
+        "- Sunrise, Bakery: contact Ana, applied yesterday at 10:00\n"
+        "- bob: applied today at 08:15"
     )
 
 
@@ -305,17 +305,17 @@ def test_unknown_words_zero_one_many(clean):
 def test_answers_to_confirm_zero_one_many(clean):
     assert text(clean, "answers_to_confirm") == "No saved answers are waiting to be confirmed."
 
-    def entry(title, status, created, replaced=None):
-        run(clean, "insert into knowledge_entries (title, topic, answer, audience, source, status, check_again_on, created_at) values (%s, 't', 'a', 'buyers', 'staff_answer', %s, '2027-06-01', %s)", title, status, at(created))
+    def entry(title, status, created, source="seed"):
+        run(clean, "insert into knowledge_entries (title, topic, answer, audience, source, status, check_again_on, created_at) values (%s, 't', 'a', 'buyers', %s, %s, '2027-06-01', %s)", title, source, status, at(created))
 
     entry("Delivery days", "unconfirmed", "2026-12-19")
     entry("Approved one", "approved", "2026-12-19")
-    assert text(clean, "answers_to_confirm") == '1 saved answer is waiting to be confirmed.\n- "Delivery days": from staff answer, saved yesterday at 12:00'
-    entry(HOSTILE, "unconfirmed", "2026-12-20")
+    assert text(clean, "answers_to_confirm") == '1 saved answer is waiting to be confirmed.\n- "Delivery days": saved yesterday at 12:00'
+    entry(HOSTILE, "unconfirmed", "2026-12-20", "staff_answer:12")
     assert text(clean, "answers_to_confirm").splitlines() == [
         "2 saved answers are waiting to be confirmed.",
-        '- "Delivery days": from staff answer, saved yesterday at 12:00',
-        f'- "{HOSTILE_SHOWN}": from staff answer, saved today at 12:00',
+        '- "Delivery days": saved yesterday at 12:00',
+        f'- "{HOSTILE_SHOWN}": from a Staff answer, saved today at 12:00',
     ]
 
 
@@ -405,12 +405,29 @@ def test_brief_today_starts_with_the_next_thing_and_caps_at_seven_lines(clean):
     order(clean, bistro, "confirmed", "250.50", "2026-12-05")
     lines = text(clean, "brief_today").splitlines()
     assert lines[0].startswith("Start with the oldest Buyer question")
-    assert len(lines) == 8 and lines[-1] == "- And 3 more."
-    assert lines[1:7] == [
+    assert len(lines) == 7 and lines[-1] == "- And 4 more."
+    assert lines[1:6] == [
         "- 1 Buyer question is waiting for an answer (the oldest, from Bistro Verde, was asked yesterday at 12:00).",
         "- 1 order is held for review.",
         "- 1 supplier order is waiting for approval.",
         "- 1 sign-up is waiting for approval.",
         "- 1 flagged message is waiting for review.",
-        "- 1 saved answer is waiting to be confirmed.",
     ]
+
+
+def test_brief_today_names_every_event_in_the_next_14_days(clean):
+    event(clean, "Christmas", "2026-12-24", "2026-12-26", "2026-12-20", "2026-12-26")
+    event(clean, "New Year, Eve", "2026-12-31", "2027-01-01", "2026-12-28", "2027-01-01")
+    event(clean, "Far Away", "2027-02-01", "2027-02-02", "2027-01-30", "2027-02-02")
+    assert text(clean, "brief_today") == (
+        "Nothing is waiting for Staff today.\n"
+        "- Christmas starts in 4 days (24 to 26 December 2026) and New Year, Eve starts in 11 days (31 December 2026 to 1 January 2027)."
+    )
+
+
+def test_quiet_accounts_no_orders_at_all_ignores_accounts_with_any_real_order(clean):
+    held, drafted = account(clean, "Held Only"), account(clean, "Draft Only")
+    order(clean, held, "needs_review", "10", "2026-12-15", ["total"])
+    order(clean, drafted, "draft", "10", "2026-12-15")
+    account(clean, "Nothing")
+    assert text(clean, "quiet_accounts") == "No Accounts have gone quiet.\n- No orders at all, 2 Accounts: Draft Only and Nothing"

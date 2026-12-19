@@ -191,9 +191,9 @@ SIMPLE_TOPICS = {
     "signups": (
         _signups, "/signups", "No sign-ups are waiting for approval.",
         lambda n: f"{_is(n, 'sign-up')} waiting for approval.",
-        lambda r, d: (_clean(r["business_name"] or r["telegram_name"]) if r["business_name"] or r["telegram_name"] else "name not recorded")
-        + (f", contact {_clean(r['contact_name'])}" if r["contact_name"] else "")
-        + f", applied {_when(r['at'], d)}",
+        lambda r, d: (_clean(r["business_name"] or r["telegram_name"]) if r["business_name"] or r["telegram_name"] else "Name not recorded")
+        + (f": contact {_clean(r['contact_name'])}, applied " if r["contact_name"] else ": applied ")
+        + _when(r["at"], d),
     ),
     "flagged_messages": (
         _flagged, "/flagged", "No flagged messages are waiting for review.",
@@ -203,7 +203,7 @@ SIMPLE_TOPICS = {
     "answers_to_confirm": (
         _answers_waiting, "/knowledge", "No saved answers are waiting to be confirmed.",
         lambda n: f"{_is(n, 'saved answer')} waiting to be confirmed.",
-        lambda r, d: f"{_quote(r['title'])}: from {_words(r['source'], {})}, saved {_when(r['created_at'], d)}",
+        lambda r, d: f"{_quote(r['title'])}: {'from a Staff answer, ' if r['source'].startswith('staff_answer') else ''}saved {_when(r['created_at'], d)}",
     ),
     "unknown_words": (
         _unknown_words, "/words", "No words are waiting to be sorted out.",
@@ -281,13 +281,13 @@ def brief_today(db: Database, as_of: date) -> LookupAnswer:
         facts.append(f"{_is(len(low), 'product')} under {'its' if len(low) == 1 else 'their'} minimum stock.")
     soon = [e for e in _events(db) if e["ends_on"] >= as_of and (e["starts_on"] - as_of).days <= BRIEF_EVENT_DAYS]
     if soon:
-        facts.append(f"{_clean(soon[0]['name'])} {_event_when(soon[0], as_of)} ({_range(soon[0]['starts_on'], soon[0]['ends_on'])}).")
+        facts.append(_and([f"{_clean(e['name'])} {_event_when(e, as_of)} ({_range(e['starts_on'], e['ends_on'])})" for e in soon]) + ".")
     sold_sql = f"select o.currency, sum(o.total) as total, count(*) as orders from orders o where {SOLD_SQL} and {LOCAL_DATE_SQL} between %s::date and %s::date group by o.currency order by o.currency"
     sold = _query(db, sold_sql, list(SOLD_STATUSES), as_of.replace(day=1), as_of)
     if sold:
         facts.append(f"Sales so far in {as_of:%B %Y}: {_and([_money(r['total'], r['currency']) for r in sold])} from {_count(sum(r['orders'] for r in sold), 'order')}.")
-    if len(facts) > MAX_BRIEF_LINES:
-        facts = facts[: MAX_BRIEF_LINES - 1] + [f"And {len(facts) - MAX_BRIEF_LINES + 1} more."]
+    if len(facts) > MAX_BRIEF_LINES - 1:
+        facts = facts[: MAX_BRIEF_LINES - 2] + [f"And {len(facts) - MAX_BRIEF_LINES + 2} more."]
     return _answer("brief_today", first or "Nothing is waiting for Staff today.", facts, "/questions")
 
 
@@ -305,8 +305,8 @@ def low_stock(db: Database, as_of: date) -> LookupAnswer:
 
 def quiet_accounts(db: Database, as_of: date) -> LookupAnswer:
     quiet = sorted((b for b in store.load_buyers(db, as_of) if calc.is_quiet_buyer(b)), key=lambda b: (-b.days_since_order, b.name))
-    never_sql = f"select c.name from customers c where not exists (select 1 from orders o where o.customer_id = c.id and {SOLD_SQL} and {LOCAL_DATE_SQL} <= %s::date) order by c.name, c.id"
-    never = [_clean(r["name"]) for r in _query(db, never_sql, list(SOLD_STATUSES), as_of)]
+    never_sql = f"select c.name from customers c where not exists (select 1 from orders o where o.customer_id = c.id and o.status <> 'draft' and {LOCAL_DATE_SQL} <= %s::date) order by c.name, c.id"
+    never = [_clean(r["name"]) for r in _query(db, never_sql, as_of)]
     facts = [f"{_clean(b.name)}: last order {_day(as_of - timedelta(days=b.days_since_order))}, {_count(b.days_since_order, 'day')} ago" for b in quiet]
     sentence = f"{_count(len(quiet), 'Account')} {'has' if len(quiet) == 1 else 'have'} gone quiet, the longest first." if quiet else "No Accounts have gone quiet."
     answer = _answer("quiet_accounts", sentence, facts, "/conversations")
