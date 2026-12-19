@@ -22,8 +22,9 @@ from telegram import (
     Update,
 )
 from telegram.warnings import PTBDeprecationWarning
-from telegram.error import BadRequest, Forbidden, TelegramError, TimedOut
+from telegram.error import BadRequest, Forbidden, NetworkError, TelegramError, TimedOut
 from telegram.ext import Application, CallbackQueryHandler, ContextTypes, MessageHandler, filters
+from telegram.request import HTTPXRequest
 
 from geco_bot import answers, curator, followups, learning, onboarding, orders
 from geco_bot.config import Settings, load_settings
@@ -62,6 +63,25 @@ REFUSED_EDIT_UNCHANGED = "Your draft is unchanged. To change anything else, send
 CURATION_SHUTDOWN_TIMEOUT_SECONDS = curator.CURATION_TIMEOUT_SECONDS + 5
 STAFF_ENTRY_RETRY_SECONDS = 300
 UNSENT_TIMEOUTS = (httpx.ConnectTimeout, httpx.PoolTimeout)
+TELEGRAM_RETRY_WAITS = (0, 0.5, 1)
+TELEGRAM_POOL_SIZE = 256
+UNSENT_CONNECT_ERRORS = (httpx.ConnectTimeout, httpx.ConnectError)
+
+
+class RetryingRequest(HTTPXRequest):
+    async def do_request(self, *args, **kwargs):
+        for wait in TELEGRAM_RETRY_WAITS:
+            try:
+                return await super().do_request(*args, **kwargs)
+            except NetworkError as error:
+                if not isinstance(error.__cause__, UNSENT_CONNECT_ERRORS):
+                    raise
+                await asyncio.sleep(wait)
+        return await super().do_request(*args, **kwargs)
+
+
+def telegram_request() -> HTTPXRequest:
+    return RetryingRequest(connection_pool_size=TELEGRAM_POOL_SIZE)
 
 
 @dataclass
@@ -1593,7 +1613,7 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0, team_seconds
                                 log.exception("Team shutdown requeue failed")
 
     not_edited = ~filters.UpdateType.EDITED
-    app = Application.builder().token(token).post_init(post_init).post_shutdown(post_shutdown).build()
+    app = Application.builder().token(token).request(telegram_request()).post_init(post_init).post_shutdown(post_shutdown).build()
     app.add_handler(MessageHandler(filters.TEXT & not_edited, text_handler))
     app.add_handler(MessageHandler(filters.CONTACT & not_edited, contact_handler))
     app.add_handler(CallbackQueryHandler(button_handler, pattern=r"^(confirm|cancel|receipt):"))
