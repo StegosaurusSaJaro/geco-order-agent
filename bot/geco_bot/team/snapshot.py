@@ -452,7 +452,10 @@ def _sales_total_lines(db: Database, as_of: date) -> list[str]:
 
 
 def _names_text(names: list[str]) -> str:
-    return ", ".join(dict.fromkeys(names[:MAX_TODAY_NAMES]))
+    distinct = list(dict.fromkeys(names))
+    shown = ", ".join(distinct[:MAX_TODAY_NAMES])
+    left_out = len(distinct) - MAX_TODAY_NAMES
+    return f"{shown} and {left_out} more" if left_out > 0 else shown
 
 
 def _today_lines(db: Database) -> list[str]:

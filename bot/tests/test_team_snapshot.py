@@ -880,6 +880,38 @@ def test_today_counts_work_waiting_for_staff(db):
     assert _line_for(lines, "answers waiting to be confirmed") == "answers waiting to be confirmed 1"
 
 
+def test_today_names_drop_repeats_before_the_cut_and_say_how_many_are_left_out():
+    repeated = ["Gamma 1"] * 5 + ["Delta 2"] * 2
+    assert snapshot._names_text(repeated) == "Gamma 1, Delta 2"
+
+    many = [f"Account {index}" for index in range(snapshot.MAX_TODAY_NAMES + 3)]
+    assert snapshot._names_text(many + many) == ", ".join(many[: snapshot.MAX_TODAY_NAMES]) + " and 3 more"
+    assert snapshot._names_text(many[: snapshot.MAX_TODAY_NAMES]) == ", ".join(many[: snapshot.MAX_TODAY_NAMES])
+
+
+def test_a_count_that_includes_other_accounts_is_never_listed_as_one_account(db):
+    _load(db)
+    with db.pool.connection() as conn:
+        rows = conn.execute("select id, name from customers order by name limit 7").fetchall()
+        conversation_ids = [
+            conn.execute(
+                "insert into conversations (customer_id, telegram_chat_id) values (%s, %s) returning id", (row["id"], FIXTURE_TELEGRAM_ID + index)
+            ).fetchone()["id"]
+            for index, row in enumerate(rows[:2])
+        ]
+        for index in range(7):
+            conn.execute(
+                "insert into open_questions (conversation_id, question, kind, food_safety) values (%s, 'q', 'policy', false)",
+                (conversation_ids[0 if index < 5 else 1],),
+            )
+    snap = build_snapshot(db, TODAY)
+    line = _line_for(_section(snap.text, "Today"), "open Buyer questions")
+
+    assert line.startswith("open Buyer questions 7 | Accounts ")
+    assert not answers._lists_only(line, rows[0]["name"].lower())
+    assert answers.check_reply(f"{rows[0]['name']} has 7 open Buyer questions.", snap) is not None
+
+
 def test_new_sections_keep_the_snapshot_under_its_cap(db):
     _load(db)
     text = build_snapshot(db, TODAY).text

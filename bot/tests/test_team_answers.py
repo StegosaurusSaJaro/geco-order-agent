@@ -721,16 +721,108 @@ def test_a_today_count_that_lists_one_account_is_accepted_in_a_sentence_naming_i
     assert answers.check_reply(template.format(count=count, name=ONE_ACCOUNT), snap) is None
 
 
-def test_a_today_count_for_one_account_works_when_the_name_has_a_dot_a_comma_or_and(db):
-    for name in (DOTTED_ACCOUNT, "Salt, Pepper and Co."):
-        snap = _snapshot_with_today(
-            db,
-            f"orders held for review 2 | Accounts {name}",
-            rename=("Saffron & Salt Kitchens", name) if name.startswith("Salt") else None,
-        )
+@pytest.mark.parametrize("name", [DOTTED_ACCOUNT, "Salt, Pepper and Co.", "Fish and Chips"])
+def test_a_today_count_for_one_account_works_when_the_name_has_a_dot_a_comma_or_and(db, name):
+    snap = _snapshot_with_today(
+        db,
+        f"open Buyer questions 2 | Accounts {name}",
+        rename=("Saffron & Salt Kitchens", name),
+    )
 
-        assert answers.check_reply(f"{name} has 2 orders held for review.", snap) is None
-        assert answers.check_reply(f"{name} has 913 orders held for review.", snap) is not None
+    assert answers.check_reply(f"There are 2 open Buyer questions from {name}", snap) is None
+    assert answers.check_reply(f"There are 2 open Buyer questions from {name}.", snap) is None
+    assert answers.check_reply(f"There are 2 orders held for review from {name}", snap) is not None
+    assert answers.check_reply(f"There is $2 open from {name}", snap) is not None
+    assert answers.check_reply(f"There are 2 kg from {name}", snap) is not None
+    assert answers.check_reply(f"There are 2 open Buyer questions from {name}, 2 in total", snap) is not None
+
+
+@pytest.mark.parametrize("count", ["1", "2", "3"])
+@pytest.mark.parametrize(
+    "phrase",
+    ["{n} open Buyer questions", "{n} open questions", "{n} Buyer questions", "**{n}** open Buyer questions", "{n} open buyer questions"],
+)
+def test_the_ordinary_ways_to_say_open_questions_are_accepted(db, count, phrase):
+    snap = _today(db, questions=(f"open Buyer questions {count}", ONE_ACCOUNT))
+    word = {"1": "one", "2": "two", "3": "three"}[count]
+    noun = "question" if count == "1" else "questions"
+    for number in (count, word):
+        text = phrase.format(n=number).replace("questions", noun)
+        assert answers.check_reply(f"{ONE_ACCOUNT} has {text}.", snap) is None
+        assert answers.check_reply(f"There are {text}, from {ONE_ACCOUNT}.", snap) is None
+
+
+@pytest.mark.parametrize("count", ["1", "2", "3"])
+@pytest.mark.parametrize(
+    "phrase",
+    ["{n} orders held for review", "{n} held orders", "{n} orders on hold", "{n} orders held", "**{n}** orders held for review"],
+)
+def test_the_ordinary_ways_to_say_held_orders_are_accepted(db, count, phrase):
+    snap = _today(db, held=(f"orders held for review {count}", ONE_ACCOUNT))
+    word = {"1": "one", "2": "two", "3": "three"}[count]
+    noun = "order" if count == "1" else "orders"
+    for number in (count, word):
+        text = phrase.format(n=number).replace("orders", noun)
+        assert answers.check_reply(f"{ONE_ACCOUNT} has {text}.", snap) is None
+
+
+def test_bullets_that_give_the_count_and_the_account_are_accepted(db):
+    snap = _today(db, questions=("open Buyer questions 3", ONE_ACCOUNT), held=("orders held for review 1", ONE_ACCOUNT))
+
+    assert answers.check_reply(f"- **{ONE_ACCOUNT}**: 3 open Buyer questions\n- **{ONE_ACCOUNT}**: 1 order held for review", snap) is None
+    assert answers.check_reply(f"* {ONE_ACCOUNT} - 3 open questions\n* {ONE_ACCOUNT} - 1 held order", snap) is None
+
+
+def test_a_count_of_one_today_line_is_refused_as_the_count_of_another_line(db):
+    snap = _today(db, questions=("open Buyer questions 2", ONE_ACCOUNT), held=("orders held for review 3", ONE_ACCOUNT))
+
+    assert answers.check_reply(f"{ONE_ACCOUNT} has 3 open Buyer questions.", snap) is not None
+    assert answers.check_reply(f"{ONE_ACCOUNT} has 2 orders held for review.", snap) is not None
+    assert answers.check_reply(f"{ONE_ACCOUNT} has 3 open Buyer questions and 2 orders held for review.", snap) is not None
+    assert answers.check_reply(f"{ONE_ACCOUNT} has 2 open Buyer questions and 3 orders held for review.", snap) is None
+
+
+def test_a_one_account_count_is_refused_when_the_other_line_lists_several(db):
+    snap = _today(
+        db,
+        questions=("open Buyer questions 1", ONE_ACCOUNT),
+        held=("orders held for review 5", f"{ONE_ACCOUNT}, {DOTTED_ACCOUNT}"),
+    )
+
+    assert answers.check_reply(f"{ONE_ACCOUNT} has 1 order held for review.", snap) is not None
+    assert answers.check_reply(f"{ONE_ACCOUNT} has 5 orders held for review.", snap) is not None
+    assert answers.check_reply(f"{ONE_ACCOUNT} has 1 open Buyer question.", snap) is None
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "{name} has $3 open.",
+        "{name} wants 3 kg.",
+        "{name} order #3 is held.",
+        "{name} owes $3.",
+        "{name} has 3 open Buyer questions, and 3 is also the order number.",
+        "{name} has 3 open Buyer questions and 3 open questions.",
+        "{name} has 3 orders held for review.",
+    ],
+)
+def test_a_count_is_refused_when_the_sentence_says_it_counts_something_else(db, reply):
+    snap = _today(db, questions=("open Buyer questions 3", ONE_ACCOUNT))
+
+    assert answers.check_reply(reply.format(name=ONE_ACCOUNT), snap) is not None
+
+
+def test_a_count_is_accepted_only_once_in_a_sentence(db):
+    snap = _today(db, questions=("open Buyer questions 3", ONE_ACCOUNT))
+
+    assert answers.check_reply(f"{ONE_ACCOUNT} has 3 open Buyer questions.", snap) is None
+    assert answers.check_reply(f"{ONE_ACCOUNT} has 3 open Buyer questions, 3 in total.", snap) is not None
+
+
+def test_names_left_out_of_a_today_line_never_count_as_one_account(db):
+    snap = _today(db, questions=("open Buyer questions 7", f"{ONE_ACCOUNT} and 2 more"))
+
+    assert answers.check_reply(f"{ONE_ACCOUNT} has 7 open Buyer questions.", snap) is not None
 
 
 def test_a_wrong_count_for_the_one_account_is_refused(db):

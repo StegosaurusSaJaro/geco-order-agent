@@ -97,6 +97,11 @@ SECTION_HEADING_PATTERN = re.compile(r"^## (.+)$")
 TIER_PRICE_PATTERN = re.compile(r"(.+) price (?:not recorded|\S+)")
 FIELD_SEPARATOR = " | "
 TODAY_ACCOUNTS_PREFIX = "Accounts "
+TODAY_COUNT_LINE_PATTERN = re.compile(r"(open Buyer questions|orders held for review) (\d+)")
+TODAY_SUBJECT_PATTERNS = {
+    "open Buyer questions": r"(?:open\s+buyer|open|buyer)\s+questions?",
+    "orders held for review": r"held\s+orders?|orders?\s+(?:held(?:\s+for\s+review)?|on\s+hold)",
+}
 PERIOD_PHRASES = {
     "same month last year": r"same month (?:of )?last year",
     "this month so far": r"this month(?: so far)?|so far this month|(?:the )?month so far|month[- ]to[- ]date|(?:the )?current month",
@@ -531,6 +536,7 @@ class _Entity:
     numbers: frozenset[str]
     dates: frozenset[str]
     own_numbers: frozenset[str] = frozenset()
+    today_counts: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True, eq=False)
@@ -585,7 +591,7 @@ def _numbers_of(lines) -> frozenset[str]:
     return frozenset().union(*(extract_numbers(_blank_dates(line)) for line in lines))
 
 
-def _entity(kind: str, terms: tuple[str, ...], lines: set[str]) -> _Entity:
+def _entity(kind: str, terms: tuple[str, ...], lines: set[str], today_counts: tuple[tuple[str, str], ...] = ()) -> _Entity:
     own_numbers = _numbers_of(lines)
     if kind == "event":
         own_numbers = _numbers_of(
@@ -597,12 +603,46 @@ def _entity(kind: str, terms: tuple[str, ...], lines: set[str]) -> _Entity:
         numbers=_numbers_of(lines),
         dates=frozenset().union(*(snapshot_dates(line) for line in lines)),
         own_numbers=own_numbers,
+        today_counts=today_counts,
     )
 
 
 def _lists_only(today_line: str, name: str) -> bool:
-    listed = today_line.split(FIELD_SEPARATOR)[-1].removeprefix(TODAY_ACCOUNTS_PREFIX)
-    return listed.strip().lower() == name
+    last_field = today_line.split(FIELD_SEPARATOR)[-1]
+    if not last_field.startswith(TODAY_ACCOUNTS_PREFIX):
+        return False
+    return last_field.removeprefix(TODAY_ACCOUNTS_PREFIX).strip().lower() == name
+
+
+def _today_counts_for(today_lines: list[str], name: str) -> tuple[tuple[str, str], ...]:
+    counts = []
+    for line in today_lines:
+        match = TODAY_COUNT_LINE_PATTERN.match(line)
+        if match and _lists_only(line, name):
+            counts.append((match.group(1), normalize_number(match.group(2))))
+    return tuple(counts)
+
+
+_TODAY_NUMBER = (
+    r"\d+|(?:" + "|".join(NUMBER_TENS) + r")(?:[\s-](?:" + "|".join(NUMBER_UNITS) + r"))?|" + "|".join(NUMBER_UNITS)
+)
+TODAY_MENTION_PATTERNS = {
+    label: re.compile(
+        rf"(?<![\w.,#$€£₱/-])\**(?P<number>{_TODAY_NUMBER})\b\**\s+\**(?:{subject})\b", re.IGNORECASE
+    )
+    for label, subject in TODAY_SUBJECT_PATTERNS.items()
+}
+
+
+def _without_today_counts(sentence: str, entity: _Entity) -> str:
+    for label, count in entity.today_counts:
+        for match in TODAY_MENTION_PATTERNS[label].finditer(sentence):
+            tokens = re.split(r"[\s-]+", match.group("number").lower())
+            if normalize_number(str(_number_run_value(tokens))) == count:
+                start, end = match.span("number")
+                sentence = sentence[:start] + " " * (end - start) + sentence[end:]
+                break
+    return sentence
 
 
 def _build_catalog(snapshot: Snapshot) -> _Catalog:
@@ -625,14 +665,15 @@ def _build_catalog(snapshot: Snapshot) -> _Catalog:
         lines = [line] + [other for other in offer_like_lines if any(p.search(other.lower()) for p in patterns)]
         entity_terms.append(("product", terms, lines))
     recent = sections.get("Recent orders", [])
-    today_account_lines = [line for line in sections.get("Today", []) if line.split(FIELD_SEPARATOR)[-1].startswith(TODAY_ACCOUNTS_PREFIX)]
+    today_lines = sections.get("Today", [])
+    today_counts: dict[str, tuple[tuple[str, str], ...]] = {}
     for line in sections.get("Accounts", []):
         name = line.split(FIELD_SEPARATOR)[0].strip().lower()
         if not name:
             continue
         phrase_texts.add(name)
         lines = [line] + [other for other in recent if other.split(FIELD_SEPARATOR)[0].strip().lower() == name]
-        lines += [other for other in today_account_lines if _lists_only(other, name)]
+        today_counts[name] = _today_counts_for(today_lines, name)
         entity_terms.append(("account", (name,), lines))
     for line in sections.get("Events", []):
         name = line.split(FIELD_SEPARATOR)[0].strip().lower()
@@ -645,7 +686,10 @@ def _build_catalog(snapshot: Snapshot) -> _Catalog:
     merged: dict[tuple[str, tuple[str, ...]], set[str]] = {}
     for kind, terms, lines in entity_terms:
         merged.setdefault((kind, terms), set()).update(lines)
-    entities = [_entity(kind, terms, lines) for (kind, terms), lines in merged.items()]
+    entities = [
+        _entity(kind, terms, lines, today_counts.get(terms[0], ()) if kind == "account" else ())
+        for (kind, terms), lines in merged.items()
+    ]
     phrases = frozenset(tokens for tokens in (_name_tokens(text) for text in phrase_texts) if tokens)
     name_texts = sorted({term for _, terms, _ in entity_terms for term in terms} | phrase_texts, key=len, reverse=True)
     name_pattern = re.compile("|".join(rf"(?<!\w){re.escape(text)}(?!\w)" for text in name_texts if text)) if any(name_texts) else None
@@ -948,7 +992,7 @@ def _entity_number_problems(reply: str, catalog: _Catalog, plan: PlanFigures, al
             continue
         entity = entities[0]
         allowed = entity.numbers.union(*(plan.by_name.get(term, frozenset()) for term in entity.terms)) | _period_allowed(sentence, catalog)[1]
-        wrong = sorted(reply_numbers(sentence, catalog, allowed) - allowed - already_unknown)
+        wrong = sorted(reply_numbers(_without_today_counts(sentence, entity), catalog, allowed) - allowed - already_unknown)
         if wrong:
             problems.append(f"numbers that are not on the snapshot line for {entity.terms[-1]}: {', '.join(wrong[:MAX_REASON_ITEMS])}")
         wrong_dates = _date_problems(reply_dates(sentence), entity.dates)
