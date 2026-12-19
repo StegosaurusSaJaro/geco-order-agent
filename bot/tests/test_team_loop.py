@@ -484,8 +484,8 @@ def test_failed_waiting_question_gets_fixed_reply_and_no_retry(db, monkeypatch):
         raise RuntimeError("transient error")
 
     monkeypatch.setattr(team_answers, "answer_question", boom)
-    runner.run_team_pass(db, now=AS_OF_NOW, business_days=())
-    runner.run_team_pass(db, now=AS_OF_NOW, business_days=())
+    assert runner.answer_next_question(db, now=AS_OF_NOW) == q_id
+    assert runner.answer_next_question(db, now=AS_OF_NOW) is None
 
     row = store.load_goal(db, q_id)
     assert calls["n"] == 1
