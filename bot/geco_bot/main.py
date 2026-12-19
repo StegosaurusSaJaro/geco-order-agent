@@ -24,6 +24,7 @@ from telegram import (
 from telegram.warnings import PTBDeprecationWarning
 from telegram.error import BadRequest, Forbidden, TelegramError, TimedOut
 from telegram.ext import Application, CallbackQueryHandler, ContextTypes, MessageHandler, filters
+from telegram.request import HTTPXRequest
 
 from geco_bot import answers, curator, followups, learning, onboarding, orders
 from geco_bot.config import Settings, load_settings
@@ -62,6 +63,16 @@ REFUSED_EDIT_UNCHANGED = "Your draft is unchanged. To change anything else, send
 CURATION_SHUTDOWN_TIMEOUT_SECONDS = curator.CURATION_TIMEOUT_SECONDS + 5
 STAFF_ENTRY_RETRY_SECONDS = 300
 UNSENT_TIMEOUTS = (httpx.ConnectTimeout, httpx.PoolTimeout)
+TELEGRAM_CONNECT_RETRIES = 3
+TELEGRAM_POOL_SIZE = 256
+
+
+def telegram_request() -> HTTPXRequest:
+    transport = httpx.AsyncHTTPTransport(
+        retries=TELEGRAM_CONNECT_RETRIES,
+        limits=httpx.Limits(max_connections=TELEGRAM_POOL_SIZE),
+    )
+    return HTTPXRequest(connection_pool_size=TELEGRAM_POOL_SIZE, httpx_kwargs={"transport": transport})
 
 
 @dataclass
@@ -1593,7 +1604,7 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0, team_seconds
                                 log.exception("Team shutdown requeue failed")
 
     not_edited = ~filters.UpdateType.EDITED
-    app = Application.builder().token(token).post_init(post_init).post_shutdown(post_shutdown).build()
+    app = Application.builder().token(token).request(telegram_request()).post_init(post_init).post_shutdown(post_shutdown).build()
     app.add_handler(MessageHandler(filters.TEXT & not_edited, text_handler))
     app.add_handler(MessageHandler(filters.CONTACT & not_edited, contact_handler))
     app.add_handler(CallbackQueryHandler(button_handler, pattern=r"^(confirm|cancel|receipt):"))
