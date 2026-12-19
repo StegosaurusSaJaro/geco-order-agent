@@ -710,3 +710,43 @@ def test_a_year_label_is_accepted_only_when_the_snapshot_holds_it(db):
     assert answers.check_reply(f"- In 2025 we sold {last['total']} {last['currency']}.", snap) is None
     assert answers.check_reply(f"- In 2019 we sold {last['total']} {last['currency']}.", snap) is not None
     assert answers.check_reply("We have 2026 units in stock.", snap) is not None
+
+
+def test_a_period_total_beside_an_event_name_is_accepted_and_another_periods_is_refused(db):
+    snap = _bullet_snapshot(db)
+    last = _sales(snap, "last month")
+    held = re.search(r"orders held for review (\d+)", snap.text).group(1)
+
+    today = "Our records show that today we have 0 USD in sales and 0 orders, with Christmas starting on 2026-12-20."
+    wrong = f"Our records show that today we have {last['total']} USD in sales, with Christmas starting on 2026-12-20."
+    held_with_event = f"Today there are {held} orders held for review, and Christmas starts on 2026-12-20."
+
+    assert answers.check_reply(today, snap) is None
+    assert answers.check_reply(held_with_event, snap) is None
+    assert answers.check_reply(wrong, snap) is not None
+
+
+def test_an_amount_from_an_account_line_is_refused_in_a_period_sentence(db):
+    snap = _bullet_snapshot(db)
+    last = _sales(snap, "last month")
+    account_line = next(line for line in snap.text.split("## Accounts\n")[1].split("\n\n")[0].splitlines() if "90 day total" in line)
+    account_total = account_line.split(" | ")[4].removeprefix("90 day total ")
+    assert account_total != last["total"]
+
+    assert answers.check_reply(f"- Last month (November 2026): {last['total']} {last['currency']}.", snap) is None
+    assert answers.check_reply(f"- Last month (November 2026): {account_total} {last['currency']}.", snap) is not None
+
+
+def test_a_four_digit_figure_is_not_read_as_a_year_label_unless_it_looks_like_one(db):
+    _load_sample_files(db)
+    with db.pool.connection() as conn:
+        conn.execute("update products set stock_qty = 2050 where sku = 'DRY-CRM-1L'")
+    snap = snapshot.build_snapshot(db, BULLET_DAY)
+    cream = _product(snap, "DRY-CRM-1L")["name"]
+    sales = _sales(snap, "last year")
+
+    assert answers.check_reply(f"{cream} was ordered for 2050 units.", snap) is None
+    assert answers.check_reply(f"{cream} is enough for 2026 units.", snap) is not None
+    assert answers.check_reply(f"We sold for 2025 {sales['currency']}.", snap) is not None
+    assert answers.check_reply(f"- In 2025 we sold {sales['total']} {sales['currency']}.", snap) is None
+    assert answers.check_reply("- In 2019 we sold 3 units.", snap) is not None

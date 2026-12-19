@@ -66,8 +66,12 @@ DAY_MONTH_PATTERN = re.compile(
     rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+(?:of\s+)?{MONTH_NAME_PATTERN}\b(?:,?\s+(\d{{4}})\b)?", re.IGNORECASE
 )
 MONTH_YEAR_PATTERN = re.compile(rf"\b{MONTH_NAME_PATTERN}\.?\s+(\d{{4}})\b", re.IGNORECASE)
+YEAR_FOLLOWERS = "we our the sales total so sold orders was were is are and compared versus vs with from there it you has had have up down"
 YEAR_LABEL_PATTERN = re.compile(
-    r"\((\d{4})\)|\b(?:in|for|during|since|year)\s+(\d{4})(?![\w-])|(?<![\w-])(\d{4})(?=\s+so far)", re.IGNORECASE
+    r"\((\d{4})\)"
+    r"|\b(?:in|for|during|since|year)\s+(20\d\d)(?=[^\S\n]*(?:[,.:;)!?\n]|$)|\s+(?:" + YEAR_FOLLOWERS.replace(" ", "|") + r")\b)"
+    r"|(?<![\w-])(\d{4})(?=\s+so far)",
+    re.IGNORECASE,
 )
 FRACTION_SIGN_PATTERN = re.compile(r"[\u00bc-\u00be\u2150-\u215f\u2189]|\d\s*/\s*\d")
 PERIOD_WORDS = frozenset(
@@ -98,6 +102,7 @@ PERIOD_PHRASES = {
     "last year": r"last year|previous year",
     "today": r"today",
 }
+CURRENCY_FIELD_PATTERN = re.compile(r"\d (?=[A-Z]{3}\b)([A-Z]{3})\b")
 PERIOD_LINE_PATTERN = re.compile(r"(.+?) \((.+)\)")
 CONTRACTION_PARTS = frozenset({"s", "m", "re", "ll", "d", "t", "ve"})
 SENTENCE_OPENERS = frozenset(
@@ -539,6 +544,7 @@ class _Catalog:
     name_pattern: re.Pattern | None
     periods: tuple[_PeriodRef, ...] = ()
     today_numbers: frozenset[str] = frozenset()
+    currencies: frozenset[str] = frozenset()
 
 
 def _name_tokens(text: str) -> tuple[str, ...]:
@@ -624,6 +630,7 @@ def _build_catalog(snapshot: Snapshot) -> _Catalog:
         name_pattern=name_pattern,
         periods=_period_refs(sections.get("Sales totals", [])),
         today_numbers=frozenset().union(*(extract_numbers(_blank_dates(line)) for line in sections.get("Today", []))),
+        currencies=frozenset(CURRENCY_FIELD_PATTERN.findall("\n".join(sections.get("Sales totals", [])))),
     )
 
 
@@ -895,7 +902,7 @@ def _entity_number_problems(reply: str, catalog: _Catalog, plan: PlanFigures, al
         if len(entities) != 1:
             continue
         entity = entities[0]
-        allowed = entity.numbers.union(*(plan.by_name.get(term, frozenset()) for term in entity.terms))
+        allowed = entity.numbers.union(*(plan.by_name.get(term, frozenset()) for term in entity.terms)) | _period_allowed(sentence, catalog)[1]
         wrong = sorted(reply_numbers(sentence, catalog, allowed) - allowed - already_unknown)
         if wrong:
             problems.append(f"numbers that are not on the snapshot line for {entity.terms[-1]}: {', '.join(wrong[:MAX_REASON_ITEMS])}")
@@ -957,18 +964,33 @@ def _periods_in(sentence: str, catalog: _Catalog) -> list[_PeriodRef]:
     return found
 
 
+def _period_allowed(sentence: str, catalog: _Catalog) -> tuple[list[_PeriodRef], frozenset[str]]:
+    mentioned = _periods_in(sentence, catalog)
+    allowed = frozenset().union(*(ref.numbers for ref in mentioned)) if mentioned else frozenset()
+    if any(ref.name == "today" for ref in mentioned):
+        allowed |= catalog.today_numbers
+    return mentioned, allowed
+
+
+def _amounts(sentence: str, catalog: _Catalog, allowed: frozenset[str]) -> frozenset[str]:
+    if not catalog.currencies:
+        return frozenset()
+    cleaned = _clean_number_text(_blank_dates(sentence), allowed)
+    pattern = re.compile(r"(\d+(?:\.\d+)?)\s?(?:" + "|".join(sorted(catalog.currencies)) + r")\b")
+    return frozenset(normalize_number(match) for match in pattern.findall(cleaned))
+
+
 def _period_number_problems(reply: str, catalog: _Catalog, already_unknown: set[str]) -> list[str]:
     problems: list[str] = []
     for sentence in SENTENCE_SPLIT_PATTERN.split(reply):
-        mentioned = _periods_in(sentence, catalog)
+        mentioned, period_numbers = _period_allowed(sentence, catalog)
         if not mentioned:
             continue
         entity_numbers = frozenset().union(*(entity.numbers for entity in _entities_in(sentence, catalog)))
-        allowed = frozenset().union(*(ref.numbers for ref in mentioned)) | entity_numbers
-        if any(ref.name == "today" for ref in mentioned):
-            allowed |= catalog.today_numbers
+        allowed = period_numbers | entity_numbers
         others = frozenset().union(*(ref.numbers for ref in catalog.periods if ref not in mentioned))
-        wrong = sorted((reply_numbers(sentence, catalog, allowed) & others) - allowed - already_unknown)
+        shown = reply_numbers(sentence, catalog, allowed)
+        wrong = sorted(((shown & others) | _amounts(sentence, catalog, allowed)) - allowed - already_unknown)
         if wrong:
             names = " and ".join(ref.name for ref in mentioned)
             problems.append(f"numbers that are not on the snapshot line for {names}: {', '.join(wrong[:MAX_REASON_ITEMS])}")
