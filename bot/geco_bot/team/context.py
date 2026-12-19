@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from datetime import date
 import os
 from typing import Literal
@@ -50,6 +51,26 @@ class ChatDecision(BaseModel):
     change_requests: list[changes.ChangeProposal] = Field(default_factory=list, max_length=changes.MAX_CARDS_PER_REPLY)
 
 
+@dataclass(frozen=True)
+class BriefingData:
+    agents_paused: bool
+    current_goal: dict | None
+    recent_messages: list[dict]
+    inputs: store.TeamInputs
+    jobs: list[dict]
+    orders: list[dict]
+
+
+def load_briefing_data(db: Database, as_of: date, inputs: store.TeamInputs | None = None) -> BriefingData:
+    agents_paused = store.load_agents_paused(db)
+    current_goal = store.load_current_goal(db)
+    recent_messages = store.load_recent_chat_messages(db, 6)
+    loaded_inputs = inputs if inputs is not None else store.load_team_inputs(db, as_of)
+    jobs = store.load_goal_jobs(db, current_goal["id"]) if current_goal is not None else []
+    orders = store.load_goal_supplier_orders(db, current_goal["id"]) if current_goal is not None else []
+    return BriefingData(agents_paused, current_goal, recent_messages, loaded_inputs, jobs, orders)
+
+
 def build_briefing(
     db: Database,
     goal: dict,
@@ -58,13 +79,14 @@ def build_briefing(
     instructions: dict[str, str] | None = None,
     failure_reason: str | None = None,
     snapshot_text: str | None = None,
+    data: BriefingData | None = None,
 ) -> str:
     loaded = instructions if instructions is not None else agents.INSTRUCTIONS
-    agents_paused = store.load_agents_paused(db)
-    current_goal = store.load_current_goal(db)
-    recent_messages = store.load_recent_chat_messages(db, 6)
-    inputs = store.load_team_inputs(db, as_of)
-    numbers_prompt = agents._build_operations_prompt(inputs, as_of, goal, failure_reason)
+    loaded_data = data if data is not None else load_briefing_data(db, as_of)
+    agents_paused = loaded_data.agents_paused
+    current_goal = loaded_data.current_goal
+    recent_messages = loaded_data.recent_messages
+    numbers_prompt = agents._build_operations_prompt(loaded_data.inputs, as_of, goal, failure_reason)
 
     sections = [
         loaded["company"],
@@ -73,8 +95,8 @@ def build_briefing(
     ]
 
     if current_goal is not None:
-        jobs = store.load_goal_jobs(db, current_goal["id"])
-        orders = store.load_goal_supplier_orders(db, current_goal["id"])
+        jobs = loaded_data.jobs
+        orders = loaded_data.orders
         goal_lines = [
             f"Current goal #{current_goal['id']}: {agents.sanitize_prompt_name(current_goal.get('staff_text') or '')}",
             f"Jobs ({len(jobs)}):",
@@ -119,9 +141,10 @@ def decide_chat(
     model: str | None = None,
     failure_reason: str | None = None,
     snapshot_text: str | None = None,
+    data: BriefingData | None = None,
 ) -> ChatDecision:
     loaded = instructions if instructions is not None else agents.INSTRUCTIONS
-    briefing = build_briefing(db, goal, as_of, instructions=loaded, failure_reason=failure_reason, snapshot_text=snapshot_text)
+    briefing = build_briefing(db, goal, as_of, instructions=loaded, failure_reason=failure_reason, snapshot_text=snapshot_text, data=data)
     instruction = f"{loaded['company']}\n\n{loaded['operations']}"
     chosen_model = model or os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
     result = agents.invoke_llm("operations", chosen_model, instruction, briefing, ChatDecision)

@@ -343,9 +343,10 @@ def mark_goal_picked_up(db: Database, goal_id: int) -> None:
         conn.execute("update goals set picked_up_at = coalesce(picked_up_at, now()) where id = %s", (goal_id,))
 
 
-def save_goal_reply(db: Database, goal_id: int, reply: str, reply_view: dict, finished: bool = False) -> None:
+def save_goal_reply(db: Database, goal_id: int, reply: str, reply_view: dict, finished: bool = False, *, only_if_unanswered: bool = False) -> None:
+    unanswered_only = " and answered_at is null" if only_if_unanswered else ""
     with db.pool.connection() as conn, conn.transaction():
-        conn.execute("update goals set reply = %s, reply_view = %s::jsonb, answered_at = now(), finished_at = case when %s then coalesce(finished_at, now()) else finished_at end where id = %s", (reply, json.dumps(reply_view), finished, goal_id))
+        conn.execute("update goals set reply = %s, reply_view = %s::jsonb, answered_at = now(), finished_at = case when %s then coalesce(finished_at, now()) else finished_at end where id = %s" + unanswered_only, (reply, json.dumps(reply_view), finished, goal_id))
 
 
 def create_job(db: Database, goal_id: int, agent: str, task: str, reason: str, waits_for: int | None = None) -> int:
@@ -469,10 +470,15 @@ def load_waiting_goals(db: Database) -> list[dict]:
     with db.pool.connection() as conn:
         return conn.execute(
             "select * from goals"
-            " where kind in ('question', 'goal')"
+            " where kind = 'goal'"
             " and picked_up_at is null"
             " order by id"
         ).fetchall()
+
+
+def load_next_waiting_question(db: Database) -> dict | None:
+    with db.pool.connection() as conn:
+        return conn.execute("select * from goals where kind = 'question' and answered_at is null order by id limit 1").fetchone()
 
 
 def has_opening_for_day(db: Database, as_of: date) -> bool:

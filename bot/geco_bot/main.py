@@ -1233,7 +1233,7 @@ def voice_too_long(duration_seconds: float | None) -> bool:
     return duration_seconds is None or duration_seconds > VOICE_MAX_SECONDS
 
 
-def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0, team_seconds: float = 5.0) -> Application:
+def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0, team_seconds: float = 5.0, question_seconds: float = 1.0) -> Application:
     async def answer_text(msg, user, text: str):
         reply = await bot.on_text(
             user.id,
@@ -1469,6 +1469,7 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0, team_seconds
 
     stop_event = threading.Event()
     active_pass: asyncio.Future | None = None
+    active_question: asyncio.Future | None = None
 
     async def team_loop(application: Application):
         nonlocal active_pass
@@ -1507,12 +1508,37 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0, team_seconds
                 break
             await asyncio.sleep(team_seconds)
 
+    async def question_loop(application: Application):
+        nonlocal active_question
+        while not stop_event.is_set():
+            answered = None
+            try:
+                now = bot.now_fn() if bot.now_fn is not None else None
+                loop = asyncio.get_running_loop()
+                active_question = loop.run_in_executor(
+                    None,
+                    functools.partial(team_runner.answer_next_question, bot.db, now, bot.business_timezone),
+                )
+                answered = await asyncio.shield(active_question)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("Question pass failed")
+            finally:
+                if active_question is not None and active_question.done():
+                    active_question = None
+            if stop_event.is_set():
+                break
+            if answered is None:
+                await asyncio.sleep(question_seconds)
+
     async def post_init(application: Application):
         stop_event.clear()
         application.bot_data["pending_curations"] = set()
         application.bot_data["curating_question_ids"] = set()
         application.bot_data["receipt_task"] = asyncio.create_task(poll_loop(application))
         application.bot_data["team_task"] = asyncio.create_task(team_loop(application))
+        application.bot_data["question_task"] = asyncio.create_task(question_loop(application))
 
     async def _stop_task(task: asyncio.Task | None) -> None:
         if task is None:
@@ -1539,6 +1565,7 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0, team_seconds
         pending_curations = application.bot_data.pop("pending_curations", None)
         application.bot_data.pop("curating_question_ids", None)
         team_task = application.bot_data.pop("team_task", None)
+        question_task = application.bot_data.pop("question_task", None)
         try:
             await _stop_task(receipt_task)
         finally:
@@ -1547,11 +1574,14 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0, team_seconds
             finally:
                 try:
                     await _stop_task(team_task)
+                    await _stop_task(question_task)
                 finally:
                     wait_finished = True
                     try:
                         if active_pass is not None and not active_pass.done():
                             await asyncio.wait_for(asyncio.shield(active_pass), timeout=30.0)
+                        if active_question is not None and not active_question.done():
+                            await asyncio.wait_for(asyncio.shield(active_question), timeout=30.0)
                     except (asyncio.TimeoutError, Exception):
                         wait_finished = False
                         log.exception("Team pass shutdown wait failed")
@@ -1601,6 +1631,7 @@ def main():
         ),
         poll_seconds=settings.poll_seconds,
         team_seconds=settings.team_seconds,
+        question_seconds=settings.question_seconds,
     ).run_polling()
 
 
