@@ -1,6 +1,5 @@
 from dataclasses import dataclass
 from datetime import date
-import os
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -150,8 +149,11 @@ def decide_chat(
     loaded = instructions if instructions is not None else agents.INSTRUCTIONS
     briefing = build_briefing(db, goal, as_of, instructions=loaded, failure_reason=failure_reason, snapshot_text=snapshot_text, data=data)
     instruction = f"{loaded['company']}\n\n{loaded['operations']}"
-    chosen_model = model or os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
-    result = agents.invoke_llm("operations", chosen_model, instruction, briefing, ChatDecision)
+    models = [model] if model else None
+    return agents.invoke_with_fallback("operations", instruction, briefing, ChatDecision, models, validate=_as_chat_decision)
+
+
+def _as_chat_decision(result: BaseModel) -> ChatDecision:
     if isinstance(result, ChatDecision):
         return result
     return ChatDecision.model_validate(result)
