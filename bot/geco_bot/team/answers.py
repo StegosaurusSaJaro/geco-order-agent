@@ -96,6 +96,7 @@ NUMBER_TOKEN_PATTERN = re.compile(r"\d+(?:\.\d+)?|[^\W\d_]+")
 SECTION_HEADING_PATTERN = re.compile(r"^## (.+)$")
 TIER_PRICE_PATTERN = re.compile(r"(.+) price (?:not recorded|\S+)")
 FIELD_SEPARATOR = " | "
+TODAY_ACCOUNTS_PREFIX = "Accounts "
 PERIOD_PHRASES = {
     "same month last year": r"same month (?:of )?last year",
     "this month so far": r"this month(?: so far)?|so far this month|(?:the )?month so far|month[- ]to[- ]date|(?:the )?current month",
@@ -599,6 +600,11 @@ def _entity(kind: str, terms: tuple[str, ...], lines: set[str]) -> _Entity:
     )
 
 
+def _lists_only(today_line: str, name: str) -> bool:
+    listed = today_line.split(FIELD_SEPARATOR)[-1].removeprefix(TODAY_ACCOUNTS_PREFIX)
+    return listed.strip().lower() == name
+
+
 def _build_catalog(snapshot: Snapshot) -> _Catalog:
     sections = _snapshot_sections(snapshot.text)
     phrase_texts: set[str] = set(sections) | set(PAGE_LINKS.values())
@@ -619,12 +625,14 @@ def _build_catalog(snapshot: Snapshot) -> _Catalog:
         lines = [line] + [other for other in offer_like_lines if any(p.search(other.lower()) for p in patterns)]
         entity_terms.append(("product", terms, lines))
     recent = sections.get("Recent orders", [])
+    today_account_lines = [line for line in sections.get("Today", []) if line.split(FIELD_SEPARATOR)[-1].startswith(TODAY_ACCOUNTS_PREFIX)]
     for line in sections.get("Accounts", []):
         name = line.split(FIELD_SEPARATOR)[0].strip().lower()
         if not name:
             continue
         phrase_texts.add(name)
         lines = [line] + [other for other in recent if other.split(FIELD_SEPARATOR)[0].strip().lower() == name]
+        lines += [other for other in today_account_lines if _lists_only(other, name)]
         entity_terms.append(("account", (name,), lines))
     for line in sections.get("Events", []):
         name = line.split(FIELD_SEPARATOR)[0].strip().lower()

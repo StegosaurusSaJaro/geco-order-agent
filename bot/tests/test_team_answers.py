@@ -683,6 +683,82 @@ def test_today_counts_are_accepted_and_a_wrong_count_is_refused(db):
     assert answers.check_reply(f"Today there are {wrong} orders held for review.", snap) is not None
 
 
+ONE_ACCOUNT = "Bistro Verde Group"
+DOTTED_ACCOUNT = "Harborfront Dining Co."
+THREE_ACCOUNTS = f"{ONE_ACCOUNT}, Harbourline Hotel Manila, {DOTTED_ACCOUNT}"
+
+
+def _snapshot_with_today(db, *lines, rename=None):
+    snap = _bullet_snapshot(db)
+    text = re.sub(r"## Today\n.*?\n\n", "## Today\n" + "\n".join(lines) + "\n\n", snap.text, count=1, flags=re.S)
+    if rename:
+        text = text.replace(*rename)
+    numbers = snap.numbers | answers.extract_numbers("\n".join(lines))
+    return snapshot.Snapshot(text=text, numbers=numbers, skus=snap.skus, product_names=snap.product_names, account_names=snap.account_names)
+
+
+def _today(db, questions=("open Buyer questions 2", ONE_ACCOUNT), held=("orders held for review 3", THREE_ACCOUNTS)):
+    return _snapshot_with_today(
+        db,
+        "supplier orders waiting for Staff 0",
+        f"{questions[0]} | Accounts {questions[1]}",
+        f"{held[0]} | Accounts {held[1]}",
+        "answers waiting to be confirmed 20",
+    )
+
+
+@pytest.mark.parametrize("count", ["1", "3"])
+@pytest.mark.parametrize(
+    "template",
+    [
+        "There are {count} open Buyer questions in our records, from {name}.",
+        "Please review the {count} open Buyer questions from {name} first.",
+    ],
+)
+def test_a_today_count_that_lists_one_account_is_accepted_in_a_sentence_naming_it(db, count, template):
+    snap = _today(db, questions=(f"open Buyer questions {count}", ONE_ACCOUNT))
+
+    assert answers.check_reply(template.format(count=count, name=ONE_ACCOUNT), snap) is None
+
+
+def test_a_today_count_for_one_account_works_when_the_name_has_a_dot_a_comma_or_and(db):
+    for name in (DOTTED_ACCOUNT, "Salt, Pepper and Co."):
+        snap = _snapshot_with_today(
+            db,
+            f"orders held for review 2 | Accounts {name}",
+            rename=("Saffron & Salt Kitchens", name) if name.startswith("Salt") else None,
+        )
+
+        assert answers.check_reply(f"{name} has 2 orders held for review.", snap) is None
+        assert answers.check_reply(f"{name} has 913 orders held for review.", snap) is not None
+
+
+def test_a_wrong_count_for_the_one_account_is_refused(db):
+    snap = _today(db)
+
+    assert answers.check_reply(f"There are 3 open Buyer questions from {ONE_ACCOUNT}.", snap) is not None
+
+
+def test_one_account_given_the_count_of_several_is_refused(db):
+    snap = _today(db)
+
+    assert answers.check_reply(f"{ONE_ACCOUNT} has 3 orders held for review.", snap) is not None
+    assert answers.check_reply("There are 3 orders held for review, from Bistro Verde Group, Harbourline Hotel Manila and Harborfront Dining Co.", snap) is None
+
+
+def test_answers_waiting_to_be_confirmed_given_to_an_account_is_refused(db):
+    snap = _today(db)
+
+    assert answers.check_reply(f"{ONE_ACCOUNT} has 20 answers waiting to be confirmed.", snap) is not None
+
+
+def test_one_order_held_for_review_is_accepted_for_its_account_and_not_for_another(db):
+    snap = _today(db, held=("orders held for review 1", DOTTED_ACCOUNT))
+
+    assert answers.check_reply(f"{DOTTED_ACCOUNT} has 1 order held for review.", snap) is None
+    assert answers.check_reply(f"{ONE_ACCOUNT} has 1 order held for review.", snap) is not None
+
+
 def test_a_year_label_is_accepted_only_when_the_snapshot_holds_it(db):
     snap = _bullet_snapshot(db)
     year = _sales(snap, "this year so far")
