@@ -14,6 +14,7 @@ export type SettleAnswersInput = {
   otherStatus: 'unconfirmed' | 'approved';
   keepAnswer: string;
   otherAnswer: string;
+  confirmedNow?: boolean;
 };
 
 const KNOWLEDGE_PATH = '/knowledge';
@@ -51,6 +52,15 @@ export async function settleAnswersAction(
   }
 
   if (data === 'settled') {
+    if (input.confirmedNow) {
+      return {
+        outcome: 'ok',
+        message:
+          input.mode === 'keep'
+            ? 'Kept and confirmed this answer. Buyers now get it.'
+            : 'Marked still correct and confirmed this answer. Buyers now get it.',
+      };
+    }
     return {
       outcome: 'ok',
       message:

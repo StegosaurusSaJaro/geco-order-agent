@@ -60,7 +60,6 @@ STALE_DRAFT_REPLY = "This draft has changed. Here is the latest one:"
 STALE_EDIT_NOT_SAVED = "Your last change was not saved. Send it again if you still need it."
 REFUSED_EDIT_UNCHANGED = "Your draft is unchanged. To change anything else, send that part again."
 CURATION_SHUTDOWN_TIMEOUT_SECONDS = curator.CURATION_TIMEOUT_SECONDS + 5
-STAFF_ENTRIES_PER_PASS = 5
 STAFF_ENTRY_RETRY_SECONDS = 300
 UNSENT_TIMEOUTS = (httpx.ConnectTimeout, httpx.PoolTimeout)
 
@@ -911,15 +910,12 @@ async def _run_curation(
     model: str,
     ai_fn,
     curating_ids: set[int] | None = None,
-    curation_lock: asyncio.Lock | None = None,
     staff_added: bool = False,
 ) -> None:
     try:
-        lock_ctx = curation_lock if curation_lock is not None else contextlib.nullcontext()
-        async with lock_ctx:
-            await curator.curate_answer(db, item, model=model, ai_fn=ai_fn, staff_added=staff_added)
-            if staff_added:
-                db.mark_staff_entry_curated(item["id"])
+        await curator.curate_answer(db, item, model=model, ai_fn=ai_fn, staff_added=staff_added)
+        if staff_added:
+            db.mark_staff_entry_curated(item["id"])
     except asyncio.CancelledError:
         raise
     except Exception:
@@ -929,6 +925,14 @@ async def _run_curation(
             curating_ids.discard(item["id"])
 
 
+def _has_pending_curation(app: Application) -> bool:
+    bot_data = getattr(app, "bot_data", None)
+    if not isinstance(bot_data, dict):
+        return False
+    pending = bot_data.get("pending_curations")
+    return bool(pending) and any(not task.done() for task in pending)
+
+
 def _schedule_curation(
     app: Application, db: Database, item: dict, *, model: str, ai_fn, staff_added: bool = False
 ) -> None:
@@ -936,11 +940,9 @@ def _schedule_curation(
     if isinstance(bot_data, dict):
         pending = bot_data.setdefault("pending_curations", set())
         curating_ids = bot_data.setdefault("curating_question_ids", set())
-        curation_lock = bot_data.setdefault("curation_lock", asyncio.Lock())
     else:
         pending = None
         curating_ids = None
-        curation_lock = None
     question_id = item["id"]
     if curating_ids is not None and question_id in curating_ids:
         return
@@ -953,7 +955,6 @@ def _schedule_curation(
             model=model,
             ai_fn=ai_fn,
             curating_ids=curating_ids,
-            curation_lock=curation_lock,
             staff_added=staff_added,
         )
     )
@@ -973,15 +974,16 @@ async def process_answers(
     model: str = "gemini-3.5-flash-lite",
     ai_fn=None,
 ) -> int:
+    if _has_pending_curation(app):
+        return 0
     handled = 0
     while (item := db.claim_due_answer()) is not None:
         handled += 1
         if item.get("kind") == "policy":
             _schedule_curation(app, db, item, model=model, ai_fn=ai_fn)
-    for _ in range(STAFF_ENTRIES_PER_PASS):
-        item = db.claim_staff_entry(STAFF_ENTRY_RETRY_SECONDS)
-        if item is None:
-            break
+            return handled
+    item = db.claim_staff_entry(STAFF_ENTRY_RETRY_SECONDS)
+    if item is not None:
         _schedule_curation(app, db, item, model=model, ai_fn=ai_fn, staff_added=True)
     return handled
 
@@ -1509,7 +1511,6 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0, team_seconds
         stop_event.clear()
         application.bot_data["pending_curations"] = set()
         application.bot_data["curating_question_ids"] = set()
-        application.bot_data["curation_lock"] = asyncio.Lock()
         application.bot_data["receipt_task"] = asyncio.create_task(poll_loop(application))
         application.bot_data["team_task"] = asyncio.create_task(team_loop(application))
 
@@ -1537,7 +1538,6 @@ def build_app(token: str, bot: OrderBot, poll_seconds: float = 5.0, team_seconds
         receipt_task = application.bot_data.pop("receipt_task", None)
         pending_curations = application.bot_data.pop("pending_curations", None)
         application.bot_data.pop("curating_question_ids", None)
-        application.bot_data.pop("curation_lock", None)
         team_task = application.bot_data.pop("team_task", None)
         try:
             await _stop_task(receipt_task)
