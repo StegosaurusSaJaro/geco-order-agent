@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 import calendar
 from datetime import date, timedelta
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
 import re
 
 from geco_bot.db import Database
@@ -22,7 +22,6 @@ NUMBER_PATTERN = re.compile(r"\d+(?:\.\d+)?")
 LOCAL_DATE_SQL = f"(coalesce(o.confirmed_at, o.created_at) at time zone '{store.MANILA_TZ}')::date"
 EVENT_LOOKAHEAD_DAYS = 30
 MAX_TODAY_NAMES = 5
-DISPLAY_PLACES = Decimal("0.01")
 
 
 @dataclass(frozen=True)
@@ -373,21 +372,34 @@ def _records_by_month(db: Database, as_of: date) -> dict[date, tuple[date, date]
     return {row["month_start"]: (row["first_day"], row["last_day"]) for row in rows}
 
 
-def _is_partly_covered(period: _Period, records: dict[date, tuple[date, date]]) -> bool:
+def _gap_label(start: date, end: date) -> str:
+    return _month_label(start) if start == end else f"{_month_label(start)} to {_month_label(end)}"
+
+
+def _partial_reason(period: _Period, records: dict[date, tuple[date, date]]) -> str | None:
     if not records:
-        return False
+        return None
     first_day = min(first for first, _ in records.values())
     last_day = max(last for _, last in records.values())
+    reasons = []
     if period.start < first_day:
-        return True
-    if not period.whole_year:
-        return False
-    month = date(period.start.year, 1, 1)
-    while month <= min(period.end, last_day):
-        if month >= date(first_day.year, first_day.month, 1) and month not in records:
-            return True
-        month = _month_start(month.year, month.month + 1)
-    return False
+        reasons.append(f"orders on record start in {_month_label(first_day)}")
+    if period.whole_year:
+        first_month = date(first_day.year, first_day.month, 1)
+        runs: list[list[date]] = []
+        month = max(period.start, first_month)
+        while month <= min(period.end, last_day):
+            if month not in records:
+                if runs and _month_start(runs[-1][-1].year, runs[-1][-1].month + 1) == month:
+                    runs[-1].append(month)
+                else:
+                    runs.append([month])
+            month = _month_start(month.year, month.month + 1)
+        labels = [f"for {_gap_label(run[0], run[-1])}" for run in runs]
+        if labels:
+            joined = labels[0] if len(labels) == 1 else f"{', '.join(labels[:-1])} and {labels[-1]}"
+            reasons.append(f"no orders on record {joined}")
+    return "; ".join(reasons) or None
 
 
 def _period_sales(db: Database, period: _Period) -> tuple[list[dict], dict]:
@@ -410,7 +422,6 @@ def _period_sales(db: Database, period: _Period) -> tuple[list[dict], dict]:
 def _sales_total_lines(db: Database, as_of: date) -> list[str]:
     records = _records_by_month(db, as_of)
     lines = []
-    partly: list[str] = []
     for period in _sales_periods(as_of):
         totals, counts = _period_sales(db, period)
         total_text = ", ".join(f"{_fmt(Decimal(row['total']))} {_clean(row['currency'])}" for row in totals) or "0"
@@ -420,9 +431,9 @@ def _sales_total_lines(db: Database, as_of: date) -> list[str]:
             f"orders {counts['orders']}",
             f"Accounts that ordered {counts['accounts']}",
         ]
-        if _is_partly_covered(period, records):
-            fields.append("partly covered by records")
-            partly.append(f"{period.name} ({period.label})")
+        reason = _partial_reason(period, records)
+        if reason:
+            fields.append(f"partial total: {reason}")
         lines.append(" | ".join(fields))
     if records:
         first_day = min(first for first, _ in records.values())
@@ -433,7 +444,6 @@ def _sales_total_lines(db: Database, as_of: date) -> list[str]:
                     "orders on record",
                     f"first order {first_day}",
                     f"last order {last_day}",
-                    f"partly covered by records: {', '.join(partly) or 'none'}",
                 ]
             )
         )
@@ -487,8 +497,8 @@ def _today_lines(db: Database) -> list[str]:
     return lines
 
 
-def _display(value: Decimal) -> str:
-    return _fmt(value.quantize(DISPLAY_PLACES, rounding=ROUND_HALF_UP))
+def _whole_units(value: Decimal) -> str:
+    return _fmt(value.to_integral_value(rounding=ROUND_CEILING))
 
 
 def _event_stock_lines(db: Database, as_of: date) -> list[str]:
@@ -506,16 +516,19 @@ def _event_stock_lines(db: Database, as_of: date) -> list[str]:
         window = by_id.get(row["id"])
         if window is None:
             continue
-        first_day = max(as_of + timedelta(days=1), window.sales_rise_from)
-        shifted_as_of = first_day - timedelta(days=1)
-        period_start, period_end = calc.period_window(shifted_as_of)
+        horizon = max(row["ends_on"], window.sales_rise_to)
+        shifts = [timedelta(days=0)]
+        while calc.period_window(as_of + shifts[-1])[1] < horizon:
+            shifts.append(shifts[-1] + timedelta(days=calc.DAYS_IN_WEEK))
+        period_start = calc.period_window(as_of)[0]
+        period_end = calc.period_window(as_of + shifts[-1])[1]
         for sku in sorted(window.affected_skus):
             product = products.get(sku)
             if product is None:
                 continue
-            expected = calc.expected_sales(product, windows, shifted_as_of)
+            expected = sum((calc.expected_sales(product, windows, as_of + shift) for shift in shifts), Decimal(0))
             available = product.stock_qty + product.on_the_way_qty
-            verdict = "enough" if available >= expected else f"short by {_display(expected - available)}"
+            verdict = "enough" if available >= expected else f"short by {_whole_units(expected - available)}"
             lines.append(
                 " | ".join(
                     [
@@ -523,12 +536,13 @@ def _event_stock_lines(db: Database, as_of: date) -> list[str]:
                         f"{_clean(product.name)} (SKU {_clean(product.sku)})",
                         f"stock {_fmt(product.stock_qty)}",
                         f"on the way {_fmt(product.on_the_way_qty)}",
-                        f"expected sales {_display(expected)} for {period_start} to {period_end}",
+                        f"expected sales {_whole_units(expected)} for {period_start} to {period_end}",
                         verdict,
                     ]
                 )
             )
     return lines
+
 
 
 def _section(title: str, lines: list[str]) -> str:

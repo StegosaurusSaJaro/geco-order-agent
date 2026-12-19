@@ -108,7 +108,8 @@ CONTRACTION_PARTS = frozenset({"s", "m", "re", "ll", "d", "t", "ve"})
 SENTENCE_OPENERS = frozenset(
     "the we you it there our your this that yes no sorry sure "
     "nothing nobody none currently right here based please use see most both items all some each every "
-    "today also so if for in on at as by from".split()
+    "today also so if for in on at as by from "
+    "orders order sales supplier suppliers open stock restock review check confirm approve answer answers last compared only".split()
 )
 ALLOWED_CAPITALISED_WORDS = frozenset(MONTH_ABBREVIATIONS) | frozenset(
     "i january february march april may june july august september october november december "
@@ -1097,8 +1098,30 @@ def check_reply(reply: str | None, snapshot: Snapshot, plan: PlanFigures = NO_PL
     return "The reply names " + "; ".join(problems) + ". Use only what the snapshot holds."
 
 
-def answer_from_snapshot(reply: str, links: list[str]) -> tuple[str, dict]:
-    return reply.strip(), {**empty_advice_view(), "key": "reply", "links": clean_page_links(links)}
+def _tidy_date(match: re.Match) -> str:
+    year, month, day = match.groups()
+    return f"{int(day)} {MONTH_NAMES[int(month) - 1].capitalize()} {year}"
+
+
+def tidy_reply(reply: str, snapshot: Snapshot | None) -> str:
+    text = ISO_DATE_PATTERN.sub(_tidy_date, reply)
+    currencies = _snapshot_currencies(snapshot)
+    if currencies:
+        amount_pattern = re.compile(r"(?<![\w.,])(\d+(?:\.\d+)?)(\s?(?:" + "|".join(sorted(currencies)) + r")\b)")
+        text = amount_pattern.sub(lambda match: f"{Decimal(match.group(1)):,.2f}{match.group(2)}", text)
+    return text.replace(FIELD_SEPARATOR, ", ").replace("Co..", "Co.")
+
+
+def _snapshot_currencies(snapshot: Snapshot | None) -> frozenset[str]:
+    if snapshot is None:
+        return frozenset()
+    sections = _snapshot_sections(snapshot.text)
+    lines = "\n".join([*sections.get("Sales totals", []), *sections.get("Recent orders", [])])
+    return frozenset(CURRENCY_FIELD_PATTERN.findall(lines))
+
+
+def answer_from_snapshot(reply: str, links: list[str], snapshot: Snapshot | None = None) -> tuple[str, dict]:
+    return tidy_reply(reply.strip(), snapshot), {**empty_advice_view(), "key": "reply", "links": clean_page_links(links)}
 
 
 def could_not_answer() -> tuple[str, dict]:

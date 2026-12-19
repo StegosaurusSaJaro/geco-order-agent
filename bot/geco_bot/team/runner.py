@@ -165,7 +165,7 @@ def _answer_from_snapshot(
             return current
         problem = answers.check_reply(current.reply, snap, plan)
         if problem is None and current.reply is not None:
-            return answers.answer_from_snapshot(current.reply, current.links)
+            return answers.answer_from_snapshot(current.reply, current.links, snap)
         if attempt == answers.MAX_REPLY_RETRIES:
             break
         try:

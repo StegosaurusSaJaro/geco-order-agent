@@ -1,5 +1,5 @@
 from datetime import date, datetime, timedelta, timezone
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
 import itertools
 import re
 import uuid
@@ -753,7 +753,7 @@ COUNT_SQL = (
     "select count(*) as n, count(distinct o.customer_id) as accounts from orders o where o.status in ('confirmed', 'fulfilled')"
     " and (coalesce(o.confirmed_at, o.created_at) at time zone 'Asia/Manila')::date between %s and %s"
 )
-PARTLY_COVERED = "partly covered by records"
+PARTIAL = "partial total: "
 
 
 def _sales_line(lines, name):
@@ -773,7 +773,7 @@ def test_sales_totals_match_sql_for_every_period(db):
 
     for name, label, start, end in SALES_PERIODS:
         line = _sales_line(lines, name)
-        assert line.removesuffix(f" | {PARTLY_COVERED}") == _expected_sales_line(db, name, label, start, end)
+        assert line.split(f" | {PARTIAL}")[0] == _expected_sales_line(db, name, label, start, end)
     month = _sales_line(lines, "this month so far")
     assert "total 0 " not in month
     assert " USD" in month
@@ -796,31 +796,57 @@ def test_sales_total_uses_the_currency_on_the_orders(db):
     assert today == "today (2026-12-19) | total 0 | orders 0 | Accounts that ordered 0"
 
 
-def test_partly_covered_year_is_marked_and_full_month_is_not(db):
+def _delete_orders(db, condition):
+    local = "(coalesce(confirmed_at, created_at) at time zone 'Asia/Manila')::date"
+    with db.pool.connection() as conn:
+        conn.execute(f"delete from order_lines where order_id in (select id from orders where {condition.format(d=local)})")
+        conn.execute(f"delete from order_messages where order_id in (select id from orders where {condition.format(d=local)})")
+        conn.execute(f"delete from orders where {condition.format(d=local)}")
+
+
+def test_partial_reasons_are_worked_out_for_each_period(db):
     _load(db)
     lines = _section(build_snapshot(db, TODAY).text, "Sales totals")
 
+    months_2026 = {r["m"] for r in _rows(db, "select extract(month from (coalesce(confirmed_at, created_at) at time zone 'Asia/Manila')::date)::int as m from orders where status in ('confirmed', 'fulfilled') and extract(year from (coalesce(confirmed_at, created_at) at time zone 'Asia/Manila')::date) = 2026")}
+    assert months_2026 == set(range(6, 13))
+    assert _sales_line(lines, "last year").endswith(f" | {PARTIAL}orders on record start in December 2025")
+    assert _sales_line(lines, "this year so far").endswith(f" | {PARTIAL}no orders on record for January 2026 to May 2026")
+    for name in ("today", "this month so far", "last month", "same month last year"):
+        assert PARTIAL not in _sales_line(lines, name)
     first_day = scalar(db, "select min((coalesce(confirmed_at, created_at) at time zone 'Asia/Manila')::date) from orders where status in ('confirmed', 'fulfilled')")
     last_day = scalar(db, "select max((coalesce(confirmed_at, created_at) at time zone 'Asia/Manila')::date) from orders where status in ('confirmed', 'fulfilled') and (coalesce(confirmed_at, created_at) at time zone 'Asia/Manila')::date <= %s", TODAY)
-    assert PARTLY_COVERED in _sales_line(lines, "last year")
-    assert PARTLY_COVERED in _sales_line(lines, "this year so far")
-    for name in ("today", "this month so far", "last month", "same month last year"):
-        assert PARTLY_COVERED not in _sales_line(lines, name)
-    record = _line_for(lines, "orders on record |")
-    assert f"first order {first_day} | last order {last_day}" in record
-    assert "this year so far (2026), last year (2025)" in record
+    assert _line_for(lines, "orders on record |") == f"orders on record | first order {first_day} | last order {last_day}"
+
+
+def test_both_partial_reasons_and_separate_gaps_are_listed_together(db):
+    _load(db)
+    _delete_orders(db, "{d} < '2026-07-10'")
+    _delete_orders(db, "{d} >= '2026-08-01' and {d} < '2026-09-01'")
+    _delete_orders(db, "{d} >= '2026-10-01' and {d} < '2026-11-01'")
+    lines = _section(build_snapshot(db, TODAY).text, "Sales totals")
+
+    assert _sales_line(lines, "this year so far").endswith(
+        f" | {PARTIAL}orders on record start in July 2026; no orders on record for August 2026 and for October 2026"
+    )
+    assert _sales_line(lines, "last year").endswith(f" | {PARTIAL}orders on record start in July 2026")
+
+
+def test_consecutive_empty_months_are_one_gap(db):
+    _load(db)
+    _delete_orders(db, "{d} >= '2026-06-01' and {d} < '2026-08-01'")
+    lines = _section(build_snapshot(db, TODAY).text, "Sales totals")
+
+    assert _sales_line(lines, "this year so far").endswith(" | partial total: no orders on record for January 2026 to July 2026")
 
 
 def test_month_that_began_before_the_first_order_is_marked(db):
     _load(db)
-    with db.pool.connection() as conn:
-        conn.execute("delete from order_lines where order_id in (select id from orders where (coalesce(confirmed_at, created_at) at time zone 'Asia/Manila')::date < '2025-12-10')")
-        conn.execute("delete from order_messages where order_id in (select id from orders where (coalesce(confirmed_at, created_at) at time zone 'Asia/Manila')::date < '2025-12-10')")
-        conn.execute("delete from orders where (coalesce(confirmed_at, created_at) at time zone 'Asia/Manila')::date < '2025-12-10'")
+    _delete_orders(db, "{d} < '2025-12-10'")
     lines = _section(build_snapshot(db, TODAY).text, "Sales totals")
 
-    assert PARTLY_COVERED in _sales_line(lines, "same month last year")
-    assert PARTLY_COVERED not in _sales_line(lines, "last month")
+    assert _sales_line(lines, "same month last year").endswith(f" | {PARTIAL}orders on record start in December 2025")
+    assert PARTIAL not in _sales_line(lines, "last month")
 
 
 def test_orders_on_record_when_there_are_none(db):
@@ -858,38 +884,68 @@ def _event_check_lines(db, as_of):
     return _section(build_snapshot(db, as_of).text, "Event stock check")
 
 
+def _expected_through(product, events, as_of, horizon):
+    total = Decimal(0)
+    shift = timedelta(days=0)
+    while True:
+        total += calc.expected_sales(product, events, as_of + shift)
+        if calc.period_window(as_of + shift)[1] >= horizon:
+            return total, calc.period_window(as_of + shift)[1]
+        shift += timedelta(days=7)
+
+
+def _ceil(value):
+    return normalize_number(str(value.to_integral_value(rounding=ROUND_CEILING)))
+
+
+def _check_line(db, event, sku):
+    return _line_for([l for l in _event_check_lines(db, TODAY) if l.startswith(f"{event} |")], f"SKU {sku}")
+
+
 def test_event_stock_check_equals_the_calc_figure_when_enough(db):
     _load(db)
     inputs = store.load_team_inputs(db, TODAY)
     product = next(p for p in inputs.products if p.sku == "DRY-CRM-1L")
-    christmas = next(e for e in inputs.events if e.name == "Christmas")
-    shifted = max(TODAY + timedelta(days=1), christmas.sales_rise_from) - timedelta(days=1)
-    expected = calc.expected_sales(product, inputs.events, shifted)
-    start, end = calc.period_window(shifted)
+    expected, end = _expected_through(product, inputs.events, TODAY, date(2026, 12, 26))
 
-    line = _line_for([l for l in _event_check_lines(db, TODAY) if l.startswith("Christmas |")], "SKU DRY-CRM-1L")
+    line = _check_line(db, "Christmas", "DRY-CRM-1L")
 
-    shown = normalize_number(str(expected.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)))
-    assert f"expected sales {shown} for {start} to {end}" in line
+    assert f"expected sales {_ceil(expected)} for 2026-12-20 to {end}" in line
     assert f"stock {normalize_number(str(product.stock_qty))}" in line
     assert line.endswith(" | enough")
     assert product.stock_qty + product.on_the_way_qty >= expected
 
 
-def test_event_stock_check_says_short_by_when_stock_is_low(db):
+def test_event_stock_check_says_short_by_in_whole_units(db):
     _load(db)
     with db.pool.connection() as conn:
         conn.execute("update products set stock_qty = 5 where sku = 'DRY-CRM-1L'")
     inputs = store.load_team_inputs(db, TODAY)
     product = next(p for p in inputs.products if p.sku == "DRY-CRM-1L")
-    christmas = next(e for e in inputs.events if e.name == "Christmas")
-    expected = calc.expected_sales(product, inputs.events, max(TODAY + timedelta(days=1), christmas.sales_rise_from) - timedelta(days=1))
-    short = normalize_number(str((expected - product.stock_qty - product.on_the_way_qty).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)))
+    expected, _ = _expected_through(product, inputs.events, TODAY, date(2026, 12, 26))
+    assert expected != expected.to_integral_value()
 
-    line = _line_for([l for l in _event_check_lines(db, TODAY) if l.startswith("Christmas |")], "SKU DRY-CRM-1L")
+    line = _check_line(db, "Christmas", "DRY-CRM-1L")
 
-    assert line.endswith(f" | short by {short}")
+    assert line.endswith(f" | short by {_ceil(expected - product.stock_qty - product.on_the_way_qty)}")
+    assert "." not in line.split("expected sales ")[1].split(" for ")[0]
     assert "stock 5 |" in line
+
+
+def test_event_stock_check_counts_sales_before_and_during_the_event(db):
+    _load(db)
+    with db.pool.connection() as conn:
+        conn.execute("update products set stock_qty = 20 where sku = 'DRY-CRM-1L'")
+    inputs = store.load_team_inputs(db, TODAY)
+    product = next(p for p in inputs.products if p.sku == "DRY-CRM-1L")
+    new_year_week_alone = calc.expected_sales(product, inputs.events, date(2026, 12, 29))
+    total, end = _expected_through(product, inputs.events, TODAY, date(2027, 1, 1))
+    assert new_year_week_alone <= 20 < total
+
+    line = _check_line(db, "New Year", "DRY-CRM-1L")
+
+    assert f"expected sales {_ceil(total)} for 2026-12-20 to {end}" in line
+    assert line.endswith(f" | short by {_ceil(total - 20)}")
 
 
 def test_event_stock_check_covers_only_events_starting_within_30_days(db):
