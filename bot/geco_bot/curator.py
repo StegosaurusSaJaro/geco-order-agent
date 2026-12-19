@@ -22,7 +22,7 @@ FOOD_SAFETY_CHECK_AGAIN_DAYS = 90
 MAX_TITLE_LENGTH = 120
 MAX_WORDING_LENGTH = 120
 MAX_EXTRA_WORDINGS = 5
-MAX_MATCHES = 3
+MAX_RELATED_LINKS = 3
 TIMEZONE = "Asia/Manila"
 DEFAULT_TOPIC = "general"
 Topic = Literal["delivery", "pickup", "payment", "ordering", "returns", "food_safety", "general"]
@@ -89,13 +89,13 @@ _RETRY = types.HttpRetryOptions(attempts=4, initial_delay=2, exp_base=2, http_st
 
 _CURATOR_INSTRUCTION = (
     "You curate staff answers into a buyer-facing knowledge base.\n"
-    "Given a buyer's question, the staff's answer, and up to 3 existing knowledge entries:\n"
+    "Given a buyer's question, the staff's answer, and existing knowledge entries:\n"
     f"1. topic: exactly one of {', '.join(TOPICS)}.\n"
     "2. wordings: up to 5 alternative ways a buyer might ask this question (no prices, stock counts, or discounts).\n"
     "3. conflicts_with: list of integer IDs from the provided existing entries that contradict this new answer (empty list if none).\n"
     "4. one_buyer: true if the answer applies only to one specific buyer or order, false if it is a general policy.\n"
     "5. food_safety: true if the question or answer involves allergens, dietary restrictions, shelf life, expiration, or food safety.\n"
-    "6. related_ids: list of integer IDs from the provided existing entries about a closely related subject that do not contradict this new answer (empty list if none)."
+    "6. related_ids: up to 3 integer IDs from the provided existing entries that are closest to this new answer on a related subject and do not contradict it (empty list if none)."
 )
 
 
@@ -148,7 +148,7 @@ def _build_prompt(question: str, answer: str, matches: list[dict]) -> str:
         "Existing knowledge entries:",
     ]
     if matches:
-        for entry in matches[:MAX_MATCHES]:
+        for entry in matches:
             lines.append(
                 f"- id={entry['id']} | title={entry['title']} | topic={entry['topic']} | answer={entry['answer']}"
             )
@@ -205,7 +205,7 @@ async def curate_answer(
     if screen_answer(item["question"] or "") is not None or screen_answer(item["answer"] or "") is not None:
         return None
 
-    matches = list(db.search_knowledge(item["question"]))[:MAX_MATCHES]
+    matches = list(db.live_buyer_knowledge_entries())
     prompt = _build_prompt(item["question"], item["answer"], matches)
 
     async def _call_ai() -> CuratorOutput:
@@ -233,13 +233,16 @@ async def curate_answer(
         ai_wordings = output.wordings
         ai_food_safety = output.food_safety
         topic = output.topic
-        match_ids = [entry["id"] for entry in matches]
-        conflict_ids = [entry_id for entry_id in match_ids if entry_id in set(output.conflicts_with)]
-        related_ids = [
-            entry_id
-            for entry_id in match_ids
-            if entry_id in set(output.related_ids) and entry_id not in conflict_ids
-        ]
+        match_id_set = {entry["id"] for entry in matches}
+        conflict_ids = list(dict.fromkeys(eid for eid in output.conflicts_with if eid in match_id_set))
+        conflict_id_set = set(conflict_ids)
+        related_ids = list(
+            dict.fromkeys(
+                eid
+                for eid in output.related_ids
+                if eid in match_id_set and eid not in conflict_id_set
+            )
+        )[:MAX_RELATED_LINKS]
 
     q_wording = item["question"].replace("\x00", "").strip()[:MAX_WORDING_LENGTH]
     seen: set[str] = {q_wording.casefold()} if q_wording else set()

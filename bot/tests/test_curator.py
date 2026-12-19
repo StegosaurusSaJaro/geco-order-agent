@@ -362,7 +362,7 @@ def test_conflict_with_entry_not_shown_to_model_ignored(db):
             insert into knowledge_entries
               (title, topic, answer, wordings, audience, source, status, check_again_on)
             values
-              ('Return window', 'returns', 'Returns within 7 days.', 'return exchange', 'buyers', 'staff', 'approved', '2027-12-31')
+              ('Return window', 'returns', 'Returns within 7 days.', 'return exchange', 'staff', 'staff', 'approved', '2027-12-31')
             returning id
             """
         ).fetchone()["id"]
@@ -1127,3 +1127,266 @@ def test_sample_skips_policies_already_seeded_directly(db):
         )
         conn.execute((Path(__file__).resolve().parents[2] / "supabase/capstone_sample.sql").read_text(encoding="utf-8"))
     assert scalar(db, "select count(*) from open_questions where conversation_id is null") == 0
+
+
+def test_waiting_answer_linked_as_related_and_hidden_from_search(db):
+    with db.pool.connection() as conn:
+        waiting_id = conn.execute(
+            """
+            insert into knowledge_entries
+              (title, topic, answer, wordings, audience, source, status, check_again_on)
+            values
+              ('Saturday delivery hours', 'delivery', 'Saturday deliveries run 8am to 2pm.', 'Saturday delivery hours', 'buyers', 'staff', 'unconfirmed', '2027-12-31')
+            returning id
+            """
+        ).fetchone()["id"]
+    _, qid = insert_answered_question(db, "What time do you deliver on weekdays?", "Weekday deliveries run 7am to 5pm.")
+    prompts = []
+
+    async def related_ai(prompt: str, model: str) -> dict:
+        prompts.append(prompt)
+        return {
+            "topic": "delivery",
+            "wordings": ["Weekday delivery hours"],
+            "conflicts_with": [],
+            "related_ids": [waiting_id],
+            "one_buyer": False,
+            "food_safety": False,
+        }
+
+    assert run(_process_and_wait(fake_app(), db, ai_fn=related_ai)) == 1
+    assert f"id={waiting_id}" in prompts[0]
+    new_id = scalar(db, "select id from knowledge_entries where source = %s", f"staff_answer:{qid}")
+    with db.pool.connection() as conn:
+        links = conn.execute("select from_id, to_id, kind from knowledge_links").fetchall()
+    assert [dict(link) for link in links] == [{"from_id": new_id, "to_id": waiting_id, "kind": "related_to"}]
+    assert db.search_knowledge("Saturday delivery hours") == []
+
+
+def test_waiting_answer_linked_as_conflict(db):
+    with db.pool.connection() as conn:
+        waiting_id = conn.execute(
+            """
+            insert into knowledge_entries
+              (title, topic, answer, wordings, audience, source, status, check_again_on)
+            values
+              ('Sunday delivery', 'delivery', 'We deliver on Sundays.', 'Sunday delivery', 'buyers', 'staff', 'unconfirmed', '2027-12-31')
+            returning id
+            """
+        ).fetchone()["id"]
+    _, qid = insert_answered_question(db, "Do you deliver on Sundays?", "No deliveries on Sundays.")
+    prompts = []
+
+    async def conflict_ai(prompt: str, model: str) -> dict:
+        prompts.append(prompt)
+        return {
+            "topic": "delivery",
+            "wordings": ["Sunday delivery"],
+            "conflicts_with": [waiting_id],
+            "related_ids": [],
+            "one_buyer": False,
+            "food_safety": False,
+        }
+
+    assert run(_process_and_wait(fake_app(), db, ai_fn=conflict_ai)) == 1
+    assert f"id={waiting_id}" in prompts[0]
+    new_id = scalar(db, "select id from knowledge_entries where source = %s", f"staff_answer:{qid}")
+    with db.pool.connection() as conn:
+        links = conn.execute("select from_id, to_id, kind from knowledge_links").fetchall()
+    assert [dict(link) for link in links] == [{"from_id": new_id, "to_id": waiting_id, "kind": "conflicts_with"}]
+
+
+def test_non_live_entries_never_candidates(db):
+    manila_today = datetime.now(ZoneInfo(curator.TIMEZONE)).date()
+    with db.pool.connection() as conn:
+        live_id = conn.execute(
+            """
+            insert into knowledge_entries
+              (title, topic, answer, wordings, audience, source, status, check_again_on)
+            values
+              ('Live policy', 'delivery', 'Deliveries run Mon to Sat.', 'Live policy', 'buyers', 'staff', 'approved', %s)
+            returning id
+            """,
+            (manila_today,),
+        ).fetchone()["id"]
+        undone_id = conn.execute(
+            """
+            insert into knowledge_entries
+              (title, topic, answer, wordings, audience, source, status, check_again_on)
+            values
+              ('Undone policy', 'delivery', 'Old undone.', 'Undone policy', 'buyers', 'staff', 'undone', '2027-12-31')
+            returning id
+            """
+        ).fetchone()["id"]
+        replaced_id = conn.execute(
+            """
+            insert into knowledge_entries
+              (title, topic, answer, wordings, audience, source, status, replaced_by, check_again_on)
+            values
+              ('Replaced policy', 'delivery', 'Old replaced.', 'Replaced policy', 'buyers', 'staff', 'approved', %s, '2027-12-31')
+            returning id
+            """,
+            (live_id,),
+        ).fetchone()["id"]
+        staff_only_id = conn.execute(
+            """
+            insert into knowledge_entries
+              (title, topic, answer, wordings, audience, source, status, check_again_on)
+            values
+              ('Staff policy', 'general', 'Internal rule.', 'Staff policy', 'staff', 'staff', 'approved', '2027-12-31')
+            returning id
+            """
+        ).fetchone()["id"]
+        expired_id = conn.execute(
+            """
+            insert into knowledge_entries
+              (title, topic, answer, wordings, audience, source, status, check_again_on)
+            values
+              ('Expired policy', 'delivery', 'Expired rule.', 'Expired policy', 'buyers', 'staff', 'approved', %s)
+            returning id
+            """,
+            (manila_today - timedelta(days=1),),
+        ).fetchone()["id"]
+
+    _, qid = insert_answered_question(db, "When is delivery cutoff?", "Cutoff is 4pm.")
+    prompts = []
+
+    async def ai(prompt: str, model: str) -> dict:
+        prompts.append(prompt)
+        return {
+            "topic": "delivery",
+            "wordings": ["Delivery cutoff"],
+            "conflicts_with": [undone_id, replaced_id, staff_only_id, expired_id],
+            "related_ids": [live_id, undone_id, replaced_id, staff_only_id, expired_id],
+            "one_buyer": False,
+            "food_safety": False,
+        }
+
+    assert run(_process_and_wait(fake_app(), db, ai_fn=ai)) == 1
+    assert f"id={live_id}" in prompts[0]
+    for hidden_id in (undone_id, replaced_id, staff_only_id, expired_id):
+        assert f"id={hidden_id}" not in prompts[0]
+    new_id = scalar(db, "select id from knowledge_entries where source = %s", f"staff_answer:{qid}")
+    with db.pool.connection() as conn:
+        links = conn.execute("select from_id, to_id, kind from knowledge_links").fetchall()
+    assert [dict(link) for link in links] == [{"from_id": new_id, "to_id": live_id, "kind": "related_to"}]
+
+
+def test_related_links_capped_at_three_conflicts_uncapped(db):
+    entry_ids = []
+    with db.pool.connection() as conn:
+        for i in range(8):
+            row = conn.execute(
+                """
+                insert into knowledge_entries
+                  (title, topic, answer, wordings, audience, source, status, check_again_on)
+                values
+                  (%s, 'delivery', %s, %s, 'buyers', 'staff', 'unconfirmed', '2027-12-31')
+                returning id
+                """,
+                (f"Policy {i}", f"Answer {i}", f"Policy {i}"),
+            ).fetchone()
+            entry_ids.append(row["id"])
+
+    related_candidates = entry_ids[:4]
+    conflict_candidates = entry_ids[4:]
+    _, qid = insert_answered_question(db, "How does delivery work?", "Deliveries run Mon to Sat.")
+
+    async def many_links_ai(prompt: str, model: str) -> dict:
+        return {
+            "topic": "delivery",
+            "wordings": ["Delivery policy"],
+            "conflicts_with": conflict_candidates,
+            "related_ids": related_candidates,
+            "one_buyer": False,
+            "food_safety": False,
+        }
+
+    assert run(_process_and_wait(fake_app(), db, ai_fn=many_links_ai)) == 1
+    new_id = scalar(db, "select id from knowledge_entries where source = %s", f"staff_answer:{qid}")
+    with db.pool.connection() as conn:
+        related_rows = conn.execute(
+            "select to_id from knowledge_links where from_id = %s and kind = 'related_to' order by to_id",
+            (new_id,),
+        ).fetchall()
+        conflict_rows = conn.execute(
+            "select to_id from knowledge_links where from_id = %s and kind = 'conflicts_with' order by to_id",
+            (new_id,),
+        ).fetchall()
+    assert [r["to_id"] for r in related_rows] == related_candidates[:3]
+    assert [r["to_id"] for r in conflict_rows] == conflict_candidates
+
+
+def test_live_buyer_entries_capped_at_sixty_newest_first(db):
+    created_ids = []
+    with db.pool.connection() as conn:
+        for i in range(65):
+            row = conn.execute(
+                """
+                insert into knowledge_entries
+                  (title, topic, answer, wordings, audience, source, status, check_again_on)
+                values
+                  (%s, 'general', %s, %s, 'buyers', 'staff', 'unconfirmed', '2027-12-31')
+                returning id
+                """,
+                (f"Entry {i}", f"Answer {i}", f"Entry {i}"),
+            ).fetchone()
+            created_ids.append(row["id"])
+
+    entries = db.live_buyer_knowledge_entries()
+    assert len(entries) == 60
+    assert [e["id"] for e in entries] == list(reversed(created_ids[-60:]))
+
+
+def test_concurrent_curations_run_sequentially_and_link(db, monkeypatch):
+    _, qid1 = insert_answered_question(db, "When do you deliver?", "We deliver Monday to Saturday.")
+    _, qid2 = insert_answered_question(db, "Do you deliver on Saturday?", "Yes, Saturday deliveries run 8am to 2pm.")
+    monkeypatch.setattr(curator, "CURATION_TIMEOUT_SECONDS", 0.2)
+
+    active = 0
+    max_active = 0
+    prompts: list[str] = []
+
+    async def sequenced_ai(prompt: str, model: str) -> dict:
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        prompts.append(prompt)
+        try:
+            await asyncio.sleep(0.15)
+            if prompt.startswith("Buyer's question: When do you deliver?"):
+                return {
+                    "topic": "delivery",
+                    "wordings": ["Delivery days"],
+                    "conflicts_with": [],
+                    "related_ids": [],
+                    "one_buyer": False,
+                    "food_safety": False,
+                }
+            first_id = scalar(db, "select id from knowledge_entries where source = %s", f"staff_answer:{qid1}")
+            assert f"id={first_id}" in prompt
+            return {
+                "topic": "delivery",
+                "wordings": ["Saturday delivery"],
+                "conflicts_with": [],
+                "related_ids": [first_id],
+                "one_buyer": False,
+                "food_safety": False,
+            }
+        finally:
+            active -= 1
+
+    sent = run(_process_and_wait(fake_app(), db, ai_fn=sequenced_ai))
+
+    assert sent == 2
+    assert max_active == 1
+    assert len(prompts) == 2
+    first_id = scalar(db, "select id from knowledge_entries where source = %s", f"staff_answer:{qid1}")
+    second_id = scalar(db, "select id from knowledge_entries where source = %s", f"staff_answer:{qid2}")
+    assert scalar(db, "select topic from knowledge_entries where id = %s", second_id) == "delivery"
+    with db.pool.connection() as conn:
+        links = conn.execute(
+            "select from_id, to_id, kind from knowledge_links where from_id = %s",
+            (second_id,),
+        ).fetchall()
+    assert [dict(link) for link in links] == [{"from_id": second_id, "to_id": first_id, "kind": "related_to"}]

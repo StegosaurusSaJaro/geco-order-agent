@@ -15,6 +15,7 @@ from geco_bot.reader import unit_allowed
 from geco_bot.receipt import order_ref
 
 RECENT_MESSAGE_COUNT = 6
+LIVE_BUYER_ENTRIES_LIMIT = 60
 LINE_VERSION = 1
 UC31_STOP_ORDERS = 2
 TAPPED_STATUSES = ("chosen", "taught", "shared")
@@ -1074,6 +1075,17 @@ class Database:
                 " and replaced_by is null and check_again_on >= (now() at time zone 'Asia/Manila')::date",
                 (entry_id,),
             ).fetchone()
+
+    def live_buyer_knowledge_entries(self, limit: int = LIVE_BUYER_ENTRIES_LIMIT) -> list[dict]:
+        with self.pool.connection() as conn:
+            return conn.execute(
+                "select id, title, topic, answer from knowledge_entries"
+                " where status in ('approved', 'unconfirmed') and audience = 'buyers'"
+                " and replaced_by is null and check_again_on >= (now() at time zone 'Asia/Manila')::date"
+                " order by created_at desc, id desc"
+                " limit %s",
+                (limit,),
+            ).fetchall()
 
     def product_fact(self, sku: str, fact: str) -> str | None:
         with self.pool.connection() as conn:
