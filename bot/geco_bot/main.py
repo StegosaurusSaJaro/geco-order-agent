@@ -22,7 +22,7 @@ from telegram import (
     Update,
 )
 from telegram.warnings import PTBDeprecationWarning
-from telegram.error import BadRequest, Forbidden, TelegramError, TimedOut
+from telegram.error import BadRequest, Forbidden, NetworkError, TelegramError, TimedOut
 from telegram.ext import Application, CallbackQueryHandler, ContextTypes, MessageHandler, filters
 from telegram.request import HTTPXRequest
 
@@ -63,16 +63,25 @@ REFUSED_EDIT_UNCHANGED = "Your draft is unchanged. To change anything else, send
 CURATION_SHUTDOWN_TIMEOUT_SECONDS = curator.CURATION_TIMEOUT_SECONDS + 5
 STAFF_ENTRY_RETRY_SECONDS = 300
 UNSENT_TIMEOUTS = (httpx.ConnectTimeout, httpx.PoolTimeout)
-TELEGRAM_CONNECT_RETRIES = 3
+TELEGRAM_RETRY_WAITS = (0, 0.5, 1)
 TELEGRAM_POOL_SIZE = 256
+UNSENT_CONNECT_ERRORS = (httpx.ConnectTimeout, httpx.ConnectError)
+
+
+class RetryingRequest(HTTPXRequest):
+    async def do_request(self, *args, **kwargs):
+        for wait in TELEGRAM_RETRY_WAITS:
+            try:
+                return await super().do_request(*args, **kwargs)
+            except NetworkError as error:
+                if not isinstance(error.__cause__, UNSENT_CONNECT_ERRORS):
+                    raise
+                await asyncio.sleep(wait)
+        return await super().do_request(*args, **kwargs)
 
 
 def telegram_request() -> HTTPXRequest:
-    transport = httpx.AsyncHTTPTransport(
-        retries=TELEGRAM_CONNECT_RETRIES,
-        limits=httpx.Limits(max_connections=TELEGRAM_POOL_SIZE),
-    )
-    return HTTPXRequest(connection_pool_size=TELEGRAM_POOL_SIZE, httpx_kwargs={"transport": transport})
+    return RetryingRequest(connection_pool_size=TELEGRAM_POOL_SIZE)
 
 
 @dataclass
