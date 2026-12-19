@@ -528,3 +528,118 @@ def test_old_reply_rows_capped(db):
     assert len(reply_lines) == 5
     for line in reply_lines:
         assert len(line) <= len("- Reply: ") + context.MAX_BRIEFING_REPLY_LEN
+
+
+MAIN_MODEL = "main-model"
+BACKUP_MODEL = "backup-model"
+
+
+@pytest.fixture
+def two_models(monkeypatch):
+    monkeypatch.setenv("GEMINI_MODEL", MAIN_MODEL)
+    monkeypatch.setenv("GEMINI_FALLBACK_MODEL", BACKUP_MODEL)
+
+
+def test_typed_question_uses_backup_model_when_main_fails(db, monkeypatch, two_models):
+    _seed_prototype(db)
+    called: list[str] = []
+
+    def fake_invoke(agent_name, model, instruction, prompt, schema):
+        called.append(model)
+        if model == MAIN_MODEL:
+            raise RuntimeError("daily limit")
+        return context.ChatDecision(answer="point_to_button", button="Approve")
+
+    monkeypatch.setattr(agents, "invoke_llm", fake_invoke)
+    goal_id = staff_call(db, "select create_goal('question', %s)", "approve it")
+    result = runner.handle_goal(db, goal_id, AS_OF)
+
+    assert called == [MAIN_MODEL, BACKUP_MODEL]
+    assert result["reply_view"]["advice_only"] is True
+    assert "Approve" in result["reply"]
+
+
+def test_typed_question_same_failure_reply_when_both_models_fail(db, monkeypatch, two_models):
+    _seed_prototype(db)
+    called: list[str] = []
+
+    def fake_invoke(agent_name, model, instruction, prompt, schema):
+        called.append(model)
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(agents, "invoke_llm", fake_invoke)
+    goal_id = staff_call(db, "select create_goal('question', %s)", "what is going on?")
+    result = runner.handle_goal(db, goal_id, AS_OF)
+
+    assert called == [MAIN_MODEL, BACKUP_MODEL]
+    for question_text in answers.SUGGESTED_QUESTIONS.values():
+        assert question_text in result["reply"]
+
+
+def test_backup_model_not_called_when_main_works(db, monkeypatch, two_models):
+    _seed_prototype(db)
+    called: list[str] = []
+
+    def fake_invoke(agent_name, model, instruction, prompt, schema):
+        called.append(model)
+        return context.ChatDecision(answer="cannot_help")
+
+    monkeypatch.setattr(agents, "invoke_llm", fake_invoke)
+    goal_id = staff_call(db, "select create_goal('question', %s)", "what is going on?")
+    runner.handle_goal(db, goal_id, AS_OF)
+
+    assert called == [MAIN_MODEL]
+
+
+def test_decide_chat_with_explicit_model_tries_only_that_model(db, monkeypatch, two_models):
+    _seed_prototype(db)
+    called: list[str] = []
+
+    def fake_invoke(agent_name, model, instruction, prompt, schema):
+        called.append(model)
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(agents, "invoke_llm", fake_invoke)
+    goal = {"id": 1, "kind": "question", "staff_text": "hello", "suggested_question": None}
+    with pytest.raises(RuntimeError):
+        context.decide_chat(db, goal, AS_OF, model="only-model")
+
+    assert called == ["only-model"]
+
+
+def test_unreadable_main_output_falls_back_to_backup(db, monkeypatch, two_models):
+    _seed_prototype(db)
+    called: list[str] = []
+
+    def fake_invoke(agent_name, model, instruction, prompt, schema):
+        called.append(model)
+        if model == MAIN_MODEL:
+            return agents.OperationsOutput(items=[])
+        return context.ChatDecision(answer="cannot_help")
+
+    monkeypatch.setattr(agents, "invoke_llm", fake_invoke)
+    goal = {"id": 1, "kind": "question", "staff_text": "hello", "suggested_question": None}
+    decision = context.decide_chat(db, goal, AS_OF)
+
+    assert called == [MAIN_MODEL, BACKUP_MODEL]
+    assert decision.answer == "cannot_help"
+
+
+def test_retry_after_failed_number_check_also_falls_back(db, monkeypatch, two_models):
+    _seed_prototype(db)
+    called: list[str] = []
+
+    def fake_invoke(agent_name, model, instruction, prompt, schema):
+        called.append(model)
+        if len(called) == 1:
+            return context.ChatDecision(answer="reply", reply="Whipping Cream sold 987654 units.")
+        if model == MAIN_MODEL:
+            raise RuntimeError("daily limit")
+        return context.ChatDecision(answer="cannot_help")
+
+    monkeypatch.setattr(agents, "invoke_llm", fake_invoke)
+    goal_id = staff_call(db, "select create_goal('question', %s)", "how much whipping cream did we sell?")
+    result = runner.handle_goal(db, goal_id, AS_OF)
+
+    assert called == [MAIN_MODEL, MAIN_MODEL, BACKUP_MODEL]
+    assert result["reply_view"]["advice_only"] is True

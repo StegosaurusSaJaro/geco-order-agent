@@ -35,11 +35,17 @@ FIXTURE_TELEGRAM_ID = 987654321
 FIXTURE_PHONE = "+63917555019"
 FIXTURE_CONTACT = "Zed Contactperson"
 TEST_SKU_COUNT = 3
+SEED_LOADED_AT = "2026-12-19 12:00+08"
 DIRTY_NAME = "Bad|Name\nwith\x07control"
 
 
 def _load(db):
     with db.pool.connection() as conn:
+        conn.execute(
+            "update orders set created_at = created_at - (now() - %s::timestamptz),"
+            " confirmed_at = confirmed_at - (now() - %s::timestamptz)",
+            (SEED_LOADED_AT, SEED_LOADED_AT),
+        )
         conn.execute(SAMPLE_SQL.read_text(encoding="utf-8"))
         conn.execute(ORDERS_SQL.read_text(encoding="utf-8"))
 
