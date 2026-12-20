@@ -283,16 +283,30 @@ def test_confirm_token_still_matches(bot, db, reader, monkeypatch):
 def test_nobody_but_the_bot_can_touch_the_table(db):
     cid = customer_id(db)
     offer_id = add_offer(db, OAT)
-    for role, sub in (("authenticated", "11111111-1111-1111-1111-111111111111"), ("authenticated", ""), ("anon", "")):
-        for sql in (
-            "select * from offer_mentions",
-            f"insert into offer_mentions (customer_id, offer_id) values ('{cid}', {offer_id})",
-            "delete from offer_mentions",
-        ):
-            with db.pool.connection() as conn:
-                with pytest.raises(psycopg.errors.InsufficientPrivilege):
-                    with conn.transaction():
-                        conn.execute(f"set local role {role}")
-                        conn.execute("select set_config('request.jwt.claim.sub', %s, true)", (sub,))
-                        conn.execute(sql)
+    with db.pool.connection() as conn:
+        conn.execute("insert into offer_mentions (customer_id, offer_id) values (%s::uuid, %s)", (cid, offer_id))
+
+    def as_role(role, sub, sql):
+        with db.pool.connection() as conn:
+            with conn.transaction():
+                conn.execute(f"set local role {role}")
+                conn.execute("select set_config('request.jwt.claim.sub', %s, true)", (sub,))
+                cur = conn.execute(sql)
+                return cur.fetchall() if cur.description else cur.rowcount
+
+    staff = "11111111-1111-1111-1111-111111111111"
+    assert as_role("authenticated", staff, "select * from offer_mentions") == []
+    writes = (
+        f"insert into offer_mentions (customer_id, offer_id) values ('{cid}', {offer_id + 1})",
+        "update offer_mentions set mentioned_at = now()",
+        "delete from offer_mentions",
+    )
+    for sql in writes:
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            as_role("authenticated", staff, sql)
+    for sub in ("",):
+        for sql in ("select * from offer_mentions", *writes):
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                as_role("anon", sub, sql)
+    assert scalar(db, "select count(*) from offer_mentions") == 1
     assert scalar(db, "select relrowsecurity from pg_class where relname = 'offer_mentions'") is True

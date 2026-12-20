@@ -10,4 +10,5 @@ create index idx_offer_mentions_offer_id on public.offer_mentions (offer_id);
 alter table public.offer_mentions enable row level security;
 
 revoke all on public.offer_mentions from public, anon, authenticated;
+grant select on public.offer_mentions to authenticated;
 grant all on public.offer_mentions to service_role;
