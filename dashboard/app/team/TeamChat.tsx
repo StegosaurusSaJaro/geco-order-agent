@@ -49,7 +49,7 @@ export function TeamChat({ goals, jobsByGoal, ordersByGoal, hasOlder, olderHref,
   disabledRef.current = disabledQuestions;
   useEffect(() => {
     if (freshGoals.length === 0) return;
-    const timer = setInterval(() => { if (!goalsRef.current.some((g) => isFreshQuestion(g, Date.now()))) return clearInterval(timer); router.refresh(); }, POLL_INTERVAL_MS);
+    const timer = setInterval(() => { router.refresh(); if (!goalsRef.current.some((g) => isFreshQuestion(g, Date.now()))) clearInterval(timer); }, POLL_INTERVAL_MS);
     return () => clearInterval(timer);
   }, [freshGoals.length, router]);
 
