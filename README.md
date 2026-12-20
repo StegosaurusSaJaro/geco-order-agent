@@ -139,7 +139,7 @@ On 30 sample order messages with the live model, 14 were read right without aski
 
 ### One sentence from Staff sets work going
 
-- **Team chat.** Staff ask in plain words: "what is running low?", "how were sales last month compared with the month before?", "is there enough for Christmas?". The AI decides what to look up, and code reads the database and writes the answer. On 58 test questions the main model got 58 right and the backup model 56 (20 December 2026).
+- **Team chat.** Staff ask in plain words: "what is running low?", "how were sales last month compared with the month before?", "is there enough for Christmas?". The AI decides what to look up, and code reads the database and writes the answer. On 58 test questions the main model got 58 right and the backup model 56 (20 December 2026). An answer can carry up to 3 Page Links, buttons that open the matching dashboard page, such as Inventory or Offers. Code keeps only pages from a fixed list.
 - **Plans.** "What should we prepare for?" returns a 7-day plan from stock, sales, Events and Offers. Nothing starts until Staff tap **Do all** or **Do selected**.
 - **Supplier orders.** The Restock job drafts one. Staff change the amounts and approve it, then enter what arrived, and stock goes up once. No real supplier is connected.
 - **Change Cards.** Staff can ask for a change to a stock count, a minimum stock, an Event, an Account's follow-ups or an arrived supplier order. The card shows the old and new value, and only a tap on **Confirm** applies it. A typed "yes" never does.
