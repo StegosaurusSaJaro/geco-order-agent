@@ -5,7 +5,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from geco_bot.db import Database
-from geco_bot.team import agents, changes, store
+from geco_bot.team import agents, asks, changes, store
 
 MAX_BRIEFING_REPLY_LEN = 500
 MAX_CHAT_REPLY_LEN = 1500
@@ -62,6 +62,7 @@ class BriefingData:
     inputs: store.TeamInputs
     jobs: list[dict]
     orders: list[dict]
+    names: asks.Names | None = None
 
 
 def load_briefing_data(db: Database, as_of: date, inputs: store.TeamInputs | None = None) -> BriefingData:
@@ -71,7 +72,7 @@ def load_briefing_data(db: Database, as_of: date, inputs: store.TeamInputs | Non
     loaded_inputs = inputs if inputs is not None else store.load_team_inputs(db, as_of)
     jobs = store.load_goal_jobs(db, current_goal["id"]) if current_goal is not None else []
     orders = store.load_goal_supplier_orders(db, current_goal["id"]) if current_goal is not None else []
-    return BriefingData(agents_paused, current_goal, recent_messages, loaded_inputs, jobs, orders)
+    return BriefingData(agents_paused, current_goal, recent_messages, loaded_inputs, jobs, orders, asks.load_names(db))
 
 
 def build_briefing(

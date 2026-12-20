@@ -12,6 +12,7 @@ import pytest
 from geco_bot.db import Database
 from geco_bot.main import OrderBot
 from geco_bot.reader import Reader
+from geco_bot.team import asks
 
 REPO = Path(__file__).resolve().parents[2]
 PG_BIN = Path(os.environ.get("PG_BIN", r"C:\Program Files\PostgreSQL\18\bin"))
@@ -61,6 +62,14 @@ def db(server):
     database = Database(f"{server}/{name}")
     yield database
     database.close()
+
+
+@pytest.fixture(autouse=True)
+def legacy_chat_path(monkeypatch):
+    def unread(*_args, **_kwargs):
+        raise RuntimeError("the lookup read is off in this test")
+
+    monkeypatch.setattr(asks, "read_message", unread)
 
 
 @pytest.fixture

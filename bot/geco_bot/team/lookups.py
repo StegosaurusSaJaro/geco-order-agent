@@ -2,6 +2,7 @@ from dataclasses import dataclass, replace
 from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 import calendar
+import unicodedata
 from typing import Literal
 
 from pydantic import BaseModel
@@ -22,7 +23,7 @@ FACT_LABELS = {"halal": "Halal", "gluten_free": "Gluten free", "contains_nuts": 
 MEASURES = {"sales": ("sales", "we sold"), "orders": ("orders", "we had"), "units": ("units sold", "we sold"), "average_order": ("average order", "the average order was")}
 GROUP_NOUNS = {"product": "products", "category": "categories", "account": "Accounts"}
 RANK_NAMES = {"stock": "stock", "price": "price", "cost": "cost", "margin": "margin", "units_sold": "units sold in the last 30 days"}
-NORMALISE = lambda text: " ".join("".join(c if c.isalnum() else " " for c in (text or "").casefold()).split())
+NORMALISE = lambda text: " ".join("".join(c if c.isalnum() else " " for c in "".join(m for m in unicodedata.normalize("NFKD", text or "") if not unicodedata.combining(m)).casefold()).split())
 DATE_QUESTION = "I could not read those dates. Which days do you mean? For example, 3 to 10 November 2026."
 LOCAL_DATE = snapshot.LOCAL_DATE_SQL
 SOLD = "o.status::text = any(%s)"
@@ -211,7 +212,7 @@ def _product_answer(db: Database, ask: Ask, as_of: date) -> LookupAnswer:
                     pairs.append(("Offer", f"{_qty(offer['discount_pct'])}% off, {_range(offer['s'], offer['e'])}{need}: {', '.join(deal)}"))
         elif detail == "cost_and_margin":
             pairs.append(("Cost", "not recorded, so the margin is not known" if cost is None else _money(cost, PRICE_CURRENCY)))
-            if cost is not None:
+            if cost is not None and priced:
                 pairs.append(("Margin", ", ".join(f"{t['name']} " + (f"{_percent(p - cost, p)}%" if p > 0 else "not known") for t in priced for p in [prices[t["id"], sku]])))
         elif detail == "sales":
             pairs.append(("Units sold", ", ".join(f"{_units_sold(db, sku, as_of, days, unit)} in the last {days} days" for days in (snapshot.SHORT_WINDOW_DAYS, snapshot.LONG_WINDOW_DAYS))))

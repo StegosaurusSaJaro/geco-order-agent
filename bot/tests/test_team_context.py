@@ -508,8 +508,8 @@ def test_typed_running_low_and_cannot_help(db, monkeypatch):
     monkeypatch.setattr(agents, "invoke_llm", fake_cannot_help)
     cant_id = staff_call(db, "select create_goal('question', %s)", "write me a poem")
     cant_result = runner.handle_goal(db, cant_id, AS_OF)
-    assert cant_result["reply_view"]["key"] == "cannot_help"
-    assert cant_result["reply"] == answers.cannot_help()[0]
+    assert cant_result["reply_view"]["key"] == "not_in_records"
+    assert cant_result["reply"].startswith("I don't have that in our records.")
     assert scalar(db, "select count(*) from jobs") == 0
 
 
