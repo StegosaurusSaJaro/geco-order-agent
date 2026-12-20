@@ -17,6 +17,7 @@ from geco_bot.receipt import order_ref
 RECENT_MESSAGE_COUNT = 6
 LIVE_BUYER_ENTRIES_LIMIT = 60
 LINE_VERSION = 1
+MAX_OFFER_MENTIONS = 2
 UC31_STOP_ORDERS = 2
 TAPPED_STATUSES = ("chosen", "taught", "shared")
 _EXCLUDED_FLAGGED_SQL = (
@@ -536,6 +537,82 @@ class Database:
                     row["offer_id"] = None
                     row["saving_per_unit"] = Decimal("0.00")
         return {r["sku"]: r for r in rows}
+
+    def claim_offer_mentions(self, customer_id: str, tier_id: int, order_id: str) -> list[dict]:
+        with self.pool.connection() as conn, conn.transaction():
+            buyer = conn.execute(
+                "select follow_ups_stopped_at from customers where id = %s", (customer_id,)
+            ).fetchone()
+            if buyer is None or buyer["follow_ups_stopped_at"] is not None:
+                return []
+            skus = [
+                row["sku"]
+                for row in conn.execute(
+                    "select distinct o.sku from offers o join products p on p.sku = o.sku"
+                    " where o.active and p.active and p.stock_qty > 0"
+                    " and not exists (select 1 from order_lines l where l.order_id = %s and l.version = %s and l.sku = o.sku)",
+                    (order_id, LINE_VERSION),
+                ).fetchall()
+            ]
+            if not skus:
+                return []
+            priced = self.price_and_stock(tier_id, skus, conn=conn, customer_id=customer_id)
+            told = {
+                row["offer_id"]
+                for row in conn.execute(
+                    "select offer_id from offer_mentions where customer_id = %s"
+                    " union select offer_id from follow_ups"
+                    " where customer_id = %s and kind = 'offer' and offer_id is not null"
+                    " and (sent_at is not null or claimed_at is not null)",
+                    (customer_id, customer_id),
+                ).fetchall()
+            }
+            winners = {
+                sku: row for sku, row in priced.items()
+                if row["offer_id"] is not None and row["stock_qty"] > 0 and row["offer_id"] not in told
+            }
+            if not winners:
+                return []
+            discounts = {
+                row["id"]: row
+                for row in conn.execute(
+                    "select id, discount_pct, ends_at from offers where id = any(%s)",
+                    ([row["offer_id"] for row in winners.values()],),
+                ).fetchall()
+            }
+            bought = {
+                row["sku"]
+                for row in conn.execute(
+                    "select distinct l.sku from order_lines l join orders o on o.id = l.order_id"
+                    " where o.customer_id = %s and o.status in ('confirmed', 'fulfilled') and l.sku = any(%s)",
+                    (customer_id, list(winners)),
+                ).fetchall()
+            }
+            ranked = sorted(
+                winners.values(),
+                key=lambda row: (row["sku"] not in bought, -discounts[row["offer_id"]]["discount_pct"], row["sku"]),
+            )[:MAX_OFFER_MENTIONS]
+            mentions = []
+            for row in ranked:
+                inserted = conn.execute(
+                    "insert into offer_mentions (customer_id, offer_id) values (%s, %s)"
+                    " on conflict do nothing returning offer_id",
+                    (customer_id, row["offer_id"]),
+                ).fetchone()
+                if inserted is not None:
+                    offer = discounts[row["offer_id"]]
+                    mentions.append(
+                        {
+                            "offer_id": row["offer_id"],
+                            "sku": row["sku"],
+                            "name": row["name"],
+                            "unit_name": row["unit_name"],
+                            "discount_pct": offer["discount_pct"],
+                            "unit_price": row["unit_price"],
+                            "ends_at": offer["ends_at"],
+                        }
+                    )
+            return mentions
 
     def latest_order(self, customer_id: str) -> dict | None:
         with self.pool.connection() as conn:

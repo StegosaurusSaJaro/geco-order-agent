@@ -322,6 +322,14 @@ class OrderBot:
             body = join(body, orders.no_longer_sold_text(removed))
         return body, draft["id"], orders.draft_token(lines)
 
+    def _offer_note(self, customer, order_id: str) -> str:
+        try:
+            mentions = self.db.claim_offer_mentions(customer.id, customer.tier_id, order_id)
+            return followups.offer_mention_line(mentions, self.business_timezone)
+        except Exception:
+            log.exception("could not claim offer mentions for order %s", order_id)
+            return ""
+
     def _asks_about_products(self, reading) -> bool:
         if not getattr(reading, "product_question", None):
             return False
@@ -480,6 +488,7 @@ class OrderBot:
                     dropped,
                     not_included=self.db.listed_words(order_id),
                     refused_note=refused_note,
+                    offer_note=self._offer_note(customer, order_id),
                 ),
             ),
             order_id,

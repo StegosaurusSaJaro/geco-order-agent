@@ -81,6 +81,7 @@ def draft_text(
     heading: str = DRAFT_HEADING,
     not_included: list[str] | None = None,
     refused_note: str = "",
+    offer_note: str = "",
 ) -> str:
     rows = [heading, ""]
     for n, line in enumerate(lines, start=1):
@@ -106,6 +107,8 @@ def draft_text(
         rows.append(refused_note)
     if not_included:
         rows.append(not_included_text(not_included))
+    if offer_note:
+        rows.append(offer_note)
     rows.extend(["", "Tap Confirm to place it or Cancel to drop it."])
     return "\n".join(rows)
 
