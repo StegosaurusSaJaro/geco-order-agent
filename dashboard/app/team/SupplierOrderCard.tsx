@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { formatCurrency } from '@/lib/format';
+import { useRouterNudge } from '@/lib/useRouterNudge';
 import { receiveSupplierOrder, reviewSupplierOrder } from './supplier-actions';
 
 export type SupplierOrderLineView = {
@@ -53,6 +54,7 @@ export function SupplierOrderCard({ order, isLate = false }: { order: SupplierOr
   const linesKey = order.lines
     .map((l) => `${l.sku}:${l.draftedPacks}:${l.approvedPacks ?? ''}:${l.receivedQty ?? ''}`)
     .join('|');
+  const nudgeUntilServerDataArrives = useRouterNudge([order.status, linesKey], pending);
 
   useEffect(() => {
     setPacksBySku(buildInitialPacks(order.lines));
@@ -93,8 +95,10 @@ export function SupplierOrderCard({ order, isLate = false }: { order: SupplierOr
       setError(null);
       const payload = decision === 'approve' ? order.lines.map((l) => ({ sku: l.sku, packs: packsBySku[l.sku] ?? 0 })) : null;
       const res = await reviewSupplierOrder(order.id, decision, payload);
-      if (res.ok) router.refresh();
-      else setError(res.error);
+      if (res.ok) {
+        router.refresh();
+        nudgeUntilServerDataArrives();
+      } else setError(res.error);
     });
   };
 
@@ -115,6 +119,7 @@ export function SupplierOrderCard({ order, isLate = false }: { order: SupplierOr
       if (res.ok) {
         setCounting(false);
         router.refresh();
+        nudgeUntilServerDataArrives();
       } else {
         setError(res.error);
       }

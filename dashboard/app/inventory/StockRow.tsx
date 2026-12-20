@@ -7,6 +7,7 @@ import { Input } from '@/components/ui/input';
 import { TableCell, TableRow } from '@/components/ui/table';
 import { formatCurrency } from '@/lib/format';
 import { LOW_STOCK_PACKS } from '@/lib/orders';
+import { useRouterNudge } from '@/lib/useRouterNudge';
 import { cn } from '@/lib/utils';
 import { updateStockAction, type StockUpdateState } from './actions';
 
@@ -40,6 +41,7 @@ export function StockRow({
     updateStockAction,
     initialState
   );
+  useRouterNudge([initialQty], pending);
   const [loadedQty, setLoadedQty] = useState(initialQty);
   const [inputValue, setInputValue] = useState(String(initialQty));
   const prevInitialQtyRef = useRef(initialQty);

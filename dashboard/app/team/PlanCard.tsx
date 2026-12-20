@@ -4,6 +4,7 @@ import { useEffect, useState, useTransition } from 'react';
 import { useRouter } from 'next/navigation';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
+import { useRouterNudge } from '@/lib/useRouterNudge';
 import { startGoalAction } from './actions';
 import { ReplyText } from './ReplyText';
 
@@ -58,6 +59,7 @@ export function PlanCard({ kind, reply, replyView, alreadyStarted = false, creat
   const [started, setStarted] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [pending, startTransition] = useTransition();
+  const nudgeUntilServerDataArrives = useRouterNudge([alreadyStarted], pending);
   const [now, setNow] = useState(() => Date.now());
   const trackProgress = !reply && !replyView && kind === 'question' && showProgress && Boolean(createdAt);
 
@@ -99,6 +101,7 @@ export function PlanCard({ kind, reply, replyView, alreadyStarted = false, creat
       if (result.ok) {
         setStarted(true);
         router.refresh();
+        nudgeUntilServerDataArrives();
       } else {
         setError(result.error);
       }

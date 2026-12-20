@@ -15,6 +15,7 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { formatCurrency } from '@/lib/format';
+import { useRouterNudge } from '@/lib/useRouterNudge';
 import { saveOfferAction, type SaveOfferResult } from './actions';
 
 export type ProductOption = {
@@ -111,6 +112,7 @@ export function OfferForm({
   const [startsOn, setStartsOn] = useState('');
   const [endsOn, setEndsOn] = useState('');
   const [pending, startTransition] = useTransition();
+  const nudgeUntilServerDataArrives = useRouterNudge([], pending);
   const [result, setResult] = useState<SaveOfferResult | null>(null);
 
   const cost = products.find((product) => product.sku === sku)?.cost ?? null;
@@ -156,6 +158,7 @@ export function OfferForm({
       try {
         const next = await saveOfferAction({ sku, discountPct: percentText, startsOn, endsOn });
         setResult(next);
+        nudgeUntilServerDataArrives();
         if (next.status === 'saved') {
           setPercentText('');
           setStartsOn('');
