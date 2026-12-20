@@ -21,7 +21,7 @@ export function EventBanner({ events, loadError }: EventBannerProps) {
       <div className="rounded-lg border border-border bg-muted/40 px-4 py-2.5 text-sm text-foreground">
         <ul className="flex flex-col gap-1">
           {events.map((event) => (
-            <li key={event.id} className="leading-snug tabular-nums">
+            <li key={event.id} className="leading-snug tabular-nums wrap-anywhere">
               <strong className="font-semibold">{event.name}:</strong>{' '}
               Expected sales are {formatMultiplier(event.multiplier)} times the usual for{' '}
               {event.activeCount === 1 ? '1 product' : `${event.activeCount} products`},{' '}

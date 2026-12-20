@@ -81,13 +81,13 @@ export function StockRow({
       <TableCell className="pl-3 md:pl-2 whitespace-normal md:min-w-[160px] font-medium">
         <div>{name}</div>
         {events.length > 0 ? (
-          <div className="mt-1 flex flex-wrap gap-1">
+          <div className="mt-1 flex w-0 min-w-full flex-wrap gap-1">
             {events.map((event) => (
               <Badge
                 key={event.id}
                 variant="secondary"
                 title={event.name}
-                className="max-w-[140px] sm:max-w-[200px] justify-start font-normal text-muted-foreground"
+                className="min-w-0 max-w-full sm:max-w-[200px] justify-start font-normal text-muted-foreground"
               >
                 <span className="truncate">{event.name}</span>
               </Badge>
