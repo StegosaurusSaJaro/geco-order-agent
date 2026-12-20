@@ -1,43 +1,45 @@
 'use client';
 
-import { useState, useTransition, type FormEvent, type KeyboardEvent } from 'react';
-import { useRouter } from 'next/navigation';
+import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { ArrowUp } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { PauseSwitch } from '../activity/PauseSwitch';
-import { askTeamAction } from './actions';
 
 type ChatBoxProps = {
   agentsPaused: boolean;
+  onSend: (text: string) => void;
 };
 
-export function ChatBox({ agentsPaused }: ChatBoxProps) {
+const MAX_LINES = 5;
+
+export function ChatBox({ agentsPaused, onSend }: ChatBoxProps) {
   const [text, setText] = useState('');
-  const [error, setError] = useState<string | null>(null);
   const [pausePromptOpen, setPausePromptOpen] = useState(false);
-  const [pending, startTransition] = useTransition();
-  const router = useRouter();
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    const lineHeight = parseFloat(getComputedStyle(el).lineHeight) || 20;
+    const maxHeight = lineHeight * MAX_LINES + 8;
+    el.style.height = `${Math.min(el.scrollHeight, maxHeight)}px`;
+    el.style.overflowY = el.scrollHeight > maxHeight ? 'auto' : 'hidden';
+  }, [text]);
 
   const sendQuestion = () => {
-    if (pending || !text.trim()) return;
-    startTransition(async () => {
-      const result = await askTeamAction(text);
-      if (result.ok) {
-        setText('');
-        setError(null);
-        setPausePromptOpen(false);
-        router.refresh();
-      } else {
-        setError(result.error);
-      }
-    });
+    if (!text.trim()) return;
+    const value = text;
+    setText('');
+    setPausePromptOpen(false);
+    onSend(value);
+    textareaRef.current?.focus();
   };
 
   const submit = () => {
-    if (pending || !text.trim()) return;
+    if (!text.trim()) return;
     if (!agentsPaused && /\bpause\b/i.test(text)) {
       setPausePromptOpen(true);
-      setError(null);
       return;
     }
     sendQuestion();
@@ -50,6 +52,7 @@ export function ChatBox({ agentsPaused }: ChatBoxProps) {
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey) {
+      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
       e.preventDefault();
       submit();
     }
@@ -59,6 +62,7 @@ export function ChatBox({ agentsPaused }: ChatBoxProps) {
     <form onSubmit={handleSubmit} className="border-t border-border bg-card p-3">
       <div className="flex items-end gap-2 rounded-xl border border-input bg-background px-3 py-1.5">
         <textarea
+          ref={textareaRef}
           rows={1}
           aria-label="Message the Orchestrator"
           placeholder="Ask the Orchestrator a question"
@@ -71,10 +75,9 @@ export function ChatBox({ agentsPaused }: ChatBoxProps) {
             }
           }}
           onKeyDown={handleKeyDown}
-          disabled={pending}
           className="min-w-0 flex-1 resize-none bg-transparent py-1 text-base md:text-sm outline-none placeholder:text-muted-foreground"
         />
-        <Button type="submit" size="icon" aria-label="Send" disabled={pending || !text.trim()} className="shrink-0">
+        <Button type="submit" size="icon" aria-label="Send" disabled={!text.trim()} className="shrink-0">
           <ArrowUp className="size-4" />
         </Button>
       </div>
@@ -92,16 +95,14 @@ export function ChatBox({ agentsPaused }: ChatBoxProps) {
             />
             <button
               type="button"
-              disabled={pending}
               onClick={sendQuestion}
-              className="text-xs font-medium text-foreground underline underline-offset-3 hover:text-muted-foreground disabled:opacity-50"
+              className="min-h-9 text-xs font-medium text-foreground underline underline-offset-3 focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 hover:text-muted-foreground"
             >
               Send as a question
             </button>
           </div>
         </div>
       )}
-      {error && <p role="alert" className="mt-1.5 text-xs text-destructive">{error}</p>}
     </form>
   );
 }

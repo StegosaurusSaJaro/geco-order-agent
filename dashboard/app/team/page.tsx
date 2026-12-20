@@ -3,11 +3,10 @@ import { AppShell } from '@/components/AppShell';
 import { LiveRefresh } from '@/components/LiveRefresh';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { getSupabaseConfig, requireUser } from '@/lib/supabase';
-import { ChatBox } from './ChatBox';
-import { ChatThread, type GoalRow } from './ChatThread';
+import type { GoalRow } from './ChatThread';
 import type { JobRow } from './JobList';
-import { SuggestedQuestions } from './SuggestedQuestions';
 import type { SupplierOrderView } from './SupplierOrderCard';
+import { TeamChat } from './TeamChat';
 import { TeamPanel, type AgentActionRow } from './TeamPanel';
 
 type SupplierOrderRow = {
@@ -219,19 +218,16 @@ export default async function TeamPage({ searchParams }: TeamPageProps) {
       )}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,1fr)_248px] lg:items-start">
         <div className="flex min-h-[420px] h-[calc(100dvh-13rem)] min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-card">
-          <ChatThread
+          <TeamChat
             goals={goals}
             jobsByGoal={jobsByGoal}
             ordersByGoal={ordersByGoal}
             hasOlder={hasOlder}
             olderHref={olderHref}
             agentsPaused={agentsPaused}
-          />
-          <SuggestedQuestions
             hasWaitingSupplierOrder={hasWaitingSupplierOrder}
             hasUnfinishedJobs={hasUnfinishedJobs}
           />
-          <ChatBox agentsPaused={agentsPaused} />
         </div>
         <TeamPanel
           jobs={jobs}
