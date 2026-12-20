@@ -56,7 +56,8 @@ RESEND_FILE_REPLY = "Please send the file again"
 RESEND_ORDER_REPLY = "Please send your order again so I can build a fresh draft."
 REJECT_NOTICE_TEXT = "Sorry, we couldn't accept order {ref}. A member of the GECO team will contact you shortly."
 OPEN_DRAFT_REMINDER = "You still have an open draft"
-UNCHANGED_DRAFT_HEADING = "Your draft is unchanged:"
+CURRENT_DRAFT_HEADING = "Here is your draft:"
+NO_MESSAGE_QUESTION = "(Photo or file sent with no message)"
 HELP_FALLBACK = "I can help with orders and products. What do you need?"
 DRAFT_REMINDER_INTENTS = ("question", "chit-chat")
 CODE_WRITTEN_INTENTS = ("order", "follow-up", "price-list", "question")
@@ -330,9 +331,11 @@ class OrderBot:
             sku in self.reader.catalog_by_sku for sku in reading.product_skus
         )
 
-    def _product_text(self, customer, reading) -> str:
+    def _product_text(self, customer, reading) -> str | None:
         skus = [sku for sku in reading.product_skus if sku in self.reader.catalog_by_sku]
         products = self.db.price_and_stock(customer.tier_id, skus, customer_id=customer.id)
+        if not products and reading.intent != "question":
+            return None
         return orders.product_text(reading.product_question, skus, products)
 
     def compose(
@@ -378,8 +381,10 @@ class OrderBot:
             said = outcome.text
             resolved_answer = True
         elif self._asks_about_products(reading):
-            said = self._product_text(customer, reading)
-            resolved_answer = True
+            product_said = self._product_text(customer, reading)
+            if product_said is not None:
+                said = product_said
+                resolved_answer = True
         if reading.intent == "price-list":
             return Reply(
                 join(said, orders.price_list_text(self.db.price_list(customer.tier_id))),
@@ -418,7 +423,7 @@ class OrderBot:
             rows = self.db.log_words(message_id, customer.id, open_order_id, unknown)
             words = self.db.listed_words(open_order_id) if open_order_id else [row["word"] for row in rows]
             if has_draft and not (resolved_answer or refused or unknown or dropped):
-                body, order_id, token = self._render_draft(customer, draft, heading=UNCHANGED_DRAFT_HEADING)
+                body, order_id, token = self._render_draft(customer, draft, heading=CURRENT_DRAFT_HEADING)
                 return Reply(body, order_id, draft_token=token, follow_ups=extra_follow_ups)
             return Reply(
                 join(
@@ -760,7 +765,7 @@ class OrderBot:
             source=source,
             draft=draft,
             message_id=inbound_id,
-            question_text=caption or "",
+            question_text=caption or (NO_MESSAGE_QUESTION if reading and reading.intent == "question" else ""),
         )
         self._record_reply(conversation_id, inbound_id, reply)
         return reply

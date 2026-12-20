@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 from conftest import answer, scalar
-from geco_bot import main
+from geco_bot import answers, main
 
 CAFE = -100001
 CHAT = 555
@@ -336,3 +336,36 @@ def test_no_late_product_fact_answer_stays_unconfirmed_without_sending(bot, db):
         )
         == 0
     )
+
+
+def test_reader_prompt_holds_the_wide_question_and_off_topic_lines(reader):
+    wide_question = "- question: the sender asks anything a customer may ask this wholesaler:"
+    wide_off_topic = "When unsure between question and off-topic, choose question."
+    assert wide_question in reader.instruction
+    assert wide_off_topic in reader.instruction
+    assert "opening hours, this bot, or reaching a person on our team." in reader.instruction
+    assert "opening hours or this bot." not in reader.instruction
+    assert "- question: the sender asks about a product, its price or whether it is in stock." not in reader.instruction
+    assert "- off-topic: a genuine request unrelated to ordering from this wholesaler." not in reader.instruction
+
+
+def test_service_question_with_no_saved_answer_opens_a_staff_question(bot, db, reader, monkeypatch):
+    answer(reader, monkeypatch, intent="question", reply="Our office is downtown.")
+    reply = run(bot.on_text(CAFE, CHAT, "where is your office?"))
+    assert reply.text == answers.UNKNOWN_REPLY
+    assert scalar(db, "select count(*) from open_questions where kind = 'policy'") == 1
+
+
+def test_off_topic_opens_no_staff_question(bot, db, reader, monkeypatch):
+    answer(reader, monkeypatch, intent="off-topic", reply="I can only help with orders and products.")
+    reply = run(bot.on_text(CAFE, CHAT, "what is the weather in Manila?"))
+    assert reply.text == "I can only help with orders and products."
+    assert scalar(db, "select count(*) from open_questions") == 0
+
+
+def test_file_with_no_caption_read_as_a_question_gives_staff_a_labelled_question(bot, db, reader, monkeypatch):
+    answer(reader, monkeypatch, intent="question", reply="ok")
+    run(bot.on_file(CAFE, CHAT, "photo", None, None, "image/jpeg", b"\xff\xd8\xff"))
+    with db.pool.connection() as conn:
+        rows = conn.execute("select question from open_questions").fetchall()
+    assert [r["question"] for r in rows] == ["(Photo or file sent with no message)"]
