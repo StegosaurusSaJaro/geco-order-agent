@@ -108,7 +108,7 @@ def test_draft_edit_that_adds_nothing_keeps_the_ai_sentence_out(bot, reader, mon
     answer(reader, monkeypatch, intent="order", edit_draft=True, reply="Done, I changed your draft.", lines=[])
     reply = run(bot.on_text(CAFE, CHAT, "change it"))
     assert "Done, I changed" not in reply.text
-    assert reply.text.startswith("Your draft is unchanged:")
+    assert reply.text.startswith(CURRENT_HEADING)
 
 
 def test_price_question_shows_price_without_stock(bot, db, reader, monkeypatch):
@@ -326,7 +326,7 @@ def test_order_with_nothing_added_and_an_open_draft_shows_the_draft_unchanged(bo
     open_draft(bot, reader, monkeypatch)
     answer(reader, monkeypatch, intent="order", reply="x", lines=[])
     reply = run(bot.on_text(CAFE, CHAT, "add something"))
-    assert reply.text.startswith("Your draft is unchanged:")
+    assert reply.text.startswith(CURRENT_HEADING)
     assert "Oat Milk 1L" in reply.text
     assert reply.order_id and reply.draft_token
     assert orders.NOTHING_ADDED not in reply.text
@@ -336,7 +336,7 @@ def test_edit_with_no_lines_and_an_open_draft_shows_the_draft_unchanged(bot, rea
     open_draft(bot, reader, monkeypatch)
     answer(reader, monkeypatch, intent="order", edit_draft=True, reply="x", lines=[])
     reply = run(bot.on_text(CAFE, CHAT, "clear my draft"))
-    assert reply.text.startswith("Your draft is unchanged:")
+    assert reply.text.startswith(CURRENT_HEADING)
     assert "Oat Milk 1L" in reply.text
 
 
@@ -367,7 +367,7 @@ def test_stripping_a_placeholder_leaves_no_double_space():
 
 SOY = "DRY-SOY-1L"
 WHL = "DRY-WHL-1L"
-UNCHANGED_HEADING = "Your draft is unchanged:"
+CURRENT_HEADING = "Here is your draft:"
 
 
 def switch_off(db, sku):
@@ -422,20 +422,34 @@ def test_question_with_an_unpriced_sku_keeps_the_no_match_text(bot, db, reader, 
     assert reply.text == orders.NO_PRODUCT_MATCH
 
 
-def test_unchanged_heading_is_not_used_when_the_same_reply_removes_a_line(bot, db, reader, monkeypatch):
+def test_current_draft_heading_is_shown_when_the_same_reply_removes_a_line(bot, db, reader, monkeypatch):
     answer(reader, monkeypatch, intent="order", reply="x",
            lines=OAT_LINE + [{"sku": WHL, "quantity": 3, "unit": "CTN12", "raw_text": "3 ctn whole milk"}])
     run(bot.on_text(CAFE, CHAT, "2 ctn oat milk and 3 ctn whole milk"))
     switch_off(db, WHL)
     answer(reader, monkeypatch, intent="order", reply="x", lines=[])
     reply = run(bot.on_text(CAFE, CHAT, "add something else"))
-    assert UNCHANGED_HEADING not in reply.text
-    assert reply.text.startswith(orders.DRAFT_HEADING)
+    assert reply.text.startswith(CURRENT_HEADING)
+    assert "unchanged" not in reply.text.lower()
     assert "We no longer sell" in reply.text
 
 
-def test_unchanged_heading_is_kept_when_nothing_is_removed(bot, reader, monkeypatch):
+def test_current_draft_heading_is_shown_when_a_tier_price_was_raised(bot, db, reader, monkeypatch):
+    open_draft(bot, reader, monkeypatch)
+    customer = db.customer_by_telegram_id(CAFE)
+    with db.pool.connection() as conn:
+        conn.execute(
+            "update tier_prices set unit_price = unit_price + 5 where sku = %s and tier_id = %s", (OAT, customer.tier_id)
+        )
+    answer(reader, monkeypatch, intent="order", reply="x", lines=[])
+    reply = run(bot.on_text(CAFE, CHAT, "add something"))
+    assert reply.text.startswith(CURRENT_HEADING)
+    assert "unchanged" not in reply.text.lower()
+    assert "33.50" in reply.text
+
+
+def test_current_draft_heading_is_shown_when_nothing_changes(bot, reader, monkeypatch):
     open_draft(bot, reader, monkeypatch)
     answer(reader, monkeypatch, intent="order", reply="x", lines=[])
     reply = run(bot.on_text(CAFE, CHAT, "add something"))
-    assert reply.text.startswith(UNCHANGED_HEADING)
+    assert reply.text.startswith(CURRENT_HEADING)

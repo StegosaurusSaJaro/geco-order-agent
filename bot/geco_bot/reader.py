@@ -39,7 +39,7 @@ Messages may be English or Taglish (Tagalog and English mixed).
 Intent classes:
 - order: the sender wants to buy products, or sends a purchase order file.
 - follow-up: the sender asks about an existing draft or past order.
-- question: the sender asks anything a customer may ask this wholesaler: a product, its price or stock, how to order or what they can send, payment, delivery, pickup, returns, receipts, their account, opening hours or this bot.
+- question: the sender asks anything a customer may ask this wholesaler: a product, its price or stock, how to order or what they can send, payment, delivery, pickup, returns, receipts, their account, opening hours, this bot, or reaching a person on our team.
 - price-list: the sender asks for the whole price list without naming a product.
 - chit-chat: greetings, thanks or small talk with nothing to act on.
 - abuse: insults, threats or harassment aimed at the bot or staff.
