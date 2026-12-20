@@ -3,7 +3,6 @@ from decimal import Decimal
 
 from conftest import answer, scalar
 from geco_bot import main, onboarding
-from geco_bot.orders import fill_placeholders
 
 CAFE, RESTAURANT, HOTEL = -100001, -100003, -100006
 CHAT = 555
@@ -30,16 +29,8 @@ def test_price_comes_from_the_senders_tier(bot, db, reader, monkeypatch):
     assert prices[0] == Decimal("28.50") and prices[2] == Decimal("25.65")
 
 
-def test_placeholders_filled_and_unknown_sku_removed():
-    facts = {("price", OAT): "$28.50 per Carton of 12", ("stock", OAT): "120 x Carton of 12"}
-    text = fill_placeholders("Oat milk is ${price:DRY-OAT-1L}, we have {stock:DRY-OAT-1L}. Kale is {price:VEG-KAL-1K}.", facts)
-    assert "$28.50 per Carton of 12" in text and "$$" not in text
-    assert "120 x Carton of 12" in text
-    assert "{" not in text and "VEG-KAL" not in text
-
-
 def test_price_question_answered_at_each_tier(bot, reader, monkeypatch):
-    answer(reader, monkeypatch, intent="question", reply="Oat milk is {price:DRY-OAT-1L}.")
+    answer(reader, monkeypatch, intent="question", product_question="price", product_skus=[OAT], reply="Oat milk is.")
     assert "$28.50" in run(bot.on_text(CAFE, CHAT, "how much is oat milk")).text
     assert "$25.65" in run(bot.on_text(HOTEL, CHAT, "how much is oat milk")).text
 

@@ -57,6 +57,7 @@ RESEND_ORDER_REPLY = "Please send your order again so I can build a fresh draft.
 REJECT_NOTICE_TEXT = "Sorry, we couldn't accept order {ref}. A member of the GECO team will contact you shortly."
 OPEN_DRAFT_REMINDER = "You still have an open draft"
 DRAFT_REMINDER_INTENTS = ("question", "chit-chat")
+CODE_WRITTEN_INTENTS = ("order", "follow-up", "price-list", "question")
 STALE_DRAFT_REPLY = "This draft has changed. Here is the latest one:"
 STALE_EDIT_NOT_SAVED = "Your last change was not saved. Send it again if you still need it."
 REFUSED_EDIT_UNCHANGED = "Your draft is unchanged. To change anything else, send that part again."
@@ -318,6 +319,11 @@ class OrderBot:
             body = join(body, orders.no_longer_sold_text(removed))
         return body, draft["id"], orders.draft_token(lines)
 
+    def _product_text(self, customer, reading) -> str:
+        skus = [sku for sku in reading.product_skus if sku in self.reader.catalog_by_sku]
+        products = self.db.price_and_stock(customer.tier_id, skus, customer_id=customer.id)
+        return orders.product_text(reading.product_question, skus, products)
+
     def compose(
         self,
         customer,
@@ -331,10 +337,8 @@ class OrderBot:
     ) -> Reply:
         if reading is None:
             return Reply(READ_FAILED)
-        facts = orders.reply_facts(
-            self.db.price_and_stock(customer.tier_id, orders.placeholder_skus(reading.reply), customer_id=customer.id)
-        )
-        said = orders.fill_placeholders(reading.reply, facts).replace(learning.NUL, "").strip()
+        code_writes = reading.intent in CODE_WRITTEN_INTENTS or reading.edit_draft
+        said = "" if code_writes else orders.strip_placeholders(reading.reply).replace(learning.NUL, "").strip()
         outcome = answers.resolve_answer(
             self.db,
             self.reader.catalog_by_sku,
@@ -362,6 +366,9 @@ class OrderBot:
         elif outcome.text is not None:
             said = outcome.text
             resolved_answer = True
+        elif reading.intent == "question" and getattr(reading, "product_question", None):
+            said = self._product_text(customer, reading)
+            resolved_answer = True
         if reading.intent == "price-list":
             return Reply(
                 join(said, orders.price_list_text(self.db.price_list(customer.tier_id))),
@@ -378,6 +385,10 @@ class OrderBot:
         ):
             body, order_id, token = self._render_draft(customer, draft, heading=OPEN_DRAFT_REMINDER)
             return Reply(join(said, body), order_id, draft_token=token, follow_ups=extra_follow_ups)
+        if reading.intent == "follow-up" and not reading.edit_draft and not question_with_lines:
+            return Reply(
+                join(said, orders.no_open_draft_text(self.db.latest_order(customer.id))), follow_ups=extra_follow_ups
+            )
         if reading.intent != "order" and not reading.edit_draft and not question_with_lines:
             return Reply(said)
         kept, dropped, refused, unknown = sort_lines(reading.lines, self.reader.catalog_by_sku)
@@ -398,6 +409,7 @@ class OrderBot:
             return Reply(
                 join(
                     said,
+                    "" if refused else orders.NOTHING_ADDED,
                     refused_note,
                     REFUSED_EDIT_UNCHANGED if refused_edit else "",
                     orders.not_included_text(words),
