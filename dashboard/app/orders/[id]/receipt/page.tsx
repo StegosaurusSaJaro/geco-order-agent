@@ -113,7 +113,7 @@ export default async function OrderReceiptPage({
       <article className="mx-auto max-w-[210mm] rounded-md border border-border bg-white p-10 text-foreground shadow-sm print:max-w-none print:rounded-none print:border-0 print:p-0 print:shadow-none">
         <header className="flex items-start justify-between border-b border-border pb-6">
           <div>
-            <div className="text-xl font-bold tracking-tight">GECO Asia</div>
+            <div className="text-xl font-bold tracking-tight">Iloilo Superb Mart</div>
             <div className="mt-1 text-sm font-medium text-muted-foreground">
               Order confirmation
             </div>

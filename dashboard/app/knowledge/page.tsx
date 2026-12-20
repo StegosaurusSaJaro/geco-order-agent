@@ -172,7 +172,7 @@ export default async function KnowledgePage({
             Knowledge
           </h1>
           <p className="mt-0.5 text-sm text-muted-foreground">
-            Everything the bot may tell Buyers about how GECO works. Only confirmed answers reach
+            Everything the bot may tell Buyers about how Iloilo Superb Mart works. Only confirmed answers reach
             Buyers.
           </p>
         </div>
