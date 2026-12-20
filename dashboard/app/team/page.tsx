@@ -207,7 +207,7 @@ export default async function TeamPage({ searchParams }: TeamPageProps) {
       <div className="mb-4">
         <h1 className="text-[22px] font-semibold tracking-[-0.025em] leading-tight">Team</h1>
         <p className="mt-0.5 text-sm text-muted-foreground">
-          Talk to the Orchestrator. It plans the work and brings you anything that needs a decision.
+          Talk to the Operations Assistant. It plans the work and brings you anything that needs a decision.
         </p>
       </div>
       {queryError && (
