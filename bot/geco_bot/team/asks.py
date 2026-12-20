@@ -68,6 +68,7 @@ NAMES_SQL = (
 QUOTED = re.compile(r'"[^"]*"')
 FIGURE = re.compile(r"\d[\d,.]*")
 WORD = re.compile(r"\w+")
+SENTENCE_BREAK = re.compile(r"(:|\s[-\u2013\u2014])\s")
 
 
 class ChatRead(BaseModel):
@@ -200,6 +201,10 @@ def _carried(out: list[lookups.Ask | str], field: str, items: list[tuple[str, st
 
 
 def _capitalised_account(text: str, items: list[tuple[str, str, list[str]]], product_words: set[str]) -> list[str]:
+    text = SENTENCE_BREAK.sub(". ", text)
+    rest = [m.group() for m in WORD.finditer(text)][1:]
+    if 2 * sum(w[0].islower() for w in rest) < len(rest):
+        return []
     owners: dict[str, set[str]] = {}
     for key, _, terms in items:
         for term in terms:

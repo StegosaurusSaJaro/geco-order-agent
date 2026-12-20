@@ -504,6 +504,38 @@ def test_ordinary_or_misplaced_capitals_fill_no_account(text):
     assert ask.account is None
 
 
+TITLE_CASE_SENTENCES = [
+    "What Is The Grand Total This Month?",
+    "What Is the Grand Total This Month?",
+    "Did Sales Dip On Monday This Week?",
+    "How Did Orders Look In December?",
+    "Did The Christmas Menu Sell Well?",
+    "Is Dairy Direct Late Again?",
+    "Is The Hotel Desk Covered This Week?",
+    "Did The Group Order Anything This Week?",
+]
+SENTENCE_START_TEXTS = [
+    "sales were up - Harborfront looked best",
+    "sales were up \u2013 Harborfront looked best",
+    "sales were up \u2014 Harborfront looked best",
+    "the question was: Harborfront or morning?",
+]
+
+
+@pytest.mark.parametrize("text", TITLE_CASE_SENTENCES + SENTENCE_START_TEXTS)
+def test_title_case_talk_and_a_word_after_a_colon_or_dash_fill_no_account(text):
+    (ask,) = _complete([_sales()], text)
+
+    assert ask.account is None
+
+
+@pytest.mark.parametrize("text", ["Is Harborfront late?", "did Harborfront order anything this week?"])
+def test_a_lone_capitalised_account_word_still_fills_the_account(text):
+    (ask,) = _complete([_sales()], text)
+
+    assert ask.account == HARBORFRONT
+
+
 def test_a_capitalised_account_word_never_replaces_the_ai_choice():
     (out,) = _complete([_sales(account=HARBORFRONT)], "did Crestview order anything this week?")
 
