@@ -64,8 +64,8 @@ export function ChatBox({ agentsPaused, onSend }: ChatBoxProps) {
         <textarea
           ref={textareaRef}
           rows={1}
-          aria-label="Message the Orchestrator"
-          placeholder="Ask the Orchestrator a question"
+          aria-label="Message the Operations Assistant"
+          placeholder="Ask the Operations Assistant a question"
           value={text}
           onChange={(e) => {
             const next = e.target.value;

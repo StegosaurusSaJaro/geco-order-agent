@@ -230,7 +230,7 @@ export function ChatThread({
       <>
         {pausedBanner}
         <div ref={scrollRef} role="log" aria-live="polite" className="flex-1 overflow-y-auto p-4 grid place-items-center text-sm text-muted-foreground text-center">
-          No messages yet. Ask the Orchestrator a question below.
+          No messages yet. Ask the Operations Assistant a question below.
         </div>
       </>
     );
@@ -283,7 +283,7 @@ export function ChatThread({
               </div>
               <div className="min-w-0 flex-1 space-y-2">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-semibold text-sm">Orchestrator</span>
+                  <span className="font-semibold text-sm">Operations Assistant</span>
                   <span className="text-xs text-muted-foreground tabular-nums">{formatDateTime(goal.created_at)}</span>
                   {badge}
                 </div>
@@ -331,7 +331,7 @@ export function ChatThread({
           <div className="flex items-start gap-3 min-w-0">
             <div className="size-8 shrink-0 rounded-lg bg-primary text-primary-foreground grid place-items-center"><Bot className="size-4" /></div>
             <div className="min-w-0 flex-1 space-y-2">
-              <div className="flex flex-wrap items-center gap-2"><span className="font-semibold text-sm">Orchestrator</span><span className="text-xs text-muted-foreground tabular-nums">{formatDateTime(msg.createdAt)}</span>{msg.status !== 'sending' && <Badge variant="outline">{msg.status === 'failed' ? 'Not sent' : 'Working'}</Badge>}</div>
+              <div className="flex flex-wrap items-center gap-2"><span className="font-semibold text-sm">Operations Assistant</span><span className="text-xs text-muted-foreground tabular-nums">{formatDateTime(msg.createdAt)}</span>{msg.status !== 'sending' && <Badge variant="outline">{msg.status === 'failed' ? 'Not sent' : 'Working'}</Badge>}</div>
               {msg.status === 'failed' ? (
                 <div className="flex flex-wrap items-center gap-2 text-sm"><span role="alert" className="text-destructive break-words">Not sent.{msg.error ? ` ${msg.error}` : ''}</span><Button type="button" variant="outline" size="sm" className="min-h-9" onClick={() => onRetry?.(msg.localId)}>Try again</Button></div>
               ) : (
