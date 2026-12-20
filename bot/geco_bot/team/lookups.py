@@ -339,7 +339,7 @@ def _sales_answer(db: Database, ask: Ask, as_of: date) -> LookupAnswer:
     notes = [f"Note: the total for {_range(s.start, s.end)} may be partial, because {why}." for s in spans if (why := snapshot._partial_reason(snapshot._Period("", "", s.start, s.end, s.whole_year), records))]
     ranking = group in GROUP_NOUNS
     cap = max(1, min(MAX_LIMIT, ask.limit if ask.limit is not None else DEFAULT_RANK_LIMIT if ranking else DEFAULT_DATE_LIMIT))
-    keys = sorted({k for r in results for k in r}, key=lambda k: ("" if measure == "units" else (k[1] != PRICE_CURRENCY, str(k[1])), (1 if lowest else -1) * results[0].get(k, ("", 0))[1], k[0]) if ranking else (k[0], str(k[1])))
+    keys = sorted({k for r in results for k in r}, key=lambda k: ("" if measure == "units" else str(k[1]), (1 if lowest else -1) * results[0].get(k, ("", 0))[1], k[0]) if ranking else (k[0], str(k[1])))
     split = ranking and measure in ("sales", "average_order") and len({k[1] for k in keys}) > 1
     show = lambda i, k: _value(measure, results[i][k][1] if k in results[i] else Decimal(0), k[1])
     ctx = (["/reports"], ["Which products sold the most this month?", "Compare this month with last month"])

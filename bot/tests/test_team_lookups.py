@@ -260,7 +260,7 @@ def test_units_of_different_products_are_not_added(seeded):
 def test_sales_by_product_with_two_currencies(seeded):
     assert ask(seeded, about="sales", group_by="product", period="this_month") == (
         "From 1 to 16 December 2026 (this month so far), these are the highest products by sales, ranked within each currency.\n"
-        "- Oat Milk 1L: 195.24 USD\n- Free-Range Large Eggs: 115.20 USD\n- House Espresso Arabica Beans: 91.20 USD\n- Free-Range Large Eggs: 5,000.00 PHP"
+        "- Free-Range Large Eggs: 5,000.00 PHP\n- Oat Milk 1L: 195.24 USD\n- Free-Range Large Eggs: 115.20 USD\n- House Espresso Arabica Beans: 91.20 USD"
     )
 
 
@@ -276,7 +276,7 @@ def test_sales_ranking_limit_and_partial_note(seeded):
 def test_sales_by_account_and_average_order(seeded):
     assert ask(seeded, about="sales", group_by="account", period="this_month") == (
         "From 1 to 16 December 2026 (this month so far), these are the highest Accounts by sales, ranked within each currency.\n"
-        "- Third Wave Roastery: 229.20 USD\n- Harborfront Dining Co.: 172.44 USD\n- Kapé Corner: 5,000.00 PHP"
+        "- Kapé Corner: 5,000.00 PHP\n- Third Wave Roastery: 229.20 USD\n- Harborfront Dining Co.: 172.44 USD"
     )
     assert ask(seeded, about="sales", measure="average_order", account="Third Wave Roastery", period="this_month") == (
         "From 1 to 16 December 2026 (this month so far), the average order was 114.60 USD for Third Wave Roastery."
@@ -365,7 +365,7 @@ def test_ranking_by_price_stock_and_units(seeded):
 
 def test_ranking_by_sales_uses_this_month(seeded):
     assert ask(seeded, about="product_ranking", rank_by="sales", limit=1) == (
-        "From 1 to 16 December 2026 (this month so far), these are the highest products by sales, ranked within each currency.\n- Oat Milk 1L: 195.24 USD\n- And 2 more.\n- Free-Range Large Eggs: 5,000.00 PHP"
+        "From 1 to 16 December 2026 (this month so far), these are the highest products by sales, ranked within each currency.\n- Free-Range Large Eggs: 5,000.00 PHP\n- Oat Milk 1L: 195.24 USD\n- And 2 more."
     )
 
 
@@ -459,10 +459,10 @@ def test_units_sold_are_never_added_across_units(seeded):
 def test_a_ranking_never_ranks_one_currency_against_another(seeded):
     assert ask(seeded, about="sales", group_by="account", period="this_month", limit=1) == (
         "From 1 to 16 December 2026 (this month so far), these are the highest Accounts by sales, ranked within each currency.\n"
-        "- Third Wave Roastery: 229.20 USD\n- And 1 more.\n- Kapé Corner: 5,000.00 PHP"
+        "- Kapé Corner: 5,000.00 PHP\n- Third Wave Roastery: 229.20 USD\n- And 1 more."
     )
     assert ask(seeded, about="sales", group_by="account", period="this_month", limit=1, order="lowest").splitlines()[1:] == [
-        "- Harborfront Dining Co.: 172.44 USD", "- And 1 more.", "- Kapé Corner: 5,000.00 PHP"
+        "- Kapé Corner: 5,000.00 PHP", "- Harborfront Dining Co.: 172.44 USD", "- And 1 more."
     ]
 
 
