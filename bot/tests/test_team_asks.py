@@ -336,10 +336,30 @@ def test_a_follow_up_keeps_the_subject_from_the_recent_messages():
 
 
 def test_a_plainly_named_other_item_replaces_the_ai_choice_even_when_it_was_in_the_recent_messages():
-    (ask,) = _complete([_sales(sku=OAT)], "what about arabica?", "sales of oat milk")
     (named,) = _complete([_sales(sku=OAT)], "what about soy milk?", "sales of oat milk")
 
-    assert (ask.sku, named.sku) == (ARABICA, SOY)
+    assert named.sku == SOY
+
+
+def test_one_lone_word_never_swaps_the_ai_choice():
+    (ask,) = _complete([_sales(sku=OAT)], "what about arabica?", "sales of oat milk")
+
+    assert ask.sku == OAT
+
+
+@pytest.mark.parametrize("text", ["and in the third week?", "and the range over the year?", "how much of it went to coffee shops?", "show it as a group total"])
+def test_a_follow_up_with_a_stray_word_keeps_the_subject(text):
+    (kept,) = _complete([_sales(sku=OAT)], text, "how much oat milk did we sell?")
+    (account,) = _complete([_sales(account=HARBORFRONT)], text, f"how is {HARBORFRONT} doing?")
+
+    assert (kept.sku, account.account) == (OAT, HARBORFRONT)
+
+
+@pytest.mark.parametrize("text,sku", [("how is the soy doing", SOY), ("how is the oat doing", OAT), ("how is oat mlk doing", OAT)])
+def test_one_short_word_of_the_name_keeps_the_ai_choice(text, sku):
+    (ask,) = _complete([_sales(sku=sku)], text)
+
+    assert ask.sku == sku
 
 
 def test_a_choice_nobody_named_is_asked_about():

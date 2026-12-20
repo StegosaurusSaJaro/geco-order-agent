@@ -20,6 +20,7 @@ MAX_EVENT_NAMES = 5
 MAX_QUESTION_CHARS = 200
 READ_LIMITS = {"question": MAX_QUESTION_CHARS, "event_names": MAX_EVENT_NAMES, "change_requests": changes.MAX_CARDS_PER_REPLY}
 MIN_CLOSE_CHARS = 4
+MIN_WORD_CHARS = 3
 CLOSE_RATIO = 0.8
 SKIP_WORDS = frozenset({"the", "and", "of", "for", "with", "co", "ltd", "inc", "pack", "large", "small"})
 NUMBER_WORDS = frozenset(
@@ -186,12 +187,9 @@ def _close(text: str, terms: list[str]) -> bool:
     return any(SequenceMatcher(None, h, w).ratio() >= CLOSE_RATIO for term in terms for w in _words(term) for h in heard)
 
 
-def _only_word_of(text: str, items: list[tuple[str, str, list[str]]]) -> set[str]:
-    owners: dict[str, set[str]] = {}
-    for key, _, terms in items:
-        for word in {w for term in terms for w in _words(term) if len(w) >= MIN_CLOSE_CHARS and w.isalpha() and w not in SKIP_WORDS}:
-            owners.setdefault(word, set()).add(key)
-    return {next(iter(keys)) for word in set(_words(text)) if len(keys := owners.get(word, ())) == 1}
+def _shares_word(text: str, terms: list[str]) -> bool:
+    heard = set(_words(text))
+    return any(len(w) >= MIN_WORD_CHARS and w in heard for term in terms for w in _words(term))
 
 
 def _carried(out: list[lookups.Ask | str], field: str, items: list[tuple[str, str, list[str]]]) -> set[str]:
@@ -213,11 +211,9 @@ def _complete(asked: list[lookups.Ask], text: str, recent: str, names: Names) ->
             others = [k for k in here if k != key]
             if len(others) == 1:
                 out[index] = ask.model_copy(update={field: others[0]})
-            elif _close(text, terms[key]):
+            elif _shares_word(text, terms[key]) or _close(text, terms[key]) or key in before:
                 continue
-            elif len(only := _only_word_of(text, items) - {key}) == 1:
-                out[index] = ask.model_copy(update={field: next(iter(only))})
-            elif key not in before:
+            else:
                 out[index] = f"Which {NOUNS[field]} do you mean?"
         carried = _carried(out, field, items)
         empty = [i for i, ask in enumerate(out) if isinstance(ask, lookups.Ask) and ask.about in kinds and not (getattr(ask, field) or "").strip()]
