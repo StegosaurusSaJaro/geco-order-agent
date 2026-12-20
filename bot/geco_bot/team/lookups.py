@@ -22,6 +22,7 @@ PERCENT, CENT = Decimal(100), Decimal("0.01")
 FACT_LABELS = {"halal": "Halal", "gluten_free": "Gluten free", "contains_nuts": "Contains nuts"}
 MEASURES = {"sales": ("sales", "we sold"), "orders": ("orders", "we had"), "units": ("units sold", "we sold"), "average_order": ("average order", "the average order was")}
 GROUP_NOUNS = {"product": "products", "category": "categories", "account": "Accounts"}
+GROUP_SINGULAR = {"product": "product", "category": "category", "account": "Account"}
 RANK_NAMES = {"stock": "stock", "price": "price", "cost": "cost", "margin": "margin", "units_sold": "units sold in the last 30 days"}
 NORMALISE = lambda text: " ".join("".join(c if c.isalnum() else " " for c in "".join(m for m in unicodedata.normalize("NFKD", text or "") if not unicodedata.combining(m)).casefold()).split())
 DATE_QUESTION = "I could not read those dates. Which days do you mean? For example, 3 to 10 November 2026."
@@ -202,7 +203,7 @@ def _product_answer(db: Database, ask: Ask, as_of: date) -> LookupAnswer:
     pairs = [("Status", f"{name} is inactive")] if not product["active"] else []
     for detail in dict.fromkeys(ask.details) or ("stock", "price", "sales"):
         if detail == "stock":
-            pairs.append(("Stock", f"{_qty(product['stock_qty'])} in stock, minimum {_qty(product['min_stock'])} ({unit})"))
+            pairs.append(("Stock", f"{_qty(product['stock_qty'])} x {unit} in stock, minimum {_qty(product['min_stock'])}"))
         elif detail == "price":
             pairs.append((price_label, ", ".join(f"{t['name']} {_money(prices[t['id'], sku], PRICE_CURRENCY) if t in priced else 'not recorded'}" for t in tiers)))
             for offer in snapshot._query(db, OFFERS_SQL, sku, now, now):
@@ -218,7 +219,7 @@ def _product_answer(db: Database, ask: Ask, as_of: date) -> LookupAnswer:
             pairs.append(("Units sold", ", ".join(f"{_units_sold(db, sku, as_of, days, unit)} in the last {days} days" for days in (snapshot.SHORT_WINDOW_DAYS, snapshot.LONG_WINDOW_DAYS))))
         elif detail == "on_the_way":
             way = snapshot._query(db, ON_THE_WAY_SQL, sku)[0]["qty"]
-            pairs.append(("On the way", f"{_qty(way)} ({unit})" if way else "nothing ordered from suppliers"))
+            pairs.append(("On the way", f"{_qty(way)} x {unit}" if way else "nothing ordered from suppliers"))
         elif detail == "facts":
             facts = {r["fact"]: r["value"] for r in snapshot._query(db, "select fact, value from product_facts where sku = %s", sku)}
             pairs += [(label, "not known" if facts.get(fact, "unknown") == "unknown" else facts[fact]) for fact, label in FACT_LABELS.items()]
@@ -230,7 +231,7 @@ def _product_answer(db: Database, ask: Ask, as_of: date) -> LookupAnswer:
 
 def _units_sold(db: Database, sku: str, as_of: date, days: int, unit: str) -> str:
     sold = _figures(db, {"sku": sku}, _span(f"last_{days}_days", None, None, as_of), "units", "product")
-    return " and ".join(f"{_qty(q)} ({u})" for (_, u), (_, q) in sorted(sold.items(), key=lambda item: item[0][1])) or f"0 ({unit})"
+    return " and ".join(f"{_qty(q)} x {u}" for (_, u), (_, q) in sorted(sold.items(), key=lambda item: item[0][1])) or f"0 x {unit}"
 
 
 def _account_answer(db: Database, ask: Ask, as_of: date) -> LookupAnswer:
@@ -241,7 +242,7 @@ def _account_answer(db: Database, ask: Ask, as_of: date) -> LookupAnswer:
     args = (account["id"], SOLD_PARAM, as_of, snapshot.LONG_WINDOW_DAYS, as_of)
     last = snapshot._query(db, f"select {LOCAL_DATE} as d, o.currency, o.total, (select count(*) from order_lines ol where ol.order_id = o.id and ol.version = o.version) as items from orders o where o.customer_id = %s and {SOLD} and {LOCAL_DATE} <= %s::date order by coalesce(o.confirmed_at, o.created_at) desc, o.id desc limit 1", account["id"], SOLD_PARAM, as_of)
     totals = snapshot._query(db, f"select o.currency, sum(o.total) as total, count(*) as orders from orders o where {window} group by o.currency order by o.currency", *args)
-    top = [f"{snapshot._clean(r['name'])}: {_qty(r['qty'])} ({r['unit']}) in the last 90 days" for r in snapshot._query(db, f"select p.name, u.name as unit, sum(ol.quantity) as qty from order_lines ol join orders o on o.id = ol.order_id and ol.version = o.version join products p on p.sku = ol.sku join units_of_measure u on u.code = ol.unit_code where {window} group by p.sku, p.name, u.name order by qty desc, p.sku limit {snapshot.TOP_PRODUCT_COUNT}", *args)]
+    top = [f"{snapshot._clean(r['name'])}: {_qty(r['qty'])} x {r['unit']} in the last 90 days" for r in snapshot._query(db, f"select p.name, u.name as unit, sum(ol.quantity) as qty from order_lines ol join orders o on o.id = ol.order_id and ol.version = o.version join products p on p.sku = ol.sku join units_of_measure u on u.code = ol.unit_code where {window} group by p.sku, p.name, u.name order by qty desc, p.sku limit {snapshot.TOP_PRODUCT_COUNT}", *args)]
     total_text = " and ".join(_money(r["total"], r["currency"]) for r in totals) + f" in {_plural(sum(r['orders'] for r in totals), 'order')}" if totals else "no orders"
     follow, links = [f"What does {name} usually buy?", f"How much did {name} order last month?"], ["/orders"]
     if not ask.details and not last:
@@ -289,7 +290,7 @@ def _figures(db: Database, flt: dict, span: _Span, measure: str, group: str) -> 
 def _value(measure: str, value: Decimal, tag: str | None) -> str:
     if measure == "orders":
         return _plural(int(value), "order")
-    return f"{_qty(value)} ({tag})" if measure == "units" else _money(value, tag)
+    return f"{_qty(value)} x {tag}" if measure == "units" else _money(value, tag)
 
 
 def _change(later: Decimal, earlier: Decimal, measure: str, tag: str | None) -> str:
@@ -337,7 +338,7 @@ def _sales_answer(db: Database, ask: Ask, as_of: date) -> LookupAnswer:
     if mixed:
         group, results = "product", run("product")
     records, suffix, lowest = snapshot._records_by_month(db, as_of), f" for {' and '.join(scope)}" if scope else "", ask.order == "lowest"
-    notes = [f"Note: the total for {_range(s.start, s.end)} may be partial, because {why}." for s in spans if (why := snapshot._partial_reason(snapshot._Period("", "", s.start, s.end, s.whole_year), records))]
+    notes = [f"Note: the total for {_range(s.start, s.end)} may be partial: {why}." for s in spans if (why := snapshot._partial_reason(snapshot._Period("", "", s.start, s.end, s.whole_year), records))]
     ranking = group in GROUP_NOUNS
     cap = max(1, min(MAX_LIMIT, ask.limit if ask.limit is not None else DEFAULT_RANK_LIMIT if ranking else DEFAULT_DATE_LIMIT))
     keys = sorted({k for r in results for k in r}, key=lambda k: ("" if measure == "units" else str(k[1]), (1 if lowest else -1) * results[0].get(k, ("", 0))[1], k[0]) if ranking else (k[0], str(k[1])))
@@ -346,7 +347,7 @@ def _sales_answer(db: Database, ask: Ask, as_of: date) -> LookupAnswer:
     ctx = (["/reports"], ["Which products sold the most this month?", "Compare this month with last month"])
     first, other = spans[0].words, spans[-1].words
     if not keys:
-        return _reply(f"{first}, we had no {MEASURES[measure][0]}{suffix}." + (f" {other} had none either." if compare else ""), notes, *ctx)
+        return _reply(f"{first}, we had no {MEASURES[measure][0]}{suffix}." + (f" {other}, we had none either." if compare else ""), notes, *ctx)
     if compare:
         change = lambda k: _change(results[0][k][1] if k in results[0] else Decimal(0), results[1][k][1] if k in results[1] else Decimal(0), measure, k[1])
         if len(keys) == 1:
@@ -358,6 +359,11 @@ def _sales_answer(db: Database, ask: Ask, as_of: date) -> LookupAnswer:
         word = "lowest" if lowest else "highest"
         if group == "total" and not mixed:
             return _reply(f"{first}, {MEASURES[measure][1]} {' and '.join(show(0, k) for k in keys)}{suffix}.", notes, *ctx)
+        if ranking and not mixed and ask.limit == 1 and len({k[1] for k in keys}) == 1:
+            tied = [row for k, row in zip(keys, rows) if results[0][k][1] == results[0][keys[0]][1]]
+            if len(tied) == 1:
+                return _reply(f"{first}, the {GROUP_SINGULAR[group]} with the {word} {MEASURES[measure][0]}{suffix} was {tied[0]}.", notes, *ctx)
+            return _reply(f"{first}, these are tied for the {word} {MEASURES[measure][0]}{suffix}.", tied + notes, *ctx, cap=len(tied) + len(notes))
         if mixed:
             head = f"{first}, these products are sold in different units, so I list them one by one instead of adding them{suffix}."
         elif ranking:
@@ -365,7 +371,7 @@ def _sales_answer(db: Database, ask: Ask, as_of: date) -> LookupAnswer:
         else:
             head = f"{first}, here are the {MEASURES[measure][0]} by {group}{suffix}."
     groups = [[row for k, row in zip(keys, rows) if not split or k[1] == tag] for tag in (dict.fromkeys(k[1] for k in keys) if split else [None])]
-    bullets = [line for group in groups for line in [*group[:cap], *([f"And {len(group) - cap} more."] if len(group) > cap else [])]] + notes
+    bullets = [line for group in groups for line in [*group[:cap], *([f"And {len(group) - cap} more."] if ask.limit is None and len(group) > cap else [])]] + notes
     return _reply(head, bullets, *ctx, cap=len(bullets))
 
 
@@ -386,14 +392,19 @@ def _ranking_answer(db: Database, ask: Ask, as_of: date) -> LookupAnswer:
             options = [({"stock": r["stock_qty"], "price": price, "cost": r["cost"], "margin": (price - r["cost"]) / price if price and price > 0 and r["cost"] is not None else None}[ask.rank_by], r["unit"])]
         scored += [(Decimal(v), r, u) for v, u in options if v is not None]
     scored.sort(key=lambda item: ((item[0] if ask.order == "lowest" else -item[0]), item[1]["name"], item[1]["sku"], item[2]))
-    show = {"stock": lambda v, u: f"{_qty(v)} ({u})", "units_sold": lambda v, u: f"{_qty(v)} ({u})", "margin": lambda v, u: f"{_percent(v, Decimal(1))}%"}.get(ask.rank_by, lambda v, u: _money(v, PRICE_CURRENCY))
+    show = {"stock": lambda v, u: f"{_qty(v)} x {u}", "units_sold": lambda v, u: f"{_qty(v)} x {u}", "margin": lambda v, u: f"{_percent(v, Decimal(1))}%"}.get(ask.rank_by, lambda v, u: _money(v, PRICE_CURRENCY))
     limit = max(1, min(MAX_LIMIT, ask.limit if ask.limit is not None else DEFAULT_RANK_LIMIT))
-    bullets = [f"{snapshot._clean(r['name'])}: {show(v, u)}" for v, r, u in scored[:limit]]
-    if (left := len(rows) - len({r["sku"] for _, r, _ in scored})):
-        bullets.append(f"{_plural(left, 'product')} left out because no {ask.rank_by.split('_')[0]} is recorded.")
+    shown = [item for item in scored if item[0] == scored[0][0]] if limit == 1 and scored else scored[:limit]
+    left_note = [f"{_plural(left, 'product')} left out because no {ask.rank_by.split('_')[0]} is recorded."] if (left := len(rows) - len({r["sku"] for _, r, _ in scored})) else []
+    word = "lowest" if ask.order == "lowest" else "highest"
     tier = f", using the {tiers[0]['name']} tier price" if ask.rank_by in ("price", "margin") else ""
-    head = f"These are the {_plural(len({r['sku'] for _, r, _ in scored[:limit]}), 'product')} with the {'lowest' if ask.order == 'lowest' else 'highest'} {RANK_NAMES[ask.rank_by]}{tier}."
-    return _reply(head, bullets, ["/inventory"], ["Which products sold the most this month?", "What is low on stock?"], cap=limit + 1)
+    ctx = (["/inventory"], ["Which products sold the most this month?", "What is low on stock?"])
+    if len(shown) == 1:
+        v, r, u = shown[0]
+        return _reply(f"The product with the {word} {RANK_NAMES[ask.rank_by]}{tier + ',' if tier else ''} is {snapshot._clean(r['name'])}: {show(v, u)}.", left_note, *ctx, cap=len(left_note) + 1)
+    bullets = [f"{snapshot._clean(r['name'])}: {show(v, u)}" for v, r, u in shown] + left_note
+    head = f"These are the {_plural(len({r['sku'] for _, r, _ in shown}), 'product')} with the {word} {RANK_NAMES[ask.rank_by]}{tier}."
+    return _reply(head, bullets, *ctx, cap=len(bullets))
 
 
 def answer(db: Database, ask: Ask, as_of: date) -> LookupAnswer:

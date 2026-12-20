@@ -202,7 +202,7 @@ def _carried(out: list[lookups.Ask | str], field: str, items: list[tuple[str, st
 
 def _capitalised_account(text: str, items: list[tuple[str, str, list[str]]], product_words: set[str]) -> list[str]:
     text = SENTENCE_BREAK.sub(". ", text)
-    rest = [m.group() for m in WORD.finditer(text)][1:]
+    rest = [w for w in [m.group() for m in WORD.finditer(text)][1:] if w[0].isalpha()]
     if 2 * sum(w[0].islower() for w in rest) < len(rest):
         return []
     owners: dict[str, set[str]] = {}
@@ -261,8 +261,7 @@ def _complete(asked: list[lookups.Ask], text: str, recent: str, names: Names) ->
                 ask = out[index]
                 group = "total" if ask.group_by == GROUPS[field] else ask.group_by
                 out[index : index + 1] = [ask.model_copy(update={field: key, "group_by": group}) for key in left]
-        out = [ask for i, ask in enumerate(out) if not isinstance(ask, lookups.Ask) or ask not in out[:i]]
-    return out
+    return [ask for i, ask in enumerate(out) if ask not in out[:i]]
 
 
 def _answerable(ask: lookups.Ask | str) -> bool:

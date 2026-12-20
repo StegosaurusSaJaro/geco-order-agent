@@ -147,15 +147,15 @@ def test_low_stock_zero_one_many(clean):
     assert text(clean, "low_stock") == "No products are under their minimum stock."
     stock(clean, OAT, 5, 20)
     assert text(clean, "low_stock") == (
-        "1 product is under its minimum stock, the lowest first.\n- Oat Milk 1L: 5 in stock, minimum 20 (Carton of 12), nothing on the way"
+        "1 product is under its minimum stock, the lowest first.\n- Oat Milk 1L: 5 x Carton of 12 in stock, minimum 20, nothing on the way"
     )
     stock(clean, ARABICA, 2, 4)
     stock(clean, "SAU-CAR-750", 10, 10)
     supplier_order(clean, "Bean Co", "sent", [(ARABICA, 10, 3, 3)], at("2026-12-18"))
     assert text(clean, "low_stock") == (
         "2 products are under their minimum stock, the lowest first.\n"
-        "- Oat Milk 1L: 5 in stock, minimum 20 (Carton of 12), nothing on the way\n"
-        "- House Espresso Arabica Beans: 2 in stock, minimum 4 (1 kg Bag), 30 on the way"
+        "- Oat Milk 1L: 5 x Carton of 12 in stock, minimum 20, nothing on the way\n"
+        "- House Espresso Arabica Beans: 2 x 1 kg Bag in stock, minimum 4, 30 on the way"
     )
 
 
@@ -166,7 +166,7 @@ def test_low_stock_many_is_complete_and_repeated_names_get_their_sku(clean):
     lines = text(clean, "low_stock").splitlines()
     assert lines[0] == f"{total} products are under their minimum stock, the lowest first."
     assert len(lines) == 10 and lines[-1] == f"- And {total - 8} more."
-    assert lines[1].startswith("- Twin Milk (DRY-OAT-1L): 0 in stock") and lines[2].startswith("- Twin Milk (DRY-WHL-1L): 0 in stock")
+    assert lines[1].startswith("- Twin Milk (DRY-OAT-1L): 0 x Carton of 12 in stock") and lines[2].startswith("- Twin Milk (DRY-WHL-1L): 0 x Carton of 12 in stock")
 
 
 def test_quiet_accounts_zero_one_many(clean):
@@ -234,17 +234,17 @@ def test_offers_zero_one_many(clean):
 
 
 def test_events_zero_one_many(clean):
-    assert text(clean, "events") == "No Events are coming, and none ended in the last 30 days."
+    assert text(clean, "events") == "No Events are coming, and none ended in the last 30 days. An Event that is not listed here is not on record."
     event(clean, "Christmas", "2026-12-24", "2026-12-26", "2026-12-20", "2026-12-26")
     assert text(clean, "events") == (
-        "1 Event is coming or on now.\n- Christmas: starts in 4 days, 24 to 26 December 2026; sales expected at 1.5 times the usual for Oat Milk 1L from 20 to 26 December 2026"
+        "1 Event is coming or on now. An Event that is not listed here is not on record.\n- Christmas: starts in 4 days, 24 to 26 December 2026; sales expected at 1.5 times the usual for Oat Milk 1L from 20 to 26 December 2026"
     )
     event(clean, "Fiesta", "2026-12-08", "2026-12-10", "2026-12-06", "2026-12-10", "2")
     event(clean, "Old Fair", "2026-10-01", "2026-10-02", "2026-10-01", "2026-10-02")
     event(clean, "Tomorrow Day", "2026-12-21", "2026-12-21", "2026-12-21", "2026-12-21", "3")
     event(clean, "Right Now", "2026-12-19", "2026-12-21", "2026-12-19", "2026-12-21", "1.25")
     assert text(clean, "events") == (
-        "3 Events are coming or on now. 1 Event ended in the last 30 days.\n"
+        "3 Events are coming or on now. 1 Event ended in the last 30 days. An Event that is not listed here is not on record.\n"
         "- Right Now: is on now, 19 to 21 December 2026; sales expected at 1.25 times the usual for Oat Milk 1L from 19 to 21 December 2026\n"
         "- Tomorrow Day: starts tomorrow, 21 December 2026; sales expected at 3 times the usual for Oat Milk 1L from 21 December 2026\n"
         "- Christmas: starts in 4 days, 24 to 26 December 2026; sales expected at 1.5 times the usual for Oat Milk 1L from 20 to 26 December 2026\n"
@@ -455,7 +455,7 @@ def product_names(db, count):
 
 def test_events_name_their_products_and_claim_no_rise_without_any(clean):
     event(clean, "Quiet Day", "2026-12-22", "2026-12-23", "2026-12-22", "2026-12-23", "2", skus=())
-    assert text(clean, "events") == "1 Event is coming or on now.\n- Quiet Day: starts in 2 days, 22 to 23 December 2026"
+    assert text(clean, "events") == "1 Event is coming or on now. An Event that is not listed here is not on record.\n- Quiet Day: starts in 2 days, 22 to 23 December 2026"
     skus, names = product_names(clean, 5)
     run(clean, "truncate events")
     event(clean, "Four", "2026-12-22", "2026-12-23", "2026-12-21", "2026-12-23", "2", skus=skus[:4])
@@ -472,7 +472,7 @@ def test_events_edges_of_coming_and_past(clean):
     event(clean, "Older Past", "2026-12-08", "2026-12-10", "2026-12-08", "2026-12-10")
     event(clean, "Newer Past", "2026-12-14", "2026-12-15", "2026-12-14", "2026-12-15")
     assert text(clean, "events").splitlines() == [
-        "1 Event is coming or on now. 3 Events ended in the last 30 days.",
+        "1 Event is coming or on now. 3 Events ended in the last 30 days. An Event that is not listed here is not on record.",
         "- Ends Today: is on now, 18 to 20 December 2026; sales expected at 1.5 times the usual for Oat Milk 1L from 18 to 20 December 2026",
         "- Newer Past: ended 5 days ago, 14 to 15 December 2026",
         "- Older Past: ended 10 days ago, 8 to 10 December 2026",
@@ -602,3 +602,11 @@ def test_recent_orders_sort_by_when_they_were_confirmed(clean):
             acme[0], acme[1], Decimal(total), at(confirmed), at(created), at(confirmed),
         )
     assert text(clean, "recent_orders").splitlines()[1:] == ["- Acme Cafe: 2.00 USD, confirmed, 12 December 2026", "- Acme Cafe: 1.00 USD, confirmed, 6 December 2026"]
+
+
+def test_events_past_only_still_says_unlisted_events_are_not_on_record(clean):
+    event(clean, "Fiesta", "2026-12-08", "2026-12-10", "2026-12-06", "2026-12-10", "2")
+    assert text(clean, "events") == (
+        "No Events are coming. 1 Event ended in the last 30 days. An Event that is not listed here is not on record.\n"
+        "- Fiesta: ended 10 days ago, 8 to 10 December 2026"
+    )
