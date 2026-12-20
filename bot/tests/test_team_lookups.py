@@ -365,7 +365,7 @@ def test_ranking_by_price_stock_and_units(seeded):
 
 def test_ranking_by_sales_uses_this_month(seeded):
     assert ask(seeded, about="product_ranking", rank_by="sales", limit=1) == (
-        "From 1 to 16 December 2026 (this month so far), these are the highest products by sales, ranked within each currency.\n- Free-Range Large Eggs: 5,000.00 PHP\n- Oat Milk 1L: 195.24 USD"
+        "From 1 to 16 December 2026 (this month so far), these are the highest products by sales, ranked within each currency.\n- Free-Range Large Eggs: 5,000.00 PHP\n- Oat Milk 1L: 195.24 USD\n- And 2 more."
     )
 
 
@@ -461,10 +461,10 @@ def test_units_sold_are_never_added_across_units(seeded):
 def test_a_ranking_never_ranks_one_currency_against_another(seeded):
     assert ask(seeded, about="sales", group_by="account", period="this_month", limit=1) == (
         "From 1 to 16 December 2026 (this month so far), these are the highest Accounts by sales, ranked within each currency.\n"
-        "- Kapé Corner: 5,000.00 PHP\n- Third Wave Roastery: 229.20 USD"
+        "- Kapé Corner: 5,000.00 PHP\n- Third Wave Roastery: 229.20 USD\n- And 1 more."
     )
     assert ask(seeded, about="sales", group_by="account", period="this_month", limit=1, order="lowest").splitlines()[1:] == [
-        "- Kapé Corner: 5,000.00 PHP", "- Harborfront Dining Co.: 172.44 USD"
+        "- Kapé Corner: 5,000.00 PHP", "- Harborfront Dining Co.: 172.44 USD", "- And 1 more."
     ]
 
 
@@ -535,21 +535,65 @@ def test_sales_limit_five_omits_more_while_no_limit_keeps_it(seeded):
         seeded,
         TW,
         "confirmed",
+        "2026-11-08 09:00+08",
+        "USD",
+        "60.00",
+        [("DRY-ALM-1L", 1, "20.00"), ("DRY-SOY-1L", 1, "20.00"), ("DRY-WHL-1L", 1, "20.00")],
+    )
+    limited = ask(seeded, about="sales", group_by="product", period="last_month", limit=5)
+    unlimited = ask(seeded, about="sales", group_by="product", period="last_month")
+    assert "And " not in limited
+    assert "- And 1 more." in unlimited
+    _order(
+        seeded,
+        TW,
+        "confirmed",
         "2026-12-08 09:00+08",
         "USD",
         "60.00",
         [("DRY-ALM-1L", 1, "20.00"), ("DRY-SOY-1L", 1, "20.00"), ("DRY-WHL-1L", 1, "20.00")],
     )
-    limited = ask(seeded, about="sales", group_by="product", period="this_month", limit=5)
-    unlimited = ask(seeded, about="sales", group_by="product", period="this_month")
-    assert "And " not in limited
-    assert "- And 1 more." in unlimited
+    two_currencies = ask(seeded, about="sales", group_by="product", period="this_month", limit=2)
+    assert "- And 4 more." in two_currencies
 
 
-def test_sales_mixed_units_with_limit_one_lists_each_unit(seeded):
-    reply = ask(seeded, about="sales", measure="units", group_by="product", period="this_month", limit=1)
-    assert reply.startswith("From 1 to 16 December 2026 (this month so far), these are the highest products by units sold.")
-    assert "And " not in reply
+@pytest.mark.parametrize("group", ["account", "category", "product"])
+def test_sales_mixed_units_with_limit_one_keeps_and_more(seeded, group):
+    reply = ask(seeded, about="sales", measure="units", group_by=group, period="this_month", limit=1)
+    assert "- And 2 more." in reply
+
+
+def test_sales_clamped_limits_keep_and_more_while_limit_ten_omits_it(seeded):
+    with seeded.pool.connection() as conn:
+        skus = [r["sku"] for r in conn.execute("select sku from products where sku like 'DRY-%' or sku like 'COF-%' order by sku limit 12").fetchall()]
+    for i, sku in enumerate(skus):
+        _order(seeded, TW, "confirmed", "2026-11-10 09:00+08", "USD", "10.00", [(sku, 1, str(10 + i))])
+    for limit in (0, -1, 100):
+        reply = ask(seeded, about="sales", group_by="product", measure="orders", period="last_month", limit=limit)
+        assert "- And " in reply and " more." in reply, (limit, reply)
+    exact_ten = ask(seeded, about="sales", group_by="product", measure="orders", period="last_month", limit=10)
+    assert "- And " not in exact_ten
+
+
+def test_twelve_tied_products_cap_at_ten_and_say_two_more(seeded):
+    with seeded.pool.connection() as conn:
+        skus = [r["sku"] for r in conn.execute("select sku from products where active order by sku limit 12").fetchall()]
+    _run(seeded, "update tier_prices set unit_price = 999.00 where tier_id = 1 and sku = any(%s)", skus)
+    ranking_reply = ask(seeded, about="product_ranking", rank_by="price", limit=1)
+    ranking_lines = ranking_reply.splitlines()
+    assert ranking_lines[0] == "These are the 12 products with the highest price, using the Café tier price."
+    assert len([line for line in ranking_lines if line.startswith("- ") and "999.00 USD" in line]) == 10
+    assert ranking_lines[-1] == "- And 2 more."
+
+    _run(seeded, "delete from order_lines")
+    _run(seeded, "delete from orders")
+    for sku in skus:
+        _order(seeded, TW, "confirmed", "2026-12-11 09:00+08", "USD", "10.00", [(sku, 1, "10.00")])
+    sales_reply = ask(seeded, about="sales", group_by="product", period="this_month", limit=1)
+    sales_lines = sales_reply.splitlines()
+    assert sales_lines[0] == "From 1 to 16 December 2026 (this month so far), these are tied for the highest sales."
+    assert len([line for line in sales_lines if line.startswith("- ") and "10.00 USD" in line]) == 10
+    assert sales_lines[11] == "- And 2 more."
 
 
 def test_ranking_one_row_and_tie_with_limit_one(seeded):

@@ -363,7 +363,9 @@ def _sales_answer(db: Database, ask: Ask, as_of: date) -> LookupAnswer:
             tied = [row for k, row in zip(keys, rows) if results[0][k][1] == results[0][keys[0]][1]]
             if len(tied) == 1:
                 return _reply(f"{first}, the {GROUP_SINGULAR[group]} with the {word} {MEASURES[measure][0]}{suffix} was {tied[0]}.", notes, *ctx)
-            return _reply(f"{first}, these are tied for the {word} {MEASURES[measure][0]}{suffix}.", tied + notes, *ctx, cap=len(tied) + len(notes))
+            more = [f"And {len(tied) - MAX_LIMIT} more."] if len(tied) > MAX_LIMIT else []
+            bullets = tied[:MAX_LIMIT] + more + notes
+            return _reply(f"{first}, these are tied for the {word} {MEASURES[measure][0]}{suffix}.", bullets, *ctx, cap=len(bullets))
         if mixed:
             head = f"{first}, these products are sold in different units, so I list them one by one instead of adding them{suffix}."
         elif ranking:
@@ -371,7 +373,8 @@ def _sales_answer(db: Database, ask: Ask, as_of: date) -> LookupAnswer:
         else:
             head = f"{first}, here are the {MEASURES[measure][0]} by {group}{suffix}."
     groups = [[row for k, row in zip(keys, rows) if not split or k[1] == tag] for tag in (dict.fromkeys(k[1] for k in keys) if split else [None])]
-    bullets = [line for group in groups for line in [*group[:cap], *([f"And {len(group) - cap} more."] if ask.limit is None and len(group) > cap else [])]] + notes
+    show_more = ask.limit != cap or len({k[1] for k in keys}) > 1
+    bullets = [line for group in groups for line in [*group[:cap], *([f"And {len(group) - cap} more."] if show_more and len(group) > cap else [])]] + notes
     return _reply(head, bullets, *ctx, cap=len(bullets))
 
 
@@ -402,7 +405,9 @@ def _ranking_answer(db: Database, ask: Ask, as_of: date) -> LookupAnswer:
     if len(shown) == 1:
         v, r, u = shown[0]
         return _reply(f"The product with the {word} {RANK_NAMES[ask.rank_by]}{tier + ',' if tier else ''} is {snapshot._clean(r['name'])}: {show(v, u)}.", left_note, *ctx, cap=len(left_note) + 1)
-    bullets = [f"{snapshot._clean(r['name'])}: {show(v, u)}" for v, r, u in shown] + left_note
+    tied_rows = [f"{snapshot._clean(r['name'])}: {show(v, u)}" for v, r, u in shown]
+    more = [f"And {len(tied_rows) - MAX_LIMIT} more."] if len(tied_rows) > MAX_LIMIT else []
+    bullets = tied_rows[:MAX_LIMIT] + more + left_note
     head = f"These are the {_plural(len({r['sku'] for _, r, _ in shown}), 'product')} with the {word} {RANK_NAMES[ask.rank_by]}{tier}."
     return _reply(head, bullets, *ctx, cap=len(bullets))
 
