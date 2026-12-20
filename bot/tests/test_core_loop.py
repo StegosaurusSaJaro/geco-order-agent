@@ -3,7 +3,6 @@ from decimal import Decimal
 
 from conftest import answer, scalar
 from geco_bot import main, onboarding
-from geco_bot.orders import fill_placeholders
 
 CAFE, RESTAURANT, HOTEL = -100001, -100003, -100006
 CHAT = 555
@@ -30,16 +29,8 @@ def test_price_comes_from_the_senders_tier(bot, db, reader, monkeypatch):
     assert prices[0] == Decimal("28.50") and prices[2] == Decimal("25.65")
 
 
-def test_placeholders_filled_and_unknown_sku_removed():
-    facts = {("price", OAT): "$28.50 per Carton of 12", ("stock", OAT): "120 x Carton of 12"}
-    text = fill_placeholders("Oat milk is ${price:DRY-OAT-1L}, we have {stock:DRY-OAT-1L}. Kale is {price:VEG-KAL-1K}.", facts)
-    assert "$28.50 per Carton of 12" in text and "$$" not in text
-    assert "120 x Carton of 12" in text
-    assert "{" not in text and "VEG-KAL" not in text
-
-
 def test_price_question_answered_at_each_tier(bot, reader, monkeypatch):
-    answer(reader, monkeypatch, intent="question", reply="Oat milk is {price:DRY-OAT-1L}.")
+    answer(reader, monkeypatch, intent="question", product_question="price", product_skus=[OAT], reply="Oat milk is.")
     assert "$28.50" in run(bot.on_text(CAFE, CHAT, "how much is oat milk")).text
     assert "$25.65" in run(bot.on_text(HOTEL, CHAT, "how much is oat milk")).text
 
@@ -50,7 +41,8 @@ def test_line_with_wrong_unit_is_dropped_and_named(bot, db, reader, monkeypatch)
         {"sku": OAT, "quantity": 3, "unit": "CTN12", "raw_text": "3 ctn oat milk"},
     ])
     reply = run(bot.on_text(CAFE, CHAT, "2 trays flour + 3 ctn oat milk"))
-    assert "I couldn't match: 2 trays flour" in reply.text
+    assert '"2 trays flour": we don\'t sell Unbleached Bread Flour by that. We sell it by the 5 kg Sack.' in reply.text
+    assert "I couldn't match" not in reply.text
     assert scalar(db, "select count(*) from order_lines where order_id = %s", reply.order_id) == 1
 
 
@@ -126,3 +118,161 @@ def test_unknown_sender_stores_nothing(bot, db, reader, monkeypatch):
     assert scalar(db, counts) == before
     assert scalar(db, "select count(*) from signups where telegram_user_id = %s", 424243) == 0
     assert calls == []
+
+
+def test_refused_weight_order_saves_nothing_and_drops_ai_sentence(bot, db, reader, monkeypatch):
+    orders_before = scalar(db, "select count(*) from orders")
+    answer(
+        reader,
+        monkeypatch,
+        intent="order",
+        reply="I have added 5 kg asukal puti to your draft order.",
+        lines=[
+            {
+                "sku": "DRG-SGR-5K",
+                "quantity": 5,
+                "unit": "SACK5KG",
+                "buyer_unit": "weight",
+                "raw_text": "5 kg asukal puti",
+                "product_words": "caster sugar",
+            }
+        ],
+    )
+    reply = run(bot.on_text(CAFE, CHAT, "5 kg asukal puti"))
+    assert reply.order_id is None
+    assert scalar(db, "select count(*) from orders") == orders_before
+    assert '"5 kg asukal puti": we don\'t sell Fine Caster Sugar by that. We sell it by the 5 kg Sack.' in reply.text
+    assert "I have added" not in reply.text
+
+
+def test_allowed_container_equivalents_charged_and_bottle_oat_refused(bot, db, reader, monkeypatch):
+    answer(
+        reader,
+        monkeypatch,
+        intent="order",
+        reply="Added.",
+        lines=[
+            {
+                "sku": OAT,
+                "quantity": 3,
+                "unit": "CTN12",
+                "buyer_unit": "bottle",
+                "raw_text": "3 bottles oatside",
+                "product_words": "oat milk",
+            },
+            {
+                "sku": OAT,
+                "quantity": 3,
+                "unit": "CTN12",
+                "buyer_unit": "case",
+                "raw_text": "3 cases oatside",
+                "product_words": "oat milk",
+            },
+            {
+                "sku": "DRG-SGR-5K",
+                "quantity": 2,
+                "unit": "SACK5KG",
+                "buyer_unit": "bag",
+                "raw_text": "2 bags asukal puti",
+                "product_words": "caster sugar",
+            },
+            {
+                "sku": "SAU-HNY-1L",
+                "quantity": 5,
+                "unit": "BTL",
+                "buyer_unit": "bottle",
+                "raw_text": "5 bottles honey",
+            },
+        ],
+    )
+    reply = run(bot.on_text(CAFE, CHAT, "3 bottles oatside, 3 cases oatside, 2 bags asukal puti, 5 bottles honey"))
+    assert reply.order_id is not None
+    with db.pool.connection() as conn:
+        saved = conn.execute(
+            "select sku, quantity, unit_code from order_lines where order_id = %s order by line_no",
+            (reply.order_id,),
+        ).fetchall()
+    assert saved == [
+        {"sku": OAT, "quantity": Decimal("3.00"), "unit_code": "CTN12"},
+        {"sku": "DRG-SGR-5K", "quantity": Decimal("2.00"), "unit_code": "SACK5KG"},
+        {"sku": "SAU-HNY-1L", "quantity": Decimal("5.00"), "unit_code": "BTL"},
+    ]
+    assert '"3 bottles oatside": we don\'t sell Oat Milk 1L by that. We sell it by the Carton of 12.' in reply.text
+    assert "Added." not in reply.text
+
+
+def test_mixed_order_charges_carton_and_refuses_weight(bot, db, reader, monkeypatch):
+    answer(
+        reader,
+        monkeypatch,
+        intent="order",
+        reply="I have added your items.",
+        lines=[
+            {
+                "sku": OAT,
+                "quantity": 3,
+                "unit": "CTN12",
+                "buyer_unit": "carton",
+                "raw_text": "3 cartons oat",
+            },
+            {
+                "sku": "DRG-SGR-5K",
+                "quantity": 5,
+                "unit": "SACK5KG",
+                "buyer_unit": "weight",
+                "raw_text": "5 kg sugar",
+            },
+        ],
+    )
+    reply = run(bot.on_text(CAFE, CHAT, "3 cartons oat and 5 kg sugar"))
+    assert reply.order_id is not None
+    with db.pool.connection() as conn:
+        saved = conn.execute(
+            "select sku, quantity, unit_code from order_lines where order_id = %s order by line_no",
+            (reply.order_id,),
+        ).fetchall()
+    assert saved == [{"sku": OAT, "quantity": Decimal("3.00"), "unit_code": "CTN12"}]
+    assert '"5 kg sugar": we don\'t sell Fine Caster Sugar by that. We sell it by the 5 kg Sack.' in reply.text
+    assert "I couldn't match" not in reply.text
+    assert "I have added" not in reply.text
+
+
+def test_many_refused_lines_capped_under_telegram_limit(bot, reader, monkeypatch):
+    skus = list(reader.catalog_by_sku.values())
+    good = [
+        {"sku": p["sku"], "quantity": 1, "unit": p["unit_code"], "buyer_unit": "none", "raw_text": f"1 {p['name']}"}
+        for p in skus[:5]
+    ]
+    refused = [
+        {"sku": p["sku"], "quantity": 1, "unit": p["unit_code"], "buyer_unit": "part", "raw_text": f"1 part {p['name']}"}
+        for p in skus[5:40]
+    ]
+    answer(reader, monkeypatch, intent="order", reply="Added.", lines=good + refused)
+    reply = run(bot.on_text(CAFE, CHAT, "long mixed order"))
+    assert len(reply.text) < 4096
+    assert reply.text.count("We sell it by the ") == 5
+    assert "And 30 more items we don't sell by the unit you asked for." in reply.text
+
+
+def test_fractional_wrong_unit_refused_with_unit_sentence(bot, db, reader, monkeypatch):
+    orders_before = scalar(db, "select count(*) from orders")
+    answer(
+        reader,
+        monkeypatch,
+        intent="order",
+        reply="Added.",
+        lines=[
+            {
+                "sku": "DRY-EGG-30",
+                "quantity": 0.5,
+                "unit": "TRAY30",
+                "buyer_unit": "part",
+                "raw_text": "half egg",
+            }
+        ],
+    )
+    reply = run(bot.on_text(CAFE, CHAT, "half egg"))
+    assert reply.order_id is None
+    assert scalar(db, "select count(*) from orders") == orders_before
+    assert '"half egg": we don\'t sell Free-Range Large Eggs by that. We sell it by the Tray of 30.' in reply.text
+    assert "whole units only" not in reply.text

@@ -6,6 +6,7 @@ import { AlertCircle, CheckCircle2, Info } from 'lucide-react';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { reviewReasonLabel } from '@/lib/format';
+import { useRouterNudge } from '@/lib/useRouterNudge';
 import { cn } from '@/lib/utils';
 import {
   approveOrderAction,
@@ -22,6 +23,7 @@ type Props = {
 export function OrderReviewActions({ orderId, status, reviewReasons }: Props) {
   const router = useRouter();
   const [pending, startTransition] = useTransition();
+  const nudgeUntilServerDataArrives = useRouterNudge([status], pending);
   const [pendingDecision, setPendingDecision] = useState<'approve' | 'reject' | null>(null);
   const [result, setResult] = useState<ReviewActionState | null>(null);
 
@@ -40,6 +42,7 @@ export function OrderReviewActions({ orderId, status, reviewReasons }: Props) {
             : await rejectOrderAction(orderId);
         setResult(next);
         router.refresh();
+        nudgeUntilServerDataArrives();
       } catch (err) {
         setResult({
           outcome: 'error',

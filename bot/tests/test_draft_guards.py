@@ -1,4 +1,6 @@
 import asyncio
+import threading
+import time
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +20,8 @@ CHAT = 555
 OAT = "DRY-OAT-1L"
 EGGS = "DRY-EGG-30"
 BEANS = "COF-ARB-1K"
+LOCK_WAIT_SECONDS = 10
+ORDER_STATES_SQL = "select jsonb_object_agg(id, status) from orders"
 
 THREE_LINES = [
     {"sku": OAT, "quantity": 2, "unit": "CTN12", "raw_text": "2 ctn oat milk"},
@@ -121,13 +125,19 @@ def test_r1_legacy_confirm_without_token_is_stale_and_cancel_works_with_or_witho
     assert scalar(db, "select status::text from orders where id = %s", draft2.order_id) == "cancelled"
 
 
+def test_token_changes_with_price():
+    line_a = {"sku": OAT, "quantity": Decimal("2"), "unit_code": "CTN12", "unit_price": Decimal("28.50")}
+    line_b = {"sku": OAT, "quantity": Decimal("2"), "unit_code": "CTN12", "unit_price": Decimal("25.65")}
+    assert orders.draft_token([line_a]) != orders.draft_token([line_b])
+
+
 def test_r1_draft_token_properties_and_callback_length_across_paths(bot, db, reader, monkeypatch):
-    line_a = {"sku": OAT, "quantity": Decimal("2.00"), "unit_code": "CTN12"}
-    line_b = {"sku": EGGS, "quantity": Decimal("3"), "unit_code": "TRAY30"}
+    line_a = {"sku": OAT, "quantity": Decimal("2.00"), "unit_code": "CTN12", "unit_price": Decimal("28.50")}
+    line_b = {"sku": EGGS, "quantity": Decimal("3"), "unit_code": "TRAY30", "unit_price": Decimal("9.60")}
     assert orders.draft_token([line_a, line_b]) == orders.draft_token([line_b, line_a])
     assert len(orders.draft_token([line_a, line_b])) == 8
 
-    line_a_changed = {"sku": OAT, "quantity": Decimal("4"), "unit_code": "CTN12"}
+    line_a_changed = {"sku": OAT, "quantity": Decimal("4"), "unit_code": "CTN12", "unit_price": Decimal("28.50")}
     assert orders.draft_token([line_a_changed, line_b]) != orders.draft_token([line_a, line_b])
 
     answer(reader, monkeypatch, intent="order", reply="Got it.", lines=ONE_LINE)
@@ -291,9 +301,9 @@ def test_r4_closed_order_labeled_in_history_and_open_draft_unlabeled(bot, db, re
     bot_bodies = [m["body"] for m in history if m["author"] == "bot"]
 
     assert any("[order PO-CLOSED is closed: confirmed]" in b for b in bot_bodies)
-    open_draft_msgs = [b for b in bot_bodies if b.startswith("New draft.")]
-    assert len(open_draft_msgs) == 1
-    assert "is closed:" not in open_draft_msgs[0]
+    assert bot_bodies[-1].startswith("Draft order")
+    assert "New draft." not in bot_bodies[-1]
+    assert "is closed:" not in bot_bodies[-1]
 
     future_ts = scalar(db, "select now() + interval '1 minute'")
     before_history = db.history_before(conv_id, future_ts)
@@ -313,12 +323,13 @@ def test_r4_closed_order_labeled_in_history_and_open_draft_unlabeled(bot, db, re
 
 def test_r5_whole_units_only(bot, reader, monkeypatch):
     raw_lines = [
-        SimpleNamespace(sku=EGGS, quantity=0.5, unit="TRAY30", raw_text="half tray eggs"),
-        SimpleNamespace(sku=OAT, quantity=2.0, unit="CTN12", raw_text="2 cartons oat milk"),
+        SimpleNamespace(sku=EGGS, quantity=0.5, unit="TRAY30", buyer_unit="none", raw_text="half tray eggs"),
+        SimpleNamespace(sku=OAT, quantity=2.0, unit="CTN12", buyer_unit="none", raw_text="2 cartons oat milk"),
     ]
-    kept, dropped = check_lines(raw_lines, reader.catalog_by_sku)
+    kept, dropped, refused = check_lines(raw_lines, reader.catalog_by_sku)
     assert kept == [{"sku": OAT, "quantity": Decimal("2"), "unit_code": "CTN12"}]
     assert dropped == ["half tray eggs (whole units only)"]
+    assert refused == []
 
     answer(
         reader,
@@ -333,3 +344,139 @@ def test_r5_whole_units_only(bot, reader, monkeypatch):
     reply = run(bot.on_text(CAFE, CHAT, "half tray eggs and 2 cartons oat milk"))
     assert "I couldn't match: half tray eggs (whole units only)" in reply.text
     assert "2 ×" in reply.text
+
+
+def draft_line(quantity):
+    price = Decimal("28.50")
+    return {
+        "sku": OAT,
+        "quantity": Decimal(quantity),
+        "unit_code": "CTN12",
+        "unit_price": price,
+        "line_total": price * quantity,
+    }
+
+
+def edit_while(reader, monkeypatch, meanwhile):
+    edit_lines = [
+        {"sku": OAT, "quantity": 5, "unit": "CTN12", "raw_text": "5 ctn oat milk"},
+        {
+            "sku": "NO_MATCH",
+            "quantity": 1,
+            "unit": "NO_MATCH",
+            "raw_text": "1 oatsyde",
+            "product_words": "oatsyde",
+            "question": "did_you_mean",
+            "suggestions": [OAT],
+        },
+    ]
+    answer(reader, monkeypatch, intent="order", edit_draft=True, reply="I made it 5.", lines=edit_lines)
+    answered = reader.run_agent
+
+    async def run_agent(model, prompt):
+        meanwhile()
+        return await answered(model, prompt)
+
+    monkeypatch.setattr(reader, "run_agent", run_agent)
+
+
+def start_draft(bot, reader, monkeypatch):
+    answer(reader, monkeypatch, intent="order", reply="Got it.", lines=ONE_LINE)
+    return run(bot.on_text(CAFE, CHAT, "2 ctn oat milk"))
+
+
+def assert_newer_draft_is_shown(bot, db, reply, newer_id):
+    assert reply.text.startswith(main.STALE_DRAFT_REPLY)
+    assert "7 ×" in reply.text
+    assert "was not saved" in reply.text
+    assert "I made it 5." not in reply.text
+    assert reply.follow_ups == []
+    assert reply.order_id == newer_id
+    assert scalar(db, "select count(*) from word_log") == 0
+    assert scalar(db, "select quantity from order_lines where order_id = %s", newer_id) == 7
+    confirmed = run(bot.on_button(CAFE, CHAT, "confirm", reply.order_id, reply.draft_token))
+    assert "confirmed" in confirmed.text
+    assert scalar(db, "select status::text from orders where id = %s", newer_id) == "confirmed"
+
+
+def test_an_older_edit_keeps_the_newer_draft(bot, db, reader, monkeypatch):
+    first = start_draft(bot, reader, monkeypatch)
+    states = {}
+
+    def change_lines():
+        with db.pool.connection() as conn:
+            conn.execute(
+                "update order_lines set quantity = 7, line_total = 7 * unit_price where order_id = %s",
+                (first.order_id,),
+            )
+        states.update(scalar(db, ORDER_STATES_SQL))
+
+    edit_while(reader, monkeypatch, change_lines)
+    reply = run(bot.on_text(CAFE, CHAT, "make it 5 and add 1 oatsyde"))
+
+    assert scalar(db, ORDER_STATES_SQL) == states
+    assert_newer_draft_is_shown(bot, db, reply, first.order_id)
+
+
+def test_an_older_edit_keeps_a_newer_draft_that_replaced_the_old_one(bot, db, reader, monkeypatch):
+    first = start_draft(bot, reader, monkeypatch)
+    customer = db.customer_by_telegram_id(CAFE)
+    conv_id = db.conversation_id(customer.id, CHAT)
+    newer = []
+    states = {}
+
+    def replace_draft():
+        newer.append(db.create_draft(customer.id, conv_id, [draft_line(7)], draft_line(7)["line_total"]))
+        states.update(scalar(db, ORDER_STATES_SQL))
+
+    edit_while(reader, monkeypatch, replace_draft)
+    reply = run(bot.on_text(CAFE, CHAT, "make it 5 and add 1 oatsyde"))
+
+    assert newer[0] != first.order_id
+    assert scalar(db, ORDER_STATES_SQL) == states
+    assert_newer_draft_is_shown(bot, db, reply, newer[0])
+
+
+def test_an_edit_of_a_confirmed_draft_starts_a_new_draft(bot, db, reader, monkeypatch):
+    first = start_draft(bot, reader, monkeypatch)
+    customer = db.customer_by_telegram_id(CAFE)
+
+    edit_while(reader, monkeypatch, lambda: db.confirm(first.order_id, customer.id))
+    reply = run(bot.on_text(CAFE, CHAT, "make it 5 and add 1 oatsyde"))
+
+    assert reply.order_id is not None and reply.order_id != first.order_id
+    assert "5 ×" in reply.text
+    assert "was not saved" not in reply.text
+    assert scalar(db, "select status::text from orders where id = %s", first.order_id) == "confirmed"
+    assert scalar(db, "select status::text from orders where id = %s", reply.order_id) == "draft"
+
+
+def test_two_edits_of_one_draft_save_only_one(bot, db, reader, monkeypatch):
+    first = start_draft(bot, reader, monkeypatch)
+    customer = db.customer_by_telegram_id(CAFE)
+    outcomes = []
+
+    def edit(quantity):
+        line = draft_line(quantity)
+        outcomes.append(
+            db.replace_draft_lines(first.order_id, customer.id, [line], line["line_total"], first.draft_token)
+        )
+
+    edits = [threading.Thread(target=edit, args=(quantity,)) for quantity in (5, 9)]
+    with psycopg.connect(db.pool.conninfo) as holder:
+        holder.execute("select 1 from orders where id = %s for update", (first.order_id,))
+        for thread in edits:
+            thread.start()
+        deadline = time.monotonic() + LOCK_WAIT_SECONDS
+        while scalar(
+            db,
+            "select count(*) from pg_stat_activity"
+            " where datname = current_database() and cardinality(pg_blocking_pids(pid)) > 0",
+        ) < len(edits):
+            assert time.monotonic() < deadline, "the two edits never waited for the order"
+            time.sleep(0.05)
+        holder.commit()
+    for thread in edits:
+        thread.join(LOCK_WAIT_SECONDS)
+
+    assert sorted(outcomes) == ["stale", "updated"]

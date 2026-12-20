@@ -5,7 +5,23 @@ import { useRouter } from 'next/navigation';
 import { createBrowserClient } from '@supabase/ssr';
 
 export type LiveSubscription = {
-  table: 'messages' | 'orders' | 'screening_log' | 'signups';
+  table:
+    | 'messages'
+    | 'orders'
+    | 'screening_log'
+    | 'signups'
+    | 'word_log'
+    | 'product_facts'
+    | 'knowledge_entries'
+    | 'open_questions'
+    | 'offers'
+    | 'goals'
+    | 'jobs'
+    | 'agent_actions'
+    | 'supplier_orders'
+    | 'team_settings'
+    | 'send_now_requests'
+    | 'change_cards';
   event: 'INSERT' | 'UPDATE' | '*';
   filter?: string;
 };
@@ -34,6 +50,7 @@ export function LiveRefresh({ url, publishableKey, channelName, subscriptions }:
       timerRef.current = setTimeout(() => {
         timerRef.current = null;
         if (cancelled) return;
+        window.dispatchEvent(new CustomEvent('geco:live-refresh'));
         router.refresh();
       }, REFRESH_DEBOUNCE_MS);
     }

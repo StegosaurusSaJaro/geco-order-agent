@@ -1,7 +1,20 @@
 import Link from 'next/link';
 import { Fragment } from 'react';
-import { BarChart3, Box, Flag, Inbox, LogOut, MessageSquare, Package, UserPlus } from 'lucide-react';
+import {
+  BarChart3,
+  BookOpen,
+  Box,
+  Inbox,
+  LogOut,
+  MessageSquare,
+  Package,
+  Receipt,
+  Store,
+  Users,
+} from 'lucide-react';
 import { signOutAction } from '@/app/login/actions';
+import { NavCount } from '@/components/NavCounts';
+import { SectionTabs } from '@/components/SectionTabs';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { cn } from '@/lib/utils';
@@ -11,33 +24,120 @@ export type BreadcrumbItem = {
   href?: string;
 };
 
-type NavSection = 'orders' | 'conversations' | 'inventory' | 'reports' | 'flagged' | 'signups';
+export type PageKey =
+  | 'orders'
+  | 'customers'
+  | 'questions'
+  | 'words'
+  | 'flagged'
+  | 'signups'
+  | 'conversations'
+  | 'team'
+  | 'activity'
+  | 'follow-ups'
+  | 'inventory'
+  | 'supplier-orders'
+  | 'offers'
+  | 'knowledge'
+  | 'reports';
 
 type AppShellProps = {
   email: string | undefined;
-  active: NavSection;
+  active: PageKey;
   breadcrumb?: BreadcrumbItem[];
   children: React.ReactNode;
 };
 
-const NAV_ITEMS: ReadonlyArray<{
-  key: NavSection;
+type Page = {
+  key: PageKey;
   label: string;
   href: string;
+  hidden?: true;
+};
+
+type Section = {
+  label: string;
   icon: typeof Inbox;
-}> = [
-  { key: 'orders', label: 'Orders', href: '/orders', icon: Inbox },
+  pages: Page[];
+};
+
+const SECTIONS: Section[] = [
   {
-    key: 'conversations',
-    label: 'Conversations',
-    href: '/conversations',
-    icon: MessageSquare,
+    label: 'Orders',
+    icon: Receipt,
+    pages: [{ key: 'orders', label: 'Orders', href: '/orders' }],
   },
-  { key: 'inventory', label: 'Inventory', href: '/inventory', icon: Box },
-  { key: 'reports', label: 'Reports', href: '/reports', icon: BarChart3 },
-  { key: 'flagged', label: 'Flagged', href: '/flagged', icon: Flag },
-  { key: 'signups', label: 'Sign-ups', href: '/signups', icon: UserPlus },
+  {
+    label: 'Accounts',
+    icon: Store,
+    pages: [{ key: 'customers', label: 'Accounts', href: '/customers' }],
+  },
+  {
+    label: 'Inbox',
+    icon: Inbox,
+    pages: [
+      { key: 'questions', label: 'Questions', href: '/questions' },
+      { key: 'words', label: 'Words', href: '/words' },
+      { key: 'flagged', label: 'Flagged', href: '/flagged' },
+      { key: 'signups', label: 'Sign-ups', href: '/signups' },
+    ],
+  },
+  {
+    label: 'Conversations',
+    icon: MessageSquare,
+    pages: [
+      { key: 'conversations', label: 'Conversations', href: '/conversations' },
+    ],
+  },
+  {
+    label: 'Team',
+    icon: Users,
+    pages: [
+      { key: 'team', label: 'Chat', href: '/team' },
+      { key: 'activity', label: 'Activity', href: '/activity' },
+      { key: 'follow-ups', label: 'Follow-ups', href: '/follow-ups' },
+    ],
+  },
+  {
+    label: 'Products',
+    icon: Box,
+    pages: [
+      { key: 'inventory', label: 'Stock', href: '/inventory' },
+      {
+        key: 'supplier-orders',
+        label: 'Supplier orders',
+        href: '/supplier-orders',
+      },
+      { key: 'offers', label: 'Offers', href: '/offers' },
+    ],
+  },
+  {
+    label: 'Knowledge',
+    icon: BookOpen,
+    pages: [
+      { key: 'knowledge', label: 'Knowledge', href: '/knowledge' },
+    ],
+  },
+  {
+    label: 'Reports',
+    icon: BarChart3,
+    pages: [{ key: 'reports', label: 'Reports', href: '/reports' }],
+  },
 ];
+
+const MENU = SECTIONS.flatMap((section) => {
+  const pages = section.pages.filter((page) => !page.hidden);
+  return pages.length > 0
+    ? [
+        {
+          ...section,
+          pages,
+          href: pages[0].href,
+          keys: pages.map((page) => page.key),
+        },
+      ]
+    : [];
+});
 
 function getInitials(email: string | undefined): string {
   if (!email) {
@@ -54,12 +154,18 @@ export function AppShell({
   breadcrumb,
   children,
 }: AppShellProps) {
-  const activeItem =
-    NAV_ITEMS.find((item) => item.key === active) ?? NAV_ITEMS[0];
+  const activeSection = SECTIONS.find((section) =>
+    section.pages.some((page) => page.key === active)
+  );
+  const activePage = activeSection?.pages.find((page) => page.key === active);
+  const tabbedSection = MENU.find(
+    (section) =>
+      section.label === activeSection?.label && section.pages.length > 1
+  );
   const crumbs: BreadcrumbItem[] =
     breadcrumb && breadcrumb.length > 0
       ? breadcrumb
-      : [{ label: activeItem.label }];
+      : [{ label: activePage?.label ?? active }];
   const initials = getInitials(email);
 
   return (
@@ -88,12 +194,12 @@ export function AppShell({
           </div>
 
           <nav className="grid gap-0.5" aria-label="Sidebar">
-            {NAV_ITEMS.map((item) => {
+            {MENU.map((item) => {
               const Icon = item.icon;
-              const isActive = active === item.key;
+              const isActive = activeSection?.label === item.label;
               return (
                 <Link
-                  key={item.key}
+                  key={item.label}
                   href={item.href}
                   aria-current={isActive ? 'page' : undefined}
                   className={cn(
@@ -105,6 +211,9 @@ export function AppShell({
                 >
                   <Icon className="size-[15px] shrink-0" strokeWidth={1.75} />
                   <span>{item.label}</span>
+                  {email === undefined ? null : (
+                    <NavCount pages={item.keys} placement="sidebar" />
+                  )}
                 </Link>
               );
             })}
@@ -207,11 +316,11 @@ export function AppShell({
           aria-label="Primary"
           className="flex md:hidden items-center gap-1 border-b border-border bg-sidebar px-2.5 py-1.5 overflow-x-auto"
         >
-          {NAV_ITEMS.map((item) => {
-            const isActive = active === item.key;
+          {MENU.map((item) => {
+            const isActive = activeSection?.label === item.label;
             return (
               <Link
-                key={item.key}
+                key={item.label}
                 href={item.href}
                 aria-current={isActive ? 'page' : undefined}
                 className={cn(
@@ -222,12 +331,28 @@ export function AppShell({
                 )}
               >
                 {item.label}
+                {email === undefined ? null : (
+                  <NavCount pages={item.keys} placement="phone" />
+                )}
               </Link>
             );
           })}
         </nav>
 
         <main className="mx-auto w-full max-w-[1120px] px-3.5 py-4 md:px-6 md:py-6 flex flex-col gap-5 min-w-0">
+          {tabbedSection ? (
+            <SectionTabs
+              label={tabbedSection.label}
+              active={active}
+              tabs={tabbedSection.pages.map((page) => ({
+                ...page,
+                count:
+                  email === undefined ? null : (
+                    <NavCount pages={[page.key]} placement="tab" />
+                  ),
+              }))}
+            />
+          ) : null}
           {children}
         </main>
       </div>

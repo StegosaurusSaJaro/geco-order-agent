@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { useRouterNudge } from '@/lib/useRouterNudge';
 import {
   approveSignupAction,
   rejectSignupAction,
@@ -66,6 +67,7 @@ export function SignupActions({
   const [kind, setKind] = useState<'' | CustomerKind>('');
   const [tierId, setTierId] = useState('');
   const [pending, startTransition] = useTransition();
+  const nudgeUntilServerDataArrives = useRouterNudge([], pending);
   const [pendingDecision, setPendingDecision] = useState<'approve' | 'reject' | null>(null);
   const [result, setResult] = useState<SignupDecisionResult | null>(null);
 
@@ -100,6 +102,7 @@ export function SignupActions({
           window.dispatchEvent(new CustomEvent(SIGNUP_RESULT_EVENT, { detail: next }));
         }
         router.refresh();
+        nudgeUntilServerDataArrives();
       } catch (err) {
         setResult({
           outcome: 'error',
@@ -125,6 +128,7 @@ export function SignupActions({
           window.dispatchEvent(new CustomEvent(SIGNUP_RESULT_EVENT, { detail: next }));
         }
         router.refresh();
+        nudgeUntilServerDataArrives();
       } catch (err) {
         setResult({
           outcome: 'error',

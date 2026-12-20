@@ -4,6 +4,7 @@ import pytest
 
 from conftest import answer, scalar
 
+from geco_bot import orders
 from geco_bot.main import OPEN_DRAFT_REMINDER, RESEND_ORDER_REPLY
 
 CAFE = -100001
@@ -61,7 +62,8 @@ def test_question_with_draft_shows_reminder(bot, db, reader, monkeypatch):
 
     reply = run(bot.on_text(CAFE, CHAT, "when do you deliver?"))
 
-    assert sentence in reply.text
+    assert sentence not in reply.text
+    assert "I don't have that information right now. Please contact your account team for this one." in reply.text
     assert "You still have an open draft\n\n" in reply.text
     assert "Draft order" not in reply.text
     assert "1. Barista Almond Milk 1L\n   2 × Carton of 12" in reply.text
@@ -101,14 +103,14 @@ def test_price_list_with_draft_unchanged(bot, db, reader, monkeypatch):
 
     reply = run(bot.on_text(CAFE, CHAT, "price list"))
 
-    assert sentence in reply.text
+    assert sentence not in reply.text
     assert "Barista Almond Milk 1L" in reply.text
     assert OPEN_DRAFT_REMINDER not in reply.text
     assert "Draft order" not in reply.text
     assert reply.order_id is None
 
 
-def test_reminder_unpriced_sku_omits_total_and_buttons(bot, db, reader, monkeypatch):
+def test_reminder_partial_unpriced_sku_drops_line_and_keeps_confirm(bot, db, reader, monkeypatch):
     answer(
         reader,
         monkeypatch,
@@ -121,6 +123,7 @@ def test_reminder_unpriced_sku_omits_total_and_buttons(bot, db, reader, monkeypa
     )
     draft = run(bot.on_text(CAFE, CHAT, "2 ctn almond milk and 3 ctn oat milk"))
     assert draft.order_id is not None
+    oat_name = scalar(db, "select name from products where sku = %s", OAT)
 
     customer = db.customer_by_telegram_id(CAFE)
     with db.pool.connection() as conn:
@@ -135,13 +138,16 @@ def test_reminder_unpriced_sku_omits_total_and_buttons(bot, db, reader, monkeypa
         answer(reader, monkeypatch, intent="question", edit_draft=False, reply=sentence)
         reply = run(bot.on_text(CAFE, CHAT, "when do you deliver?"))
 
-        assert reply.order_id is None
-        assert sentence in reply.text
-        assert f"{OPEN_DRAFT_REMINDER}:" in reply.text
-        assert OAT in reply.text
-        assert RESEND_ORDER_REPLY in reply.text
-        assert "Total:" not in reply.text
-        assert "Tap Confirm" not in reply.text
+        assert reply.order_id == draft.order_id
+        assert sentence not in reply.text
+        assert "I don't have that information right now. Please contact your account team for this one." in reply.text
+        assert f"{OPEN_DRAFT_REMINDER}\n\n" in reply.text
+        assert "Barista Almond Milk 1L" in reply.text
+        assert orders.no_longer_sold_text([oat_name]) in reply.text
+        assert OAT not in reply.text
+        assert "Total:" in reply.text
+        assert "Tap Confirm" in reply.text
+        assert scalar(db, "select status::text from orders where id = %s", draft.order_id) == "draft"
     finally:
         with db.pool.connection() as conn:
             conn.execute(
