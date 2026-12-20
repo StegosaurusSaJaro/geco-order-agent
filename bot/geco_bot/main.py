@@ -45,6 +45,7 @@ VOICE_TOO_LONG = "That voice note is too long for me. Please type your order or 
 VOICE_NO_TEXT = "I could not make out that voice note. Please type your order."
 VOICE_SIGN_UP_FIRST = "Please type your message to sign up first. Voice notes work once you are registered."
 TELEGRAM_TEXT_LIMIT = 4096
+OFFER_LINE_ROOM = 800
 CONFIRM_REPLIES = {
     "held": "Our staff will check this order and get back to you.",
     "handled": "This order was already handled.",
@@ -322,7 +323,9 @@ class OrderBot:
             body = join(body, orders.no_longer_sold_text(removed))
         return body, draft["id"], orders.draft_token(lines)
 
-    def _offer_note(self, customer, order_id: str) -> str:
+    def _offer_note(self, customer, order_id: str, reply_length: int) -> str:
+        if reply_length + OFFER_LINE_ROOM > TELEGRAM_TEXT_LIMIT:
+            return ""
         try:
             mentions = self.db.claim_offer_mentions(customer.id, customer.tier_id, order_id)
             return followups.offer_mention_line(mentions, self.business_timezone)
@@ -477,8 +480,10 @@ class OrderBot:
             if draft and draft.get("lines")
             else ""
         )
-        return Reply(
-            join(
+        not_included = self.db.listed_words(order_id)
+
+        def reply_with(offer_note: str) -> str:
+            return join(
                 said,
                 removed,
                 orders.draft_text(
@@ -486,11 +491,19 @@ class OrderBot:
                     products,
                     total,
                     dropped,
-                    not_included=self.db.listed_words(order_id),
+                    not_included=not_included,
                     refused_note=refused_note,
-                    offer_note=self._offer_note(customer, order_id),
+                    offer_note=offer_note,
                 ),
-            ),
+            )
+
+        plain_reply = reply_with("")
+        offer_note = self._offer_note(customer, order_id, telegram_length(plain_reply))
+        text = reply_with(offer_note)
+        if offer_note and telegram_length(text) > TELEGRAM_TEXT_LIMIT:
+            text = plain_reply
+        return Reply(
+            text,
             order_id,
             draft_token=orders.draft_token(lines),
             follow_ups=[*self._questions(rows), *extra_follow_ups],
@@ -835,6 +848,10 @@ def fact_buttons(fact_name: str, products: list[dict]) -> InlineKeyboardMarkup:
     return _product_choice_markup(
         products, lambda choice: f"{answers.FACT_CALLBACK}:{fact_name}:{choice}", learning.NONE_LABEL
     )
+
+
+def telegram_length(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
 
 
 def join(*parts: str) -> str:

@@ -563,8 +563,9 @@ class Database:
                     "select offer_id from offer_mentions where customer_id = %s"
                     " union select offer_id from follow_ups"
                     " where customer_id = %s and kind = 'offer' and offer_id is not null"
-                    " and (sent_at is not null or claimed_at is not null)",
-                    (customer_id, customer_id),
+                    " union select offer_id from send_now_requests"
+                    " where customer_id = %s and offer_id is not null and status in ('ready', 'confirmed', 'sending')",
+                    (customer_id, customer_id, customer_id),
                 ).fetchall()
             }
             winners = {

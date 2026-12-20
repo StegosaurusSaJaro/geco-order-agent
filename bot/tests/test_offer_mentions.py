@@ -2,6 +2,7 @@ import asyncio
 import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from types import SimpleNamespace
 from decimal import Decimal
 
 import psycopg
@@ -310,3 +311,83 @@ def test_nobody_but_the_bot_can_touch_the_table(db):
                 as_role("anon", sub, sql)
     assert scalar(db, "select count(*) from offer_mentions") == 1
     assert scalar(db, "select relrowsecurity from pg_class where relname = 'offer_mentions'") is True
+
+
+ALL_HOURS = SimpleNamespace(
+    business_days=list(range(7)), business_start_hour=0, business_end_hour=24, business_timezone="UTC"
+)
+STAFF_ID = "00000000-0000-0000-0000-0000000000aa"
+
+
+def queue_follow_up(db, offer_id):
+    with db.pool.connection() as conn:
+        return conn.execute(
+            "insert into follow_ups (customer_id, offer_id, kind) values (%s::uuid, %s, 'offer') returning id",
+            (customer_id(db), offer_id),
+        ).fetchone()["id"]
+
+
+def request_send_now(db, offer_id, status):
+    with db.pool.connection() as conn:
+        conn.execute(
+            "insert into send_now_requests (customer_id, requested_by, status, kind, offer_id)"
+            " values (%s::uuid, %s::uuid, %s, 'offer', %s)",
+            (customer_id(db), STAFF_ID, status, offer_id),
+        )
+
+
+def test_queued_follow_up_is_not_mentioned_and_still_goes_out_once(bot, db, reader, monkeypatch):
+    set_costs(db, [OAT])
+    offer_id = add_offer(db, OAT)
+    follow_up_id = queue_follow_up(db, offer_id)
+    egg_order(reader, monkeypatch)
+    assert LINE_START not in send(bot).text
+    assert mentions(db) == 0
+    assert db.claim_due_follow_up(ALL_HOURS)["id"] == follow_up_id
+    assert db.claim_due_follow_up(ALL_HOURS) is None
+
+
+@pytest.mark.parametrize("status", ["ready", "confirmed", "sending"])
+def test_send_now_request_in_flight_is_not_mentioned(bot, db, reader, monkeypatch, status):
+    set_costs(db, [OAT])
+    offer_id = add_offer(db, OAT)
+    request_send_now(db, offer_id, status)
+    egg_order(reader, monkeypatch)
+    assert LINE_START not in send(bot).text
+    assert mentions(db) == 0
+
+
+@pytest.mark.parametrize("status", ["refused", "failed"])
+def test_refused_or_failed_send_now_request_does_not_block_the_mention(bot, db, reader, monkeypatch, status):
+    set_costs(db, [OAT])
+    offer_id = add_offer(db, OAT)
+    request_send_now(db, offer_id, status)
+    egg_order(reader, monkeypatch)
+    assert LINE_START in send(bot).text
+    assert mentions(db) == 1
+
+
+def test_draft_too_long_for_the_line_has_no_line_and_the_next_small_order_gets_it(bot, db, reader, monkeypatch):
+    set_costs(db, [OAT])
+    add_offer(db, OAT)
+    egg_order(reader, monkeypatch)
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "claim_offer_mentions", lambda *_args: [])
+        egg_order(reader, monkeypatch)
+        baseline = send(bot, CAFE2, CHAT2).text
+    long_note = "x" * (main.TELEGRAM_TEXT_LIMIT - main.telegram_length(baseline) - main.OFFER_LINE_ROOM + 1)
+    with monkeypatch.context() as patch:
+        patch.setattr(orders, "refused_text", lambda *_args: long_note)
+        egg_order(reader, monkeypatch)
+        big = send(bot)
+    assert LINE_START not in big.text
+    assert main.telegram_length(big.text) <= main.TELEGRAM_TEXT_LIMIT
+    assert mentions(db) == 0
+    assert big.text == baseline.replace("\n\nTap Confirm", "\n" + long_note + "\n\nTap Confirm")
+    egg_order(reader, monkeypatch)
+    assert LINE_START in send(bot).text
+    assert mentions(db) == 1
+
+
+def test_reply_length_counts_utf16_units():
+    assert main.telegram_length("a😀") == 3
