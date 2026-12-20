@@ -312,6 +312,8 @@ class OrderBot:
         products = repriced["products"]
         total = repriced["total"]
         removed = repriced["removed"]
+        if removed and heading == UNCHANGED_DRAFT_HEADING:
+            heading = orders.DRAFT_HEADING
         if not lines:
             return join(orders.no_longer_sold_text(removed), RESEND_ORDER_REPLY), None, None
         body = orders.draft_text(
@@ -330,9 +332,11 @@ class OrderBot:
             sku in self.reader.catalog_by_sku for sku in reading.product_skus
         )
 
-    def _product_text(self, customer, reading) -> str:
+    def _product_text(self, customer, reading) -> str | None:
         skus = [sku for sku in reading.product_skus if sku in self.reader.catalog_by_sku]
         products = self.db.price_and_stock(customer.tier_id, skus, customer_id=customer.id)
+        if not products and reading.intent != "question":
+            return None
         return orders.product_text(reading.product_question, skus, products)
 
     def compose(
@@ -378,8 +382,10 @@ class OrderBot:
             said = outcome.text
             resolved_answer = True
         elif self._asks_about_products(reading):
-            said = self._product_text(customer, reading)
-            resolved_answer = True
+            product_said = self._product_text(customer, reading)
+            if product_said is not None:
+                said = product_said
+                resolved_answer = True
         if reading.intent == "price-list":
             return Reply(
                 join(said, orders.price_list_text(self.db.price_list(customer.tier_id))),
