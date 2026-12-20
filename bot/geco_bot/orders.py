@@ -6,6 +6,20 @@ from geco_bot.learning import capped_text, listed_words
 
 PLACEHOLDER = re.compile(r"\$?\{(price|stock):([A-Z0-9-]+)\}")
 CENT = Decimal("0.01")
+NOTHING_ADDED = "I haven't added anything yet."
+NO_PRODUCT_MATCH = "We don't have that in our product list. Ask for the price list to see everything we sell."
+NO_OPEN_DRAFT = "You have no open draft order."
+START_ORDER = "Tell me what you need and I'll start one."
+ORDER_STATUS_WORDS = {
+    "draft": "still a draft",
+    "needs_review": "waiting for our team to check it",
+    "confirmed": "confirmed",
+    "fulfilled": "complete",
+    "cancelled": "cancelled",
+    "expired": "expired",
+}
+ORDER_REF_LENGTH = 8
+OUT_OF_STOCK = "Out of stock"
 DRAFT_HEADING = "Draft order"
 DRAFT_DIVIDER = "──────────"
 REMOVED_PREFIX = "Removed from your draft: "
@@ -27,25 +41,10 @@ def amount(value: Decimal) -> str:
     return f"{Decimal(value).normalize():f}"
 
 
-def placeholder_skus(reply: str) -> list[str]:
-    return sorted({sku for _kind, sku in PLACEHOLDER.findall(reply)})
-
-
-def reply_facts(products: dict[str, dict]) -> dict[tuple[str, str], str]:
-    facts = {}
-    for sku, p in products.items():
-        facts[("price", sku)] = f"{money(p['unit_price'])} per {p['unit_name']}"
-        facts[("stock", sku)] = f"{amount(p['stock_qty'])} x {p['unit_name']}"
-    return facts
-
-
-def fill_placeholders(reply: str, facts: dict[tuple[str, str], str]) -> str:
-    def swap(match):
-        kind, sku = match.group(1), match.group(2)
-        return facts.get((kind, sku), "")
-
-    filled = PLACEHOLDER.sub(swap, reply)
-    return re.sub(r"\s+([.,!?])", r"\1", filled)
+def strip_placeholders(reply: str) -> str:
+    stripped = PLACEHOLDER.sub("", reply)
+    stripped = re.sub(r"[ \t]{2,}", " ", stripped)
+    return re.sub(r"\s+([.,!?])", r"\1", stripped).strip()
 
 
 def price_lines(kept: list[dict], products: dict[str, dict]):
@@ -180,3 +179,36 @@ def price_list_text(rows: list[dict]) -> str:
             lines.extend(["", label, *products])
     lines.extend(["", 'Reply with what you need, e.g. "2 cartons oat milk".'])
     return "\n".join(lines)
+
+
+def product_text(kind: str, skus: list[str], products: dict[str, dict]) -> str:
+    rows = [products[sku] for sku in dict.fromkeys(skus) if sku in products]
+    if not rows:
+        return NO_PRODUCT_MATCH
+
+    def line(row: dict) -> str:
+        text = f"{row['name']} — {money(row['unit_price'])} / {row['unit_name']}"
+        if kind == "stock":
+            stock = row["stock_qty"]
+            text += f" — {amount(stock)} x {row['unit_name']} in stock" if stock > 0 else f" — {OUT_OF_STOCK}"
+        return text
+
+    if len(rows) == 1:
+        return line(rows[0])
+    categories: dict[str, list[str]] = {}
+    for row in rows:
+        categories.setdefault(row["category"], []).append(line(row))
+    blocks = [
+        "\n".join([CATEGORY_LABELS.get(category, category.replace("_", " ").upper()), *lines])
+        for category, lines in categories.items()
+    ]
+    return "\n\n".join(blocks)
+
+
+def no_open_draft_text(latest: dict | None) -> str:
+    parts = [NO_OPEN_DRAFT]
+    if latest is not None:
+        word = ORDER_STATUS_WORDS.get(latest["status"], latest["status"].replace("_", " "))
+        parts.append(f"Your latest order, #{latest['id'][:ORDER_REF_LENGTH]}, is {word}.")
+    parts.append(START_ORDER)
+    return " ".join(parts)

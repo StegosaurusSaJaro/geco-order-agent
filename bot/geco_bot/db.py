@@ -501,7 +501,7 @@ class Database:
     ) -> dict[str, dict]:
         with nullcontext(conn) if conn else self.pool.connection() as conn:
             rows = conn.execute(
-                "select p.sku, p.name, p.unit_code, u.name as unit_name, tp.unit_price as tier_price, p.stock_qty, p.cost"
+                "select p.sku, p.name, p.category, p.unit_code, u.name as unit_name, tp.unit_price as tier_price, p.stock_qty, p.cost"
                 " from products p"
                 " join units_of_measure u on u.code = p.unit_code"
                 " join tier_prices tp on tp.sku = p.sku and tp.tier_id = %s"
@@ -536,6 +536,14 @@ class Database:
                     row["offer_id"] = None
                     row["saving_per_unit"] = Decimal("0.00")
         return {r["sku"]: r for r in rows}
+
+    def latest_order(self, customer_id: str) -> dict | None:
+        with self.pool.connection() as conn:
+            return conn.execute(
+                "select id::text, status::text from orders where customer_id = %s and status <> 'draft'"
+                " order by created_at desc limit 1",
+                (customer_id,),
+            ).fetchone()
 
     def price_list(self, tier_id: int) -> list[dict]:
         with self.pool.connection() as conn:

@@ -301,9 +301,9 @@ def test_r4_closed_order_labeled_in_history_and_open_draft_unlabeled(bot, db, re
     bot_bodies = [m["body"] for m in history if m["author"] == "bot"]
 
     assert any("[order PO-CLOSED is closed: confirmed]" in b for b in bot_bodies)
-    open_draft_msgs = [b for b in bot_bodies if b.startswith("New draft.")]
-    assert len(open_draft_msgs) == 1
-    assert "is closed:" not in open_draft_msgs[0]
+    assert bot_bodies[-1].startswith("Draft order")
+    assert "New draft." not in bot_bodies[-1]
+    assert "is closed:" not in bot_bodies[-1]
 
     future_ts = scalar(db, "select now() + interval '1 minute'")
     before_history = db.history_before(conv_id, future_ts)

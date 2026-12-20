@@ -103,7 +103,7 @@ def test_price_list_with_draft_unchanged(bot, db, reader, monkeypatch):
 
     reply = run(bot.on_text(CAFE, CHAT, "price list"))
 
-    assert sentence in reply.text
+    assert sentence not in reply.text
     assert "Barista Almond Milk 1L" in reply.text
     assert OPEN_DRAFT_REMINDER not in reply.text
     assert "Draft order" not in reply.text

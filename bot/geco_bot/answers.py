@@ -1,6 +1,5 @@
 from dataclasses import dataclass
 
-from geco_bot import orders
 from geco_bot.learning import unique_skus
 
 FOOD_SAFETY_FACTS = frozenset({"gluten_free", "contains_nuts", "halal"})
@@ -77,7 +76,7 @@ def resolve_answer(
             food_safety=True,
         )
         return AnswerOutcome(text=UNKNOWN_REPLY)
-    if getattr(reading, "intent", None) == "question" and not orders.placeholder_skus(getattr(reading, "reply", "") or ""):
+    if getattr(reading, "intent", None) == "question" and getattr(reading, "product_question", None) is None:
         db.open_question(conversation_id, question_text, "policy", food_safety=False)
         return AnswerOutcome(text=UNKNOWN_REPLY)
     return AnswerOutcome()
