@@ -284,7 +284,7 @@ def low_stock(db: Database, as_of: date) -> LookupAnswer:
     low = _low_products(db, as_of)
     names = _product_names(db) if low else {}
     facts = [
-        f"{names[p.sku][0]}: {_num(p.stock_qty)} in stock, minimum {_num(p.min_stock)} ({names[p.sku][1]}), "
+        f"{names[p.sku][0]}: {_num(p.stock_qty)} x {names[p.sku][1]} in stock, minimum {_num(p.min_stock)}, "
         + (f"{_num(p.on_the_way_qty)} on the way" if p.on_the_way_qty > 0 else "nothing on the way")
         for p in low
     ]
@@ -360,8 +360,8 @@ def events(db: Database, as_of: date) -> LookupAnswer:
         f"{_clean(e['name'])}: ended {_count((as_of - e['ends_on']).days, 'day')} ago, {_range(e['starts_on'], e['ends_on'])}" for e in past
     ]
     if not facts:
-        return _answer("events", "No Events are coming, and none ended in the last 30 days.", [], "/inventory")
-    sentence = f"{_is(len(coming), 'Event')} coming or on now." if coming else "No Events are coming."
+        return _answer("events", "No coming Event is on record, and none ended in the last 30 days.", [], "/inventory")
+    sentence = f"{_is(len(coming), 'Event')} coming or on now. No other coming Event is on record." if coming else "No coming Event is on record."
     sentence += f" {_count(len(past), 'Event')} ended in the last 30 days." if past else ""
     return _answer("events", sentence, facts, "/inventory")
 

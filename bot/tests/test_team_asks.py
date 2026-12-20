@@ -552,3 +552,15 @@ def test_a_word_of_a_named_product_does_not_name_an_account():
     (ask,) = _complete([_sales()], "how are sales of House Espresso Arabica Beans doing this month")
 
     assert (ask.sku, ask.account) == ("COF-ARB-1K", None)
+
+
+def test_digits_do_not_make_a_sentence_look_title_case():
+    (harborfront,) = _complete([_sales()], "did Harborfront ship 40 cases on 12/15?")
+    (title_case,) = _complete([_sales()], "What Is The Grand Total This Month?")
+    assert harborfront.account == HARBORFRONT
+    assert title_case.account is None
+
+
+def test_complete_removes_repeated_question_text():
+    out = _complete([_sales(sku=ARABICA), _sales(sku=ARABICA)], "how much do we have?")
+    assert out == ["Which product do you mean?"]
