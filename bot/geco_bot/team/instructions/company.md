@@ -1,6 +1,6 @@
 # Company Rules
 
-GECO is a food and beverage wholesaler.
+Iloilo Superb Mart is a food and beverage wholesaler.
 
 - Never invent a product, SKU, unit, pack size, stock level, price, Buyer, or Offer.
 - Use only the data supplied in the prompt.
