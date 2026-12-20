@@ -25,6 +25,7 @@ type RpcResponse = {
   error: { code?: string; message: string } | null;
 };
 
+const KNOWLEDGE_PATH = '/knowledge';
 const QUESTIONS_PATH = '/questions';
 const STALE_VALUE_SQLSTATE = '22023';
 
@@ -38,6 +39,8 @@ const ALREADY_CHANGED_MESSAGE =
   'Already changed, reload to see the current answer.';
 const STALE_VALUE_MESSAGE =
   'The saved value changed since the page loaded. Reloading to see the current answer.';
+const CONFLICT_BLOCKED_MESSAGE =
+  'This answer conflicts with another one. Settle it first.';
 const UNEXPECTED_RESPONSE_MESSAGE = 'Unexpected action response.';
 
 export async function runQuestionAction(
@@ -80,6 +83,30 @@ export async function answerQuestionAction(
   );
 }
 
+async function checkOpenConflict(
+  supabase: Supabase,
+  entryId: number
+): Promise<{ hasConflict: boolean; error: { code?: string; message: string } | null }> {
+  const linksRes = await supabase
+    .from('knowledge_links')
+    .select('from_id, to_id')
+    .eq('kind', 'conflicts_with')
+    .or(`from_id.eq.${entryId},to_id.eq.${entryId}`);
+  if (linksRes.error) return { hasConflict: false, error: linksRes.error };
+  const otherIds = [...new Set(((linksRes.data ?? []) as { from_id: number; to_id: number }[]).map((r) => (r.from_id === entryId ? r.to_id : r.from_id)))];
+  if (otherIds.length === 0) return { hasConflict: false, error: null };
+  const entriesRes = await supabase
+    .from('knowledge_entries')
+    .select('id')
+    .in('id', otherIds)
+    .eq('audience', 'buyers')
+    .in('status', ['unconfirmed', 'approved'])
+    .is('replaced_by', null)
+    .limit(1);
+  if (entriesRes.error) return { hasConflict: false, error: entriesRes.error };
+  return { hasConflict: (entriesRes.data ?? []).length > 0, error: null };
+}
+
 export async function confirmAnswerAction(
   target: ConfirmTarget
 ): Promise<QuestionActionResult> {
@@ -89,7 +116,17 @@ export async function confirmAnswerAction(
       : { p_sku: target.sku, p_fact: target.fact, p_value: target.value };
 
   return runQuestionAction(
-    (supabase) => supabase.rpc('confirm_answer', params),
+    async (supabase) => {
+      if (target.kind === 'entry') {
+        const check = await checkOpenConflict(supabase, target.entryId);
+        if (check.error) return { data: null, error: check.error };
+        if (check.hasConflict) {
+          revalidatePath(KNOWLEDGE_PATH);
+          return { data: null, error: { message: CONFLICT_BLOCKED_MESSAGE } };
+        }
+      }
+      return supabase.rpc('confirm_answer', params);
+    },
     'confirmed',
     CONFIRMED_MESSAGE,
     ALREADY_CHANGED_MESSAGE,
