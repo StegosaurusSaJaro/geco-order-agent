@@ -108,7 +108,7 @@ def test_draft_edit_that_adds_nothing_keeps_the_ai_sentence_out(bot, reader, mon
     answer(reader, monkeypatch, intent="order", edit_draft=True, reply="Done, I changed your draft.", lines=[])
     reply = run(bot.on_text(CAFE, CHAT, "change it"))
     assert "Done, I changed" not in reply.text
-    assert reply.text.startswith(orders.NOTHING_ADDED)
+    assert reply.text.startswith("Your draft is unchanged:")
 
 
 def test_price_question_shows_price_without_stock(bot, db, reader, monkeypatch):
@@ -244,3 +244,122 @@ def test_product_text_groups_by_category_and_skips_unpriced():
     text = orders.product_text("range", ["A", "B", "C"], products)
     assert text == "DAIRY\nAlpha — $1.50 / Box\n\nPACKAGING\nBeta — $2.00 / Pack"
     assert orders.product_text("stock", ["B"], products) == "Beta — $2.00 / Pack — Out of stock"
+
+
+LID_LINE = "Sip-Through Hot Cup Lid (8/12oz) — $4.20 / Pack of 50"
+
+
+def saved_answer(db):
+    with db.pool.connection() as conn:
+        return conn.execute(
+            "insert into knowledge_entries (title, topic, answer, audience, source, status, check_again_on)"
+            " values ('Milk', 'milk', 'All our milk is chilled.', 'buyers', 'staff', 'approved', current_date + 30)"
+            " returning id"
+        ).fetchone()["id"]
+
+
+def open_draft(bot, reader, monkeypatch):
+    answer(reader, monkeypatch, intent="order", reply="x", lines=OAT_LINE)
+    run(bot.on_text(CAFE, CHAT, "2 ctn oat milk"))
+
+
+def test_order_intent_with_a_price_question_shows_the_price_above_the_draft(bot, reader, monkeypatch):
+    answer(reader, monkeypatch, intent="order", product_question="price", product_skus=[LID], reply="x", lines=OAT_LINE)
+    reply = run(bot.on_text(CAFE, CHAT, "2 ctn oat milk, how much is the lid?"))
+    assert reply.text.startswith(LID_LINE)
+    assert "Oat Milk 1L" in reply.text
+    assert reply.order_id
+
+
+def test_order_intent_without_lines_answers_the_price_question_instead_of_nothing_added(bot, reader, monkeypatch):
+    answer(reader, monkeypatch, intent="order", product_question="price", product_skus=[LID], reply="x", lines=[])
+    reply = run(bot.on_text(CAFE, CHAT, "how much is the lid?"))
+    assert reply.text == LID_LINE
+    assert orders.NOTHING_ADDED not in reply.text
+
+
+def test_follow_up_with_a_product_question_answers_it(bot, reader, monkeypatch):
+    answer(reader, monkeypatch, intent="follow-up", product_question="price", product_skus=[LID], reply="x")
+    reply = run(bot.on_text(CAFE, CHAT, "how much is the lid?"))
+    assert reply.text == LID_LINE
+
+
+def test_order_intent_with_no_catalog_sku_never_says_nothing_matched_above_a_draft(bot, reader, monkeypatch):
+    answer(reader, monkeypatch, intent="order", product_question="price", product_skus=[], reply="x", lines=OAT_LINE)
+    reply = run(bot.on_text(CAFE, CHAT, "2 ctn oat milk and the price of a unicorn"))
+    assert orders.NO_PRODUCT_MATCH not in reply.text
+    assert reply.text.startswith("Draft order")
+
+
+def test_saved_answer_beats_the_product_text_on_an_order_intent(bot, db, reader, monkeypatch):
+    answer(
+        reader, monkeypatch, intent="order", product_question="price", product_skus=[LID],
+        answer_id=saved_answer(db), reply="x", lines=OAT_LINE,
+    )
+    reply = run(bot.on_text(CAFE, CHAT, "2 ctn oat milk, is the milk chilled?"))
+    assert reply.text.startswith("All our milk is chilled.")
+    assert LID_LINE not in reply.text
+
+
+def test_saved_answer_is_not_followed_by_nothing_added(bot, db, reader, monkeypatch):
+    unknown = [{"sku": "NO_MATCH", "raw_text": "zzz", "quantity": 1, "unit": "CTN12"}]
+    answer(reader, monkeypatch, intent="question", answer_id=saved_answer(db), reply="x", lines=unknown)
+    reply = run(bot.on_text(CAFE, CHAT, "is the milk chilled, and zzz"))
+    assert reply.text.startswith("All our milk is chilled.")
+    assert orders.NOTHING_ADDED not in reply.text
+    assert "Not included yet" in reply.text
+
+
+def test_saved_answer_on_a_follow_up_has_no_open_draft_text(bot, db, reader, monkeypatch):
+    answer(reader, monkeypatch, intent="follow-up", answer_id=saved_answer(db), reply="x")
+    reply = run(bot.on_text(CAFE, CHAT, "is the milk chilled"))
+    assert reply.text == "All our milk is chilled."
+
+
+def test_product_text_on_a_follow_up_has_no_open_draft_text(bot, reader, monkeypatch):
+    answer(reader, monkeypatch, intent="follow-up", product_question="price", product_skus=[LID], reply="x")
+    reply = run(bot.on_text(CAFE, CHAT, "price of the lid"))
+    assert "no open draft" not in reply.text
+
+
+def test_order_with_nothing_added_and_an_open_draft_shows_the_draft_unchanged(bot, reader, monkeypatch):
+    open_draft(bot, reader, monkeypatch)
+    answer(reader, monkeypatch, intent="order", reply="x", lines=[])
+    reply = run(bot.on_text(CAFE, CHAT, "add something"))
+    assert reply.text.startswith("Your draft is unchanged:")
+    assert "Oat Milk 1L" in reply.text
+    assert reply.order_id and reply.draft_token
+    assert orders.NOTHING_ADDED not in reply.text
+
+
+def test_edit_with_no_lines_and_an_open_draft_shows_the_draft_unchanged(bot, reader, monkeypatch):
+    open_draft(bot, reader, monkeypatch)
+    answer(reader, monkeypatch, intent="order", edit_draft=True, reply="x", lines=[])
+    reply = run(bot.on_text(CAFE, CHAT, "clear my draft"))
+    assert reply.text.startswith("Your draft is unchanged:")
+    assert "Oat Milk 1L" in reply.text
+
+
+def test_unknown_words_with_an_open_draft_keep_nothing_added(bot, reader, monkeypatch):
+    open_draft(bot, reader, monkeypatch)
+    unknown = [{"sku": "NO_MATCH", "raw_text": "zzz", "quantity": 1, "unit": "CTN12"}]
+    answer(reader, monkeypatch, intent="order", reply="x", lines=unknown)
+    reply = run(bot.on_text(CAFE, CHAT, "add zzz"))
+    assert reply.text.startswith(orders.NOTHING_ADDED)
+    assert "Not included yet" in reply.text
+
+
+def test_a_reply_that_is_only_placeholders_becomes_the_help_line(bot, reader, monkeypatch):
+    answer(reader, monkeypatch, intent="chit-chat", reply="{price:DRY-OAT-1L}")
+    reply = run(bot.on_text(CAFE, CHAT, "hi"))
+    assert reply.text == "I can help with orders and products. What do you need?"
+
+
+def test_an_empty_ai_sentence_becomes_the_help_line(bot, reader, monkeypatch):
+    answer(reader, monkeypatch, intent="chit-chat", reply="")
+    reply = run(bot.on_text(CAFE, CHAT, "hi"))
+    assert reply.text == "I can help with orders and products. What do you need?"
+
+
+def test_stripping_a_placeholder_leaves_no_double_space():
+    assert orders.strip_placeholders("Sure {stock:DRY-OAT-1L} left") == "Sure left"

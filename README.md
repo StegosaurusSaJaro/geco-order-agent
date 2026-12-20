@@ -301,9 +301,8 @@ Instead of exposing tool calls to the LLM at inference time—which would requir
 
 | Function | Signature | Role in Agent Pipeline |
 |---|---|---|
-| `placeholder_skus` | `(reply: str) -> list[str]` | Scans the model's `reply` with `r"\$?\{(price\|stock):([A-Z0-9-]+)\}"` and returns unique referenced SKUs. |
-| `reply_facts` | `(products: dict[str, dict]) -> dict[tuple[str, str], str]` | Builds `("price", sku) -> "$X.XX per <Unit>"` and `("stock", sku) -> "N x <Unit>"` lookup entries from PostgreSQL rows. |
-| `fill_placeholders` | `(reply: str, facts: dict[tuple[str, str], str]) -> str` | Substitutes `{price:SKU}` and `{stock:SKU}` tokens in the model's reply and cleans trailing whitespace before punctuation. |
+| `strip_placeholders` | `(reply: str) -> str` | Removes any `{price:SKU}` or `{stock:SKU}` token from the model's `reply`, collapses the gap it leaves, and trims the result. |
+| `product_text` | `(kind: str, skus: list[str], products: dict[str, dict]) -> str` | Writes the Buyer's answer to a product question from the database rows: name, the Buyer's own price and unit, and stock when asked; `NO_PRODUCT_MATCH` when nothing fits. |
 | `price_lines` | `(kept: list[dict], products: dict[str, dict]) -> tuple[list[dict], list[str], Decimal]` | Looks up each validated line's `unit_price` for the customer's tier, computes `line_total = (unit_price * quantity).quantize(Decimal("0.01"))`, and sums the order `total`. |
 | `draft_text` | `(lines, products, total, dropped, heading="Draft order") -> str` | Formats the numbered draft order summary, appends `⚠️ Only X available, staff will check this line` when `quantity > stock_qty`, lists dropped items, and adds button instructions. |
 | `dropped_text` | `(dropped: list[str]) -> str` | Formats `"I couldn't match: ... Please check the product names and try again."` when no valid lines remain. |

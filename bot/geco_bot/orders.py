@@ -43,7 +43,8 @@ def amount(value: Decimal) -> str:
 
 def strip_placeholders(reply: str) -> str:
     stripped = PLACEHOLDER.sub("", reply)
-    return re.sub(r"\s+([.,!?])", r"\1", stripped)
+    stripped = re.sub(r"[ \t]{2,}", " ", stripped)
+    return re.sub(r"\s+([.,!?])", r"\1", stripped).strip()
 
 
 def price_lines(kept: list[dict], products: dict[str, dict]):
