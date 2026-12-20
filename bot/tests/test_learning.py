@@ -333,7 +333,8 @@ def test_buyer_text_stays_on_one_line_without_control_characters(bot, db, reader
 
 def test_nul_in_the_readers_reply_does_not_crash_a_file_order(bot, reader, monkeypatch):
     answer(reader, monkeypatch, intent="order", reply="Got\x00 it.", lines=[known_line()])
-    assert pdf_order(bot).text.startswith("Got it.")
+    text = pdf_order(bot).text
+    assert text.startswith("Draft order") and "\x00" not in text and "Got" not in text
 
 
 def test_earlier_buyer_messages_and_sheet_cells_cannot_open_a_prompt_section():
