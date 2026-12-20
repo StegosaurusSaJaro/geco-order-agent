@@ -3,6 +3,7 @@
 import { useState, useTransition } from 'react';
 import { useRouter } from 'next/navigation';
 import { Button } from '@/components/ui/button';
+import { useRouterNudge } from '@/lib/useRouterNudge';
 import {
   dismissFlagAction,
   releaseFlagAction,
@@ -12,6 +13,7 @@ import {
 export function FlagActions({ id }: { id: number }) {
   const router = useRouter();
   const [pending, startTransition] = useTransition();
+  const nudgeUntilServerDataArrives = useRouterNudge([], pending);
   const [pendingDecision, setPendingDecision] = useState<'release' | 'dismiss' | null>(null);
   const [result, setResult] = useState<FlagReviewResult | null>(null);
 
@@ -26,6 +28,7 @@ export function FlagActions({ id }: { id: number }) {
             : await dismissFlagAction(id);
         setResult(next);
         router.refresh();
+        nudgeUntilServerDataArrives();
       } catch (err) {
         setResult({
           outcome: 'error',

@@ -4,6 +4,7 @@ import { useState, useTransition } from 'react';
 import { useRouter } from 'next/navigation';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { useRouterNudge } from '@/lib/useRouterNudge';
 import {
   applyChangeCardAction,
   cancelChangeCardAction,
@@ -106,6 +107,7 @@ export function ChangeCard({ card, initialStatus, statusState = 'ready' }: Chang
   const [error, setError] = useState<string | null>(null);
   const [pendingAction, setPendingAction] = useState<'confirm' | 'cancel' | null>(null);
   const [pending, startTransition] = useTransition();
+  const nudgeUntilServerDataArrives = useRouterNudge([initialStatus?.status], pending);
 
   const dbOutcome =
     initialStatus && initialStatus.status !== 'pending'
@@ -127,6 +129,7 @@ export function ChangeCard({ card, initialStatus, statusState = 'ready' }: Chang
         if (res.ok) {
           setLocalOutcome({ result: res.result, reason: res.reason });
           router.refresh();
+          nudgeUntilServerDataArrives();
         } else {
           setError(res.error);
         }

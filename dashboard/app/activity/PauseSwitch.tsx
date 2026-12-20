@@ -3,6 +3,7 @@
 import { useState, useTransition } from 'react';
 import { useRouter } from 'next/navigation';
 import { Button } from '@/components/ui/button';
+import { useRouterNudge } from '@/lib/useRouterNudge';
 import { cn } from '@/lib/utils';
 import { setAgentsPausedAction } from './actions';
 
@@ -16,6 +17,7 @@ export function PauseSwitch({ paused, variant = 'switch', onSuccess }: PauseSwit
   const [error, setError] = useState<string | null>(null);
   const [pending, startTransition] = useTransition();
   const router = useRouter();
+  const nudgeUntilServerDataArrives = useRouterNudge([paused], pending);
 
   const handleToggle = () => {
     if (pending) return;
@@ -26,6 +28,7 @@ export function PauseSwitch({ paused, variant = 'switch', onSuccess }: PauseSwit
         setError(null);
         onSuccess?.(result.paused);
         router.refresh();
+        nudgeUntilServerDataArrives();
       } else {
         setError(result.error);
       }

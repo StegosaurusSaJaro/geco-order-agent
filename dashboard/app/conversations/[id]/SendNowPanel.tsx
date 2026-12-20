@@ -4,6 +4,7 @@ import { useState, useTransition } from 'react';
 import { AlertCircle } from 'lucide-react';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
+import { useRouterNudge } from '@/lib/useRouterNudge';
 import { confirmSendNowAction, requestSendNowAction } from './actions';
 
 export type SendNowRequestRow = {
@@ -27,16 +28,18 @@ function formatSentTime(sentAt: string | null): string | null {
 export function SendNowPanel({ customerId, conversationId, request }: SendNowPanelProps) {
   const [error, setError] = useState<string | null>(null);
   const [isPending, startTransition] = useTransition();
+  const status = request?.status ?? null;
+  const nudgeUntilServerDataArrives = useRouterNudge([request?.id ?? null, status], isPending);
 
   function runAction(fn: () => Promise<{ error: string | null }>) {
     setError(null);
     startTransition(async () => {
       const result = await fn();
       if (result.error) setError(result.error);
+      else nudgeUntilServerDataArrives();
     });
   }
 
-  const status = request?.status ?? null;
   const sentTime = status === 'sent' ? formatSentTime(request?.sent_at ?? null) : null;
 
   return (

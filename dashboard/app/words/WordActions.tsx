@@ -3,6 +3,7 @@
 import { useEffect, useState, useTransition } from 'react';
 import { useRouter } from 'next/navigation';
 import { Button } from '@/components/ui/button';
+import { useRouterNudge } from '@/lib/useRouterNudge';
 import {
   approveWordAction,
   dismissWordAction,
@@ -53,6 +54,7 @@ export function WordActions({
   const router = useRouter();
   const [sku, setSku] = useState(products[0]?.sku ?? '');
   const [pending, startTransition] = useTransition();
+  const nudgeUntilServerDataArrives = useRouterNudge([], pending);
   const [pendingDecision, setPendingDecision] = useState<'approve' | 'dismiss' | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -77,6 +79,7 @@ export function WordActions({
           );
         }
         router.refresh();
+        nudgeUntilServerDataArrives();
       } catch (err) {
         setError(
           err instanceof Error && err.message
