@@ -36,20 +36,22 @@ type PlanCardProps = {
   createdAt?: string;
   pickedUpAt?: string | null;
   showProgress?: boolean;
+  sending?: boolean;
 };
 
 const SLOW_MS = 20_000;
 const OFFLINE_MS = 60_000;
 
-function progressText(createdAt: string, pickedUpAt: string | null, now: number): string {
+function progressText(createdAt: string, pickedUpAt: string | null, now: number, sending?: boolean): string {
   const created = Date.parse(createdAt);
   const elapsed = Number.isFinite(created) ? Math.max(0, now - created) : 0;
+  if (sending) return elapsed >= SLOW_MS ? 'Sending… This is taking longer than usual.' : 'Sending…';
   if (!pickedUpAt && elapsed >= OFFLINE_MS) return 'No answer yet. The assistant may be offline.';
   const base = pickedUpAt ? 'Reading your question and looking it up…' : 'Sent. Waiting for the assistant…';
   return elapsed >= SLOW_MS ? `${base} This is taking longer than usual.` : base;
 }
 
-export function PlanCard({ kind, reply, replyView, alreadyStarted = false, createdAt, pickedUpAt = null, showProgress = false }: PlanCardProps) {
+export function PlanCard({ kind, reply, replyView, alreadyStarted = false, createdAt, pickedUpAt = null, showProgress = false, sending = false }: PlanCardProps) {
   const router = useRouter();
   const items = replyView?.items ?? [];
   const [checked, setChecked] = useState<boolean[]>(() => items.map(() => true));
@@ -78,7 +80,7 @@ export function PlanCard({ kind, reply, replyView, alreadyStarted = false, creat
           <span className="size-1.5 rounded-full bg-current animate-pulse motion-reduce:animate-none [animation-delay:150ms]" />
           <span className="size-1.5 rounded-full bg-current animate-pulse motion-reduce:animate-none [animation-delay:300ms]" />
         </span>
-        <span>{trackProgress && createdAt ? progressText(createdAt, pickedUpAt, now) : 'Working on it…'}</span>
+        <span>{trackProgress && createdAt ? progressText(createdAt, pickedUpAt, now, sending) : 'Working on it…'}</span>
       </div>
     );
   }

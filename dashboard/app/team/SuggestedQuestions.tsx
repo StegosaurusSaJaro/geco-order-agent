@@ -3,6 +3,7 @@
 type SuggestedQuestionsProps = {
   hasWaitingSupplierOrder: boolean;
   hasUnfinishedJobs: boolean;
+  disabledQuestions?: Set<string>;
   onSelect: (question: string) => void;
 };
 
@@ -22,6 +23,7 @@ export function pickSuggestedQuestions(
 export function SuggestedQuestions({
   hasWaitingSupplierOrder,
   hasUnfinishedJobs,
+  disabledQuestions,
   onSelect,
 }: SuggestedQuestionsProps) {
   const questions = pickSuggestedQuestions(hasWaitingSupplierOrder, hasUnfinishedJobs);
@@ -33,8 +35,9 @@ export function SuggestedQuestions({
           <button
             key={question}
             type="button"
+            disabled={disabledQuestions?.has(question)}
             onClick={() => onSelect(question)}
-            className="min-h-9 shrink-0 whitespace-nowrap rounded-full border border-input bg-background px-3 py-1.5 text-[13px] font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
+            className="min-h-9 shrink-0 whitespace-nowrap rounded-full border border-input bg-background px-3 py-1.5 text-[13px] font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50"
           >
             {question}
           </button>

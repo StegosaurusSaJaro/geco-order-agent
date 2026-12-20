@@ -26,6 +26,7 @@ const POLL_INTERVAL_MS = 3000;
 const POLL_MAX_MS = 180_000;
 const isFreshQuestion = (g: GoalRow, now: number) =>
   g.kind === 'question' && !g.reply && !g.reply_view && Number.isFinite(Date.parse(g.created_at)) && now - Date.parse(g.created_at) < POLL_MAX_MS;
+const isWaitingLocal = (m: LocalMessage) => m.status === 'sending' || m.status === 'sent';
 
 export function TeamChat({ goals, jobsByGoal, ordersByGoal, hasOlder, olderHref, agentsPaused, hasWaitingSupplierOrder, hasUnfinishedJobs }: TeamChatProps) {
   const router = useRouter();
@@ -42,30 +43,32 @@ export function TeamChat({ goals, jobsByGoal, ordersByGoal, hasOlder, olderHref,
   const visibleLocal = useMemo(() => localMessages.filter((m) => m.goalId === null || !serverIds.has(m.goalId)), [localMessages, serverIds]);
   useEffect(() => setLocalMessages((prev) => { const n = prev.filter((m) => m.goalId === null || !serverIds.has(m.goalId)); return n.length === prev.length ? prev : n; }), [serverIds]);
 
-  const hasActiveQuestion = useMemo(() => goals.some((g) => isFreshQuestion(g, Date.now())), [goals]);
+  const freshGoals = useMemo(() => goals.filter((g) => isFreshQuestion(g, Date.now())), [goals]);
+  const disabledQuestions = useMemo(() => new Set([...visibleLocal.filter(isWaitingLocal).map((m) => m.text), ...freshGoals.flatMap((g) => [g.staff_text, g.suggested_question].filter((t): t is string => Boolean(t)))]), [visibleLocal, freshGoals]);
+  const disabledRef = useRef(disabledQuestions);
+  disabledRef.current = disabledQuestions;
   useEffect(() => {
-    if (!hasActiveQuestion) return;
+    if (freshGoals.length === 0) return;
     const timer = setInterval(() => { if (!goalsRef.current.some((g) => isFreshQuestion(g, Date.now()))) return clearInterval(timer); router.refresh(); }, POLL_INTERVAL_MS);
     return () => clearInterval(timer);
-  }, [hasActiveQuestion, router]);
+  }, [freshGoals.length, router]);
 
   const dispatch = useCallback((localId: string, text: string, source: 'typed' | 'suggested') => {
     inFlightRef.current.add(localId);
+    const finish = (patch: Partial<LocalMessage>) => {
+      inFlightRef.current.delete(localId);
+      setLocalMessages((prev) => prev.map((m) => (m.localId === localId ? { ...m, ...patch } : m)));
+    };
     (source === 'suggested' ? askSuggestedQuestionAction(text) : askTeamAction(text))
-      .then((res) => {
-        inFlightRef.current.delete(localId);
-        setLocalMessages((prev) => prev.map((m) => (m.localId !== localId ? m : res.ok ? { ...m, status: 'sent', goalId: res.goalId, error: null } : { ...m, status: 'failed', error: res.error })));
-        if (res.ok) router.refresh();
-      })
-      .catch(() => {
-        inFlightRef.current.delete(localId);
-        setLocalMessages((prev) => prev.map((m) => (m.localId === localId ? { ...m, status: 'failed', error: 'Could not send message.' } : m)));
-      });
+      .then((res) => { finish(res.ok ? { status: 'sent', goalId: res.goalId, error: null } : { status: 'failed', error: res.error }); if (res.ok) router.refresh(); })
+      .catch(() => finish({ status: 'failed', error: 'Could not send message.' }));
   }, [router]);
 
   const handleSend = useCallback((rawText: string, source: 'typed' | 'suggested' = 'typed') => {
     const text = rawText.trim();
     if (!text) return;
+    if (source === 'suggested' && disabledRef.current.has(text)) return;
+    if (source === 'suggested') disabledRef.current.add(text);
     const localId = `local-${nextIdRef.current++}`;
     setLocalMessages((prev) => [...prev, { localId, text, source, createdAt: new Date().toISOString(), status: 'sending', goalId: null, error: null }]);
     setScrollSignal((n) => n + 1);
@@ -79,11 +82,10 @@ export function TeamChat({ goals, jobsByGoal, ordersByGoal, hasOlder, olderHref,
     dispatch(localId, target.text, target.source);
   }, [dispatch]);
 
-  const hasWaiting = visibleLocal.some((m) => m.status === 'sending' || m.status === 'sent') || hasActiveQuestion;
   return (
     <>
-      <ChatThread goals={goals} localMessages={visibleLocal} jobsByGoal={jobsByGoal} ordersByGoal={ordersByGoal} hasOlder={hasOlder} olderHref={olderHref} agentsPaused={agentsPaused} scrollSignal={scrollSignal} hasWaitingMessage={hasWaiting} onRetry={handleRetry} onFollowUp={(q) => handleSend(q, 'typed')} />
-      <SuggestedQuestions hasWaitingSupplierOrder={hasWaitingSupplierOrder} hasUnfinishedJobs={hasUnfinishedJobs} onSelect={(q) => handleSend(q, 'suggested')} />
+      <ChatThread goals={goals} localMessages={visibleLocal} jobsByGoal={jobsByGoal} ordersByGoal={ordersByGoal} hasOlder={hasOlder} olderHref={olderHref} agentsPaused={agentsPaused} scrollSignal={scrollSignal} hasWaitingMessage={visibleLocal.some(isWaitingLocal) || freshGoals.length > 0} onRetry={handleRetry} onFollowUp={(q) => handleSend(q, 'typed')} />
+      <SuggestedQuestions hasWaitingSupplierOrder={hasWaitingSupplierOrder} hasUnfinishedJobs={hasUnfinishedJobs} disabledQuestions={disabledQuestions} onSelect={(q) => handleSend(q, 'suggested')} />
       <ChatBox agentsPaused={agentsPaused} onSend={(text) => handleSend(text, 'typed')} />
     </>
   );

@@ -51,17 +51,7 @@ const QUIET_BADGE_KEYS = new Set(['records', 'talk', 'ask_what_meant', 'not_in_r
 
 function parseFollowUps(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const item of raw) {
-    if (typeof item !== 'string') continue;
-    const t = item.trim();
-    if (t.length < 1 || t.length > 80 || seen.has(t)) continue;
-    seen.add(t);
-    out.push(t);
-    if (out.length === 3) break;
-  }
-  return out;
+  return [...new Set(raw.flatMap((v) => (typeof v === 'string' && v.trim().length > 0 && v.trim().length <= 80 ? [v.trim()] : [])))].slice(0, 3);
 }
 
 function isPlanStarted(goals: GoalRow[], index: number): boolean {
@@ -131,6 +121,8 @@ export function ChatThread({
   const prevScrollRef = useRef(scrollSignal);
   const prevSigRef = useRef('');
   const mountedAtRef = useRef(Date.now());
+  const ownGoalIdsRef = useRef(new Set<number>());
+  for (const m of localMessages) if (m.goalId !== null) ownGoalIdsRef.current.add(m.goalId);
 
   const cardIds = goals.flatMap((goal) => (goal.reply_view?.cards ?? []).map((card) => card.id));
   const cardIdsKey = cardIds.join(',');
@@ -179,9 +171,8 @@ export function ChatThread({
   }, [cardIdsKey, refreshTick]);
 
   const latestGoal = goals[goals.length - 1];
-  const latestJobCount = latestGoal ? (jobsByGoal[latestGoal.id]?.length ?? 0) : 0;
   const latestSignature = latestGoal
-    ? `${latestGoal.id}:${latestGoal.reply ?? ''}:${latestGoal.answered_at ?? ''}:${latestGoal.finished_at ?? ''}:${latestGoal.reply_view ? 1 : 0}:${latestJobCount}`
+    ? JSON.stringify([latestGoal.id, latestGoal.reply, latestGoal.reply_view, jobsByGoal[latestGoal.id] ?? []])
     : '';
 
   useEffect(() => {
@@ -203,7 +194,7 @@ export function ChatThread({
     } else if (nearBottomRef.current) {
       el.scrollTop = el.scrollHeight;
       setShowNewest(false);
-    } else if (goals.length > prevLengthRef.current || latestSignature !== prevSigRef.current) setShowNewest(true);
+    } else if (latestSignature !== prevSigRef.current && !(latestGoal && !latestGoal.reply && !latestGoal.reply_view && ownGoalIdsRef.current.delete(latestGoal.id))) setShowNewest(true);
     prevLengthRef.current = goals.length;
     prevSigRef.current = latestSignature;
   }, [goals.length, latestSignature, localMessages.length, scrollSignal]);
@@ -310,9 +301,9 @@ export function ChatThread({
                   />
                 )}
                 {followUps.length > 0 && (
-                  <div className="flex flex-wrap gap-2 pt-1" aria-label="Follow-up questions">
+                  <div className="flex flex-wrap gap-2 pt-1 min-w-0" aria-label="Follow-up questions">
                     {followUps.map((q) => (
-                      <button key={q} type="button" onClick={() => onFollowUp?.(q)} className="min-h-9 rounded-full border border-input bg-background px-3 py-1.5 text-left text-[13px] font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50">{q}</button>
+                      <button key={q} type="button" onClick={() => onFollowUp?.(q)} className="min-h-9 max-w-full [overflow-wrap:anywhere] rounded-full border border-input bg-background px-3 py-1.5 text-left text-[13px] font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50">{q}</button>
                     ))}
                   </div>
                 )}
@@ -340,11 +331,11 @@ export function ChatThread({
           <div className="flex items-start gap-3 min-w-0">
             <div className="size-8 shrink-0 rounded-lg bg-primary text-primary-foreground grid place-items-center"><Bot className="size-4" /></div>
             <div className="min-w-0 flex-1 space-y-2">
-              <div className="flex flex-wrap items-center gap-2"><span className="font-semibold text-sm">Orchestrator</span><span className="text-xs text-muted-foreground tabular-nums">{formatDateTime(msg.createdAt)}</span><Badge variant="outline">{msg.status === 'failed' ? 'Not sent' : 'Working'}</Badge></div>
+              <div className="flex flex-wrap items-center gap-2"><span className="font-semibold text-sm">Orchestrator</span><span className="text-xs text-muted-foreground tabular-nums">{formatDateTime(msg.createdAt)}</span>{msg.status !== 'sending' && <Badge variant="outline">{msg.status === 'failed' ? 'Not sent' : 'Working'}</Badge>}</div>
               {msg.status === 'failed' ? (
                 <div className="flex flex-wrap items-center gap-2 text-sm"><span role="alert" className="text-destructive break-words">Not sent.{msg.error ? ` ${msg.error}` : ''}</span><Button type="button" variant="outline" size="sm" className="min-h-9" onClick={() => onRetry?.(msg.localId)}>Try again</Button></div>
               ) : (
-                <PlanCard goalId={0} kind="question" staffText={msg.text} reply={null} replyView={null} createdAt={msg.createdAt} pickedUpAt={null} showProgress={true} />
+                <PlanCard goalId={0} kind="question" staffText={msg.text} reply={null} replyView={null} createdAt={msg.createdAt} pickedUpAt={null} showProgress={true} sending={msg.status === 'sending'} />
               )}
             </div>
           </div>
