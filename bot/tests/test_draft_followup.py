@@ -44,7 +44,7 @@ def test_followup_shows_draft_and_buttons(bot, db, reader, monkeypatch):
 
     reply = run(bot.on_text(CAFE, CHAT, "what is in my draft?"))
 
-    assert sentence in reply.text
+    assert sentence not in reply.text
     assert "Draft order\n\n" in reply.text
     assert "1. Barista Almond Milk 1L\n   2 × Carton of 12" in reply.text
     assert "Total:" in reply.text
@@ -59,7 +59,7 @@ def test_checkout_followup_shows_buttons(bot, db, reader, monkeypatch):
 
     reply = run(bot.on_text(CAFE, CHAT, "checkout"))
 
-    assert sentence in reply.text
+    assert sentence not in reply.text
     assert "Draft order\n\n" in reply.text
     assert "1. Barista Almond Milk 1L\n   2 × Carton of 12" in reply.text
     assert "Total:" in reply.text
@@ -73,7 +73,9 @@ def test_followup_without_draft_unchanged(bot, db, reader, monkeypatch):
 
     reply = run(bot.on_text(CAFE, CHAT, "ready to checkout"))
 
-    assert reply.text == sentence
+    assert reply.text.startswith(orders.NO_OPEN_DRAFT)
+    assert reply.text.endswith(orders.START_ORDER)
+    assert sentence not in reply.text
     assert reply.order_id is None
 
 
@@ -121,7 +123,7 @@ def test_followup_partial_unpriced_sku_drops_line_and_keeps_confirm(bot, db, rea
         reply = run(bot.on_text(CAFE, CHAT, "what is in my draft?"))
 
         assert reply.order_id == draft.order_id
-        assert sentence in reply.text
+        assert sentence not in reply.text
         assert "Barista Almond Milk 1L" in reply.text
         assert orders.no_longer_sold_text([oat_name]) in reply.text
         assert OAT not in reply.text
@@ -156,7 +158,7 @@ def test_followup_all_unpriced_skus_cancels_draft(bot, db, reader, monkeypatch):
         reply = run(bot.on_text(CAFE, CHAT, "what is in my draft?"))
 
         assert reply.order_id is None
-        assert sentence in reply.text
+        assert sentence not in reply.text
         assert orders.no_longer_sold_text([almond_name]) in reply.text
         assert ALMOND not in reply.text
         assert RESEND_ORDER_REPLY in reply.text

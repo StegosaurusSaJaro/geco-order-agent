@@ -69,7 +69,8 @@ def test_followup_uses_default_draft_heading(bot, reader, monkeypatch):
 
     reply = asyncio.run(bot.on_text(CAFE, CHAT, "show my order"))
 
-    assert reply.text.startswith(f"{sentence}\n\nDraft order\n\n")
+    assert reply.text.startswith("Draft order\n\n")
+    assert sentence not in reply.text
     assert reply.order_id == draft.order_id
 
 
