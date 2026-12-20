@@ -173,7 +173,7 @@ def test_product_default_answer(seeded):
         "- Stock: 3 in stock, minimum 15 (Carton of 12)\n"
         "- Price: Café 28.50 USD, Restaurant Group 27.08 USD, Hotel Chain 25.65 USD\n"
         "- Offer: 10% off, 10 to 31 December 2026: Café 25.65 USD, Restaurant Group 24.37 USD, Hotel Chain 23.09 USD\n"
-        "- Units sold: 17 in the last 30 days, 19 in the last 90 days (Carton of 12)"
+        "- Units sold: 17 (Carton of 12) in the last 30 days, 19 (Carton of 12) in the last 90 days"
     )
 
 
@@ -259,8 +259,8 @@ def test_units_of_different_products_are_not_added(seeded):
 
 def test_sales_by_product_with_two_currencies(seeded):
     assert ask(seeded, about="sales", group_by="product", period="this_month") == (
-        "From 1 to 16 December 2026 (this month so far), these are the highest products by sales.\n"
-        "- Free-Range Large Eggs: 5,000.00 PHP\n- Oat Milk 1L: 195.24 USD\n- Free-Range Large Eggs: 115.20 USD\n- House Espresso Arabica Beans: 91.20 USD"
+        "From 1 to 16 December 2026 (this month so far), these are the highest products by sales, ranked within each currency.\n"
+        "- Oat Milk 1L: 195.24 USD\n- Free-Range Large Eggs: 115.20 USD\n- House Espresso Arabica Beans: 91.20 USD\n- Free-Range Large Eggs: 5,000.00 PHP"
     )
 
 
@@ -275,8 +275,8 @@ def test_sales_ranking_limit_and_partial_note(seeded):
 
 def test_sales_by_account_and_average_order(seeded):
     assert ask(seeded, about="sales", group_by="account", period="this_month") == (
-        "From 1 to 16 December 2026 (this month so far), these are the highest Accounts by sales.\n"
-        "- Kapé Corner: 5,000.00 PHP\n- Third Wave Roastery: 229.20 USD\n- Harborfront Dining Co.: 172.44 USD"
+        "From 1 to 16 December 2026 (this month so far), these are the highest Accounts by sales, ranked within each currency.\n"
+        "- Third Wave Roastery: 229.20 USD\n- Harborfront Dining Co.: 172.44 USD\n- Kapé Corner: 5,000.00 PHP"
     )
     assert ask(seeded, about="sales", measure="average_order", account="Third Wave Roastery", period="this_month") == (
         "From 1 to 16 December 2026 (this month so far), the average order was 114.60 USD for Third Wave Roastery."
@@ -365,7 +365,7 @@ def test_ranking_by_price_stock_and_units(seeded):
 
 def test_ranking_by_sales_uses_this_month(seeded):
     assert ask(seeded, about="product_ranking", rank_by="sales", limit=1) == (
-        "From 1 to 16 December 2026 (this month so far), these are the highest products by sales.\n- Free-Range Large Eggs: 5,000.00 PHP\n- And 3 more."
+        "From 1 to 16 December 2026 (this month so far), these are the highest products by sales, ranked within each currency.\n- Oat Milk 1L: 195.24 USD\n- And 2 more.\n- Free-Range Large Eggs: 5,000.00 PHP"
     )
 
 
@@ -389,7 +389,7 @@ def test_sql_characters_in_every_name_field(seeded, field):
     for kind in ({"about": "sales"}, {"about": "product"}, {"about": "account"}):
         reply = ask(seeded, **kind, **{field: SQL_TEXT})
         assert reply.startswith(("Which", '"', "Several")) or "not in" in reply or reply.startswith("From")
-    assert ask(seeded, about="sales", **{field: "%%%"}).endswith(("not in our product list.", "not in our Accounts.", "not in our product categories."))
+    assert ask(seeded, about="sales", **{field: "%%%"}).startswith("Which")
     with seeded.pool.connection() as conn:
         assert conn.execute("select count(*) as n from products").fetchone()["n"] == 40
 
@@ -398,3 +398,109 @@ def test_sql_characters_in_dates_and_unknown_names(seeded):
     assert ask(seeded, about="sales", period="dates", start=SQL_TEXT, end=SQL_TEXT) == lookups.DATE_QUESTION
     assert ask(seeded, about="product", sku=SQL_TEXT) == f'"{SQL_TEXT}" is not in our product list.'
     assert ask(seeded, about="sales", category=SQL_TEXT) == f'"{SQL_TEXT}" is not in our product categories.'
+
+
+OAT = "DRY-OAT-1L"
+
+
+def test_a_tier_price_of_zero_has_no_margin_and_the_rankings_still_work(seeded):
+    _run(seeded, "update tier_prices set unit_price = 0 where sku = %s and tier_id = 1", OAT)
+    assert ask(seeded, about="product", sku=OAT, details=["cost_and_margin"]) == (
+        "Here is what we have for Oat Milk 1L.\n- Cost: 20.00 USD\n- Margin: Café not known, Restaurant Group 26%, Hotel Chain 22%"
+    )
+    assert ask(seeded, about="product_ranking", rank_by="margin", order="lowest", limit=1) == (
+        "These are the 1 product with the lowest margin, using the Café tier price.\n- Free-Range Large Eggs: 38%\n- 38 products left out because no margin is recorded."
+    )
+    assert ask(seeded, about="product_ranking", rank_by="stock", order="lowest", limit=2).splitlines()[1] == "- Oat Milk 1L: 3 (Carton of 12)"
+    assert ask(seeded, about="product_ranking", rank_by="price", order="lowest", limit=1).splitlines()[1] == "- Oat Milk 1L: 0.00 USD"
+
+
+def test_an_offer_price_is_shown_only_when_the_bot_would_charge_it(seeded):
+    _run(seeded, "update products set cost = 22.00 where sku = %s", OAT)
+    assert ask(seeded, about="product", sku=OAT, details=["price"]).splitlines()[2] == "- Offer: 10% off, 10 to 31 December 2026: Café 25.65 USD, Restaurant Group 24.37 USD"
+    _run(seeded, "update products set cost = 26.00 where sku = %s", OAT)
+    assert ask(seeded, about="product", sku=OAT, details=["price"]) == "Price for Oat Milk 1L: Café 28.50 USD, Restaurant Group 27.08 USD, Hotel Chain 25.65 USD."
+    _run(seeded, "update products set cost = null where sku = %s", OAT)
+    assert "Offer" not in ask(seeded, about="product", sku=OAT, details=["price"])
+
+
+def test_an_offer_for_accounts_with_few_orders_is_still_shown(seeded):
+    _run(seeded, "update offers set min_completed_orders = 5 where discount_pct = 10")
+    assert ask(seeded, about="product", sku=OAT, details=["price"], account="third wave").splitlines()[2] == (
+        "- Offer: 10% off, 10 to 31 December 2026, for Accounts with at least 5 completed orders: Café 25.65 USD"
+    )
+
+
+def test_an_offer_is_shown_only_while_it_is_running(seeded):
+    _run(seeded, "insert into offers (sku, discount_pct, starts_at, ends_at) values (%s, 8, '2026-11-10 00:00+08', '2026-12-16 00:00+08')", OAT)
+    _run(seeded, "insert into offers (sku, discount_pct, starts_at, ends_at) values (%s, 9, '2026-12-17 00:00+08', '2026-12-31 00:00+08')", OAT)
+    _run(seeded, "insert into offers (sku, discount_pct, starts_at, ends_at) values (%s, 11, '2026-12-15 00:00+08', '2026-12-20 00:00+08')", OAT)
+    offers = [line for line in ask(seeded, about="product", sku=OAT, details=["price"]).splitlines() if line.startswith("- Offer")]
+    assert offers == [
+        "- Offer: 10% off, 10 to 31 December 2026: Café 25.65 USD, Restaurant Group 24.37 USD, Hotel Chain 23.09 USD",
+        "- Offer: 11% off, 15 to 19 December 2026: Café 25.37 USD, Restaurant Group 24.10 USD, Hotel Chain 22.83 USD",
+    ]
+
+
+def test_units_sold_are_never_added_across_units(seeded):
+    _order(seeded, TW, "confirmed", "2026-12-12 10:00+08", "USD", "85.50", [(OAT, 3, "28.50")])
+    _run(seeded, "update order_lines set unit_code = 'BTL' where sku = %s and quantity = 3", OAT)
+    assert ask(seeded, about="product", sku=OAT, details=["sales"]) == (
+        "Units sold for Oat Milk 1L: 3 (Bottle) and 17 (Carton of 12) in the last 30 days, 3 (Bottle) and 19 (Carton of 12) in the last 90 days."
+    )
+    assert ask(seeded, about="product_ranking", rank_by="units_sold", limit=4) == (
+        "These are the 3 products with the highest units sold in the last 30 days.\n- Free-Range Large Eggs: 112 (Tray of 30)\n- Oat Milk 1L: 17 (Carton of 12)\n"
+        "- House Espresso Arabica Beans: 4 (1 kg Bag)\n- Oat Milk 1L: 3 (Bottle)"
+    )
+    assert ask(seeded, about="product", sku="COF-ARB-1K", details=["sales"]).startswith("Units sold for House Espresso Arabica Beans: 4 (1 kg Bag) in the last 30 days")
+    assert ask(seeded, about="product", sku="DRY-SOY-1L", details=["sales"]) == "Units sold for Barista Soy Milk 1L: 0 (Carton of 12) in the last 30 days, 0 (Carton of 12) in the last 90 days."
+
+
+def test_a_ranking_never_ranks_one_currency_against_another(seeded):
+    assert ask(seeded, about="sales", group_by="account", period="this_month", limit=1) == (
+        "From 1 to 16 December 2026 (this month so far), these are the highest Accounts by sales, ranked within each currency.\n"
+        "- Third Wave Roastery: 229.20 USD\n- And 1 more.\n- Kapé Corner: 5,000.00 PHP"
+    )
+    assert ask(seeded, about="sales", group_by="account", period="this_month", limit=1, order="lowest").splitlines()[1:] == [
+        "- Harborfront Dining Co.: 172.44 USD", "- And 1 more.", "- Kapé Corner: 5,000.00 PHP"
+    ]
+
+
+def test_dates_that_run_past_today_are_compared_day_for_day(seeded):
+    assert ask(seeded, about="sales", account="Third Wave Roastery", period="dates", start="2026-12-01", end="2026-12-31", compare_to="last_month") == COMPARE_TW
+
+
+def test_compare_to_without_a_period_compares_this_month_so_far(seeded):
+    assert ask(seeded, about="sales", account="Third Wave Roastery", compare_to="last_month") == COMPARE_TW
+
+
+def test_on_the_way_for_an_inactive_product(seeded):
+    yogurt = "Here is what we have for Greek Strained Yogurt 1kg.\n- Status: Greek Strained Yogurt 1kg is inactive\n- On the way: "
+    assert ask(seeded, about="product", sku="DRY-YOG-1K", details=["on_the_way"]) == yogurt + "nothing ordered from suppliers"
+    _run(seeded, "insert into supplier_order_lines (supplier_order_id, sku, pack_size, drafted_packs, approved_packs) select id, 'DRY-YOG-1K', 6, 2, 2 from supplier_orders")
+    assert ask(seeded, about="product", sku="DRY-YOG-1K", details=["on_the_way"]) == yogurt + "12 (Case of 6)"
+
+
+def _resolves_to(found, sku, label):
+    product, problem = found
+    return (product is not None and product["sku"] == sku) or (problem.startswith("Several") and label in problem)
+
+
+def test_every_seeded_alias_finds_its_own_product_or_asks_which_one(seeded):
+    with seeded.pool.connection() as conn:
+        products = conn.execute("select sku, name, aliases from products order by sku").fetchall()
+    assert sum(len(p["aliases"]) for p in products) > 40
+    for product in products:
+        for alias in product["aliases"]:
+            for text in (alias, f"{alias}?", alias.upper(), f"  {alias}  "):
+                assert _resolves_to(find_product(seeded, text), product["sku"], product["name"]), (text, product["sku"])
+
+
+def test_names_are_matched_after_one_normalising_step(seeded):
+    assert find_product(seeded, "espresso beans")[0]["name"] == "House Espresso Arabica Beans"
+    assert find_product(seeded, "Oat  Milk 1L?")[0]["sku"] == OAT
+    assert find_product(seeded, "dry-oat-1l!")[0]["sku"] == OAT
+    assert find_account(seeded, "third wave?")[0]["name"] == "Third Wave Roastery"
+    assert ask(seeded, about="sales", category="Dairy?", period="last_year").startswith("From 1 January to 31 December 2025 (last year), we had no sales for the dairy category")
+    assert find_product(seeded, "???") == (None, "Which product do you mean?")
+    assert find_account(seeded, "  - ") == (None, "Which Account do you mean?")

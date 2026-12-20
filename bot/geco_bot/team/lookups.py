@@ -7,8 +7,9 @@ from typing import Literal
 from pydantic import BaseModel
 
 from geco_bot.db import Database
-from geco_bot.offers import discounted_price
+from geco_bot.offers import discounted_price, price_floor
 from geco_bot.team import snapshot, store
+from geco_bot.team.topics import LookupAnswer, _moment
 
 TOPIC_NAMES = ("brief_today", "open_questions", "held_orders", "low_stock", "quiet_accounts", "supplier_orders", "offers", "events", "signups", "flagged_messages", "unknown_words", "answers_to_confirm", "account_list", "recent_orders", "what_i_can_do")
 PeriodName = Literal["today", "yesterday", "this_week", "last_week", "week_before_last", "this_month", "last_month", "same_month_last_year", "this_year", "last_year", "last_7_days", "last_30_days", "last_90_days", "dates"]
@@ -21,14 +22,16 @@ FACT_LABELS = {"halal": "Halal", "gluten_free": "Gluten free", "contains_nuts": 
 MEASURES = {"sales": ("sales", "we sold"), "orders": ("orders", "we had"), "units": ("units sold", "we sold"), "average_order": ("average order", "the average order was")}
 GROUP_NOUNS = {"product": "products", "category": "categories", "account": "Accounts"}
 RANK_NAMES = {"stock": "stock", "price": "price", "cost": "cost", "margin": "margin", "units_sold": "units sold in the last 30 days"}
+NORMALISE = lambda text: " ".join("".join(c if c.isalnum() else " " for c in (text or "").casefold()).split())
 DATE_QUESTION = "I could not read those dates. Which days do you mean? For example, 3 to 10 November 2026."
 LOCAL_DATE = snapshot.LOCAL_DATE_SQL
 SOLD = "o.status::text = any(%s)"
 SOLD_PARAM = list(snapshot.SOLD_STATUSES)
 KEY_SQL = {"total": "1", "day": LOCAL_DATE, "week": f"date_trunc('week', {LOCAL_DATE})::date", "month": f"date_trunc('month', {LOCAL_DATE})::date", "product": "p.sku", "category": "p.category", "account": "c.id::text"}
 LABEL_SQL = {"product": "p.name", "category": "p.category", "account": "c.name"}
-PRODUCTS_SQL = "select p.sku, p.name, p.category, p.active, p.stock_qty, p.min_stock, p.cost, u.name as unit from products p join units_of_measure u on u.code = p.unit_code"
-OFFERS_SQL = f"select discount_pct, min_completed_orders, (starts_at at time zone '{store.MANILA_TZ}')::date as s, (ends_at at time zone '{store.MANILA_TZ}')::date as e from offers where sku = %s and active order by id"
+PRODUCTS_SQL = "select p.sku, p.name, p.category, p.active, p.stock_qty, p.min_stock, p.cost, p.aliases, u.name as unit from products p join units_of_measure u on u.code = p.unit_code"
+OFFERS_SQL = f"select discount_pct, min_completed_orders, (starts_at at time zone '{store.MANILA_TZ}')::date as s, ((ends_at - interval '1 microsecond') at time zone '{store.MANILA_TZ}')::date as e from offers where sku = %s and active and starts_at <= %s and ends_at > %s order by id"
+ON_THE_WAY_SQL = "select coalesce(sum(coalesce(sol.approved_packs, 0) * sol.pack_size), 0) as qty from supplier_order_lines sol join supplier_orders so on so.id = sol.supplier_order_id where so.status = 'sent' and sol.sku = %s"
 
 
 class Ask(BaseModel):
@@ -47,13 +50,6 @@ class Ask(BaseModel):
     rank_by: Literal["stock", "price", "cost", "margin", "units_sold", "sales"] | None = None
     order: Literal["highest", "lowest"] | None = None
     limit: int | None = None
-
-
-@dataclass(frozen=True)
-class LookupAnswer:
-    text: str
-    links: list[str]
-    follow_ups: list[str]
 
 
 @dataclass(frozen=True)
@@ -150,7 +146,7 @@ def _span(period: str | None, start: str | None, end: str | None, as_of: date) -
     if first > as_of:
         return "Those days have not happened yet. Which days do you mean?"
     cut = f" (stopping at today, {_date(as_of)}, because later days have not happened yet)" if last > as_of else ""
-    return _Span(first, min(last, as_of), min(last, as_of), _phrase(first, min(last, as_of)) + cut, False)
+    return _Span(first, min(last, as_of), last, _phrase(first, min(last, as_of)) + cut, False)
 
 
 def resolve_period(period: str | None, start: str | None, end: str | None, as_of: date) -> tuple[date | None, date | None, str]:
@@ -159,25 +155,24 @@ def resolve_period(period: str | None, start: str | None, end: str | None, as_of
 
 
 def _find(text: str | None, entries: list[dict], noun: str, plural: str, source: str) -> tuple[dict | None, str | None]:
-    clean = (text or "").strip()
-    if not clean:
+    wanted = NORMALISE(text)
+    if not wanted:
         return None, f"Which {noun} do you mean?"
-    low = clean.casefold()
-    for test in (lambda t: t == clean, lambda t: t.casefold() == low, lambda t: len(low) >= MIN_PARTIAL_CHARS and low in t.casefold()):
-        hits = [e for e in entries if any(test(t) for t in e["terms"])]
+    for test in (lambda t: t == wanted, lambda t: len(wanted) >= MIN_PARTIAL_CHARS and wanted in t):
+        hits = [e for e in entries if any(test(NORMALISE(t)) for t in e["terms"])]
         if len(hits) == 1:
             return hits[0], None
         if hits:
             shown = hits[:MAX_MATCHES_NAMED]
             same = len({h["label"] for h in shown}) < len(shown)
             more = f", and {len(hits) - MAX_MATCHES_NAMED} more" if len(hits) > MAX_MATCHES_NAMED else ""
-            return None, f"Several {plural} match {_quote(clean)}. Which one do you mean: {', '.join(f'{h['label']} ({h['sku']})' if same else h['label'] for h in shown)}{more}?"
-    return None, f"{_quote(clean)} is not in {source}."
+            return None, f"Several {plural} match {_quote(text)}. Which one do you mean: {', '.join(f'{h['label']} ({h['sku']})' if same else h['label'] for h in shown)}{more}?"
+    return None, f"{_quote(text)} is not in {source}."
 
 
 def find_product(db: Database, text: str | None) -> tuple[dict | None, str | None]:
     rows = snapshot._query(db, f"{PRODUCTS_SQL} order by p.sku")
-    return _find(text, [{**r, "id": r["sku"], "label": snapshot._clean(r["name"]), "terms": [r["sku"], r["name"]]} for r in rows], "product", "products", "our product list")
+    return _find(text, [{**r, "id": r["sku"], "label": snapshot._clean(r["name"]), "terms": [r["sku"], r["name"], *r["aliases"]]} for r in rows], "product", "products", "our product list")
 
 
 def find_account(db: Database, text: str | None) -> tuple[dict | None, str | None]:
@@ -187,7 +182,7 @@ def find_account(db: Database, text: str | None) -> tuple[dict | None, str | Non
 
 def _find_category(db: Database, text: str | None) -> tuple[dict | None, str | None]:
     names = [r["category"] for r in snapshot._query(db, "select distinct category from products order by 1")]
-    return _find(text, [{"id": n, "label": f"the {n.replace('_', ' ')} category", "terms": [n, n.replace("_", " ")]} for n in names], "category", "categories", "our product categories")
+    return _find(text, [{"id": n, "label": f"the {n.replace('_', ' ')} category", "terms": [n]} for n in names], "category", "categories", "our product categories")
 
 
 def _product_answer(db: Database, ask: Ask, as_of: date) -> LookupAnswer:
@@ -201,7 +196,7 @@ def _product_answer(db: Database, ask: Ask, as_of: date) -> LookupAnswer:
         if account is None:
             return _reply(problem)
         tiers, price_label = [t for t in tiers if t["id"] == account["tier_id"]], f"Price for {account['label']}"
-    sku, name, unit, cost = product["sku"], product["label"], product["unit"], product["cost"]
+    sku, name, unit, cost, now = product["sku"], product["label"], product["unit"], product["cost"], _moment(as_of)
     priced = [t for t in tiers if (t["id"], sku) in prices]
     pairs = [("Status", f"{name} is inactive")] if not product["active"] else []
     for detail in dict.fromkeys(ask.details) or ("stock", "price", "sales"):
@@ -209,21 +204,20 @@ def _product_answer(db: Database, ask: Ask, as_of: date) -> LookupAnswer:
             pairs.append(("Stock", f"{_qty(product['stock_qty'])} in stock, minimum {_qty(product['min_stock'])} ({unit})"))
         elif detail == "price":
             pairs.append((price_label, ", ".join(f"{t['name']} {_money(prices[t['id'], sku], PRICE_CURRENCY) if t in priced else 'not recorded'}" for t in tiers)))
-            for offer in snapshot._query(db, OFFERS_SQL, sku):
-                if offer["s"] <= as_of <= offer["e"]:
-                    deal = ", ".join(f"{t['name']} {_money(discounted_price(prices[t['id'], sku], offer['discount_pct']), PRICE_CURRENCY)}" for t in priced)
-                    need = f", for Accounts with at least {offer['min_completed_orders']} completed orders" if offer["min_completed_orders"] else ""
-                    pairs.append(("Offer", f"{_qty(offer['discount_pct'])}% off, {_range(offer['s'], offer['e'])}{need}: {deal}"))
+            for offer in snapshot._query(db, OFFERS_SQL, sku, now, now):
+                deal = [f"{t['name']} {_money(d, PRICE_CURRENCY)}" for t in priced if cost is not None and (d := discounted_price(prices[t['id'], sku], offer['discount_pct'])) >= price_floor(cost)]
+                need = f", for Accounts with at least {offer['min_completed_orders']} completed orders" if offer["min_completed_orders"] else ""
+                if deal:
+                    pairs.append(("Offer", f"{_qty(offer['discount_pct'])}% off, {_range(offer['s'], offer['e'])}{need}: {', '.join(deal)}"))
         elif detail == "cost_and_margin":
             pairs.append(("Cost", "not recorded, so the margin is not known" if cost is None else _money(cost, PRICE_CURRENCY)))
             if cost is not None:
-                pairs.append(("Margin", ", ".join(f"{t['name']} {_percent(prices[t['id'], sku] - cost, prices[t['id'], sku])}%" for t in priced)))
+                pairs.append(("Margin", ", ".join(f"{t['name']} " + (f"{_percent(p - cost, p)}%" if p > 0 else "not known") for t in priced for p in [prices[t["id"], sku]])))
         elif detail == "sales":
-            short, long = (snapshot._sold_by_window(db, as_of, days).get(sku, 0) for days in (snapshot.SHORT_WINDOW_DAYS, snapshot.LONG_WINDOW_DAYS))
-            pairs.append(("Units sold", f"{_qty(short)} in the last 30 days, {_qty(long)} in the last 90 days ({unit})"))
+            pairs.append(("Units sold", ", ".join(f"{_units_sold(db, sku, as_of, days, unit)} in the last {days} days" for days in (snapshot.SHORT_WINDOW_DAYS, snapshot.LONG_WINDOW_DAYS))))
         elif detail == "on_the_way":
-            way = next((p.on_the_way_qty for p in store.load_products(db, as_of) if p.sku == sku), None)
-            pairs.append(("On the way", "not recorded" if way is None else f"{_qty(way)} ({unit})" if way else "nothing ordered from suppliers"))
+            way = snapshot._query(db, ON_THE_WAY_SQL, sku)[0]["qty"]
+            pairs.append(("On the way", f"{_qty(way)} ({unit})" if way else "nothing ordered from suppliers"))
         elif detail == "facts":
             facts = {r["fact"]: r["value"] for r in snapshot._query(db, "select fact, value from product_facts where sku = %s", sku)}
             pairs += [(label, "not known" if facts.get(fact, "unknown") == "unknown" else facts[fact]) for fact, label in FACT_LABELS.items()]
@@ -231,6 +225,11 @@ def _product_answer(db: Database, ask: Ask, as_of: date) -> LookupAnswer:
     if len(pairs) == 1:
         return _reply(f"{pairs[0][0]} for {name}: {pairs[0][1]}.", links=["/inventory"], follow_ups=follow)
     return _reply(f"Here is what we have for {name}.", [f"{k}: {v}" for k, v in pairs], ["/inventory"], follow)
+
+
+def _units_sold(db: Database, sku: str, as_of: date, days: int, unit: str) -> str:
+    sold = _figures(db, {"sku": sku}, _span(f"last_{days}_days", None, None, as_of), "units", "product")
+    return " and ".join(f"{_qty(q)} ({u})" for (_, u), (_, q) in sorted(sold.items(), key=lambda item: item[0][1])) or f"0 ({unit})"
 
 
 def _account_answer(db: Database, ask: Ask, as_of: date) -> LookupAnswer:
@@ -299,7 +298,7 @@ def _change(later: Decimal, earlier: Decimal, measure: str, tag: str | None) -> 
 
 
 def _sales_spans(ask: Ask, as_of: date) -> list[_Span] | str:
-    spans = [_span(p, ask.start, ask.end, as_of) for p in (ask.period, ask.compare_to) if p is not None] or [_span(None, ask.start, ask.end, as_of)]
+    spans = [_span(p, ask.start, ask.end, as_of) for p in (ask.period, ask.compare_to)[:1 + bool(ask.compare_to)]]
     problem = next((s for s in spans if isinstance(s, str)), None)
     if problem:
         return problem
@@ -340,7 +339,8 @@ def _sales_answer(db: Database, ask: Ask, as_of: date) -> LookupAnswer:
     notes = [f"Note: the total for {_range(s.start, s.end)} may be partial, because {why}." for s in spans if (why := snapshot._partial_reason(snapshot._Period("", "", s.start, s.end, s.whole_year), records))]
     ranking = group in GROUP_NOUNS
     cap = max(1, min(MAX_LIMIT, ask.limit if ask.limit is not None else DEFAULT_RANK_LIMIT if ranking else DEFAULT_DATE_LIMIT))
-    keys = sorted({k for r in results for k in r}, key=lambda k: ("" if measure == "units" else str(k[1]), (1 if lowest else -1) * results[0].get(k, ("", 0))[1], k[0]) if ranking else (k[0], str(k[1])))
+    keys = sorted({k for r in results for k in r}, key=lambda k: ("" if measure == "units" else (k[1] != PRICE_CURRENCY, str(k[1])), (1 if lowest else -1) * results[0].get(k, ("", 0))[1], k[0]) if ranking else (k[0], str(k[1])))
+    split = ranking and measure in ("sales", "average_order") and len({k[1] for k in keys}) > 1
     show = lambda i, k: _value(measure, results[i][k][1] if k in results[i] else Decimal(0), k[1])
     ctx = (["/reports"], ["Which products sold the most this month?", "Compare this month with last month"])
     first, other = spans[0].words, spans[-1].words
@@ -360,10 +360,11 @@ def _sales_answer(db: Database, ask: Ask, as_of: date) -> LookupAnswer:
         if mixed:
             head = f"{first}, these products are sold in different units, so I list them one by one instead of adding them{suffix}."
         elif ranking:
-            head = f"{first}, these are the {word} {GROUP_NOUNS[group]} by {MEASURES[measure][0]}{suffix}."
+            head = f"{first}, these are the {word} {GROUP_NOUNS[group]} by {MEASURES[measure][0]}{', ranked within each currency' if split else ''}{suffix}."
         else:
             head = f"{first}, here are the {MEASURES[measure][0]} by {group}{suffix}."
-    bullets = [*rows[:cap], *([f"And {len(rows) - cap} more."] if len(rows) > cap else []), *notes]
+    groups = [[row for k, row in zip(keys, rows) if not split or k[1] == tag] for tag in (dict.fromkeys(k[1] for k in keys) if split else [None])]
+    bullets = [line for group in groups for line in [*group[:cap], *([f"And {len(group) - cap} more."] if len(group) > cap else [])]] + notes
     return _reply(head, bullets, *ctx, cap=len(bullets))
 
 
@@ -373,22 +374,24 @@ def _ranking_answer(db: Database, ask: Ask, as_of: date) -> LookupAnswer:
     if ask.rank_by == "sales":
         return _sales_answer(db, Ask(about="sales", group_by="product", period="this_month", limit=ask.limit, order=ask.order), as_of)
     tiers, prices = snapshot._query(db, "select id, name from tiers order by id"), store.load_tier_prices(db)
-    sold = snapshot._sold_by_window(db, as_of, snapshot.SHORT_WINDOW_DAYS)
+    sold = _figures(db, {}, _span("last_30_days", None, None, as_of), "units", "product")
     rows = snapshot._query(db, f"{PRODUCTS_SQL} where p.active order by p.sku")
     scored = []
     for r in rows:
         price = prices.get((tiers[0]["id"], r["sku"]))
-        value = {"stock": r["stock_qty"], "price": price, "cost": r["cost"], "units_sold": sold.get(r["sku"], 0), "margin": None if price is None or r["cost"] is None else (price - r["cost"]) / price}[ask.rank_by]
-        if value is not None:
-            scored.append((Decimal(value), r))
-    scored.sort(key=lambda item: ((item[0] if ask.order == "lowest" else -item[0]), item[1]["name"], item[1]["sku"]))
-    show = {"stock": lambda v, r: f"{_qty(v)} ({r['unit']})", "units_sold": lambda v, r: f"{_qty(v)} ({r['unit']})", "margin": lambda v, r: f"{_percent(v, Decimal(1))}%"}.get(ask.rank_by, lambda v, r: _money(v, PRICE_CURRENCY))
+        if ask.rank_by == "units_sold":
+            options = [(q, u) for (k, u), (_, q) in sold.items() if k == r["sku"]] or [(0, r["unit"])]
+        else:
+            options = [({"stock": r["stock_qty"], "price": price, "cost": r["cost"], "margin": (price - r["cost"]) / price if price and price > 0 and r["cost"] is not None else None}[ask.rank_by], r["unit"])]
+        scored += [(Decimal(v), r, u) for v, u in options if v is not None]
+    scored.sort(key=lambda item: ((item[0] if ask.order == "lowest" else -item[0]), item[1]["name"], item[1]["sku"], item[2]))
+    show = {"stock": lambda v, u: f"{_qty(v)} ({u})", "units_sold": lambda v, u: f"{_qty(v)} ({u})", "margin": lambda v, u: f"{_percent(v, Decimal(1))}%"}.get(ask.rank_by, lambda v, u: _money(v, PRICE_CURRENCY))
     limit = max(1, min(MAX_LIMIT, ask.limit if ask.limit is not None else DEFAULT_RANK_LIMIT))
-    bullets = [f"{snapshot._clean(r['name'])}: {show(v, r)}" for v, r in scored[:limit]]
-    if len(scored) < len(rows):
-        bullets.append(f"{_plural(len(rows) - len(scored), 'product')} left out because no {ask.rank_by.split('_')[0]} is recorded.")
+    bullets = [f"{snapshot._clean(r['name'])}: {show(v, u)}" for v, r, u in scored[:limit]]
+    if (left := len(rows) - len({r["sku"] for _, r, _ in scored})):
+        bullets.append(f"{_plural(left, 'product')} left out because no {ask.rank_by.split('_')[0]} is recorded.")
     tier = f", using the {tiers[0]['name']} tier price" if ask.rank_by in ("price", "margin") else ""
-    head = f"These are the {_plural(min(limit, len(scored)), 'product')} with the {'lowest' if ask.order == 'lowest' else 'highest'} {RANK_NAMES[ask.rank_by]}{tier}."
+    head = f"These are the {_plural(len({r['sku'] for _, r, _ in scored[:limit]}), 'product')} with the {'lowest' if ask.order == 'lowest' else 'highest'} {RANK_NAMES[ask.rank_by]}{tier}."
     return _reply(head, bullets, ["/inventory"], ["Which products sold the most this month?", "What is low on stock?"], cap=limit + 1)
 
 
