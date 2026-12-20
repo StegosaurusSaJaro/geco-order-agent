@@ -4,6 +4,7 @@ from zoneinfo import ZoneInfo
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 from geco_bot import offers
+from geco_bot.orders import money
 from geco_bot.config import Settings
 
 STOP_CALLBACK = "followup:stop"
@@ -46,6 +47,21 @@ def _format_discount_pct(discount_pct: Decimal) -> str:
     return f"{pct.normalize():f}%"
 
 
+def offer_end_date(ends_at, tz_name: str = Settings.business_timezone) -> str:
+    return ends_at.astimezone(ZoneInfo(tz_name)).strftime("%Y-%m-%d")
+
+
+def offer_mention_line(mentions: list[dict], tz_name: str = Settings.business_timezone) -> str:
+    if not mentions:
+        return ""
+    parts = [
+        f"{m['name']} ({m['unit_name']}), {_format_discount_pct(m['discount_pct'])} off at"
+        f" {money(m['unit_price'])} until {offer_end_date(m['ends_at'], tz_name)}"
+        for m in mentions
+    ]
+    return "Also on offer for you: " + "; ".join(parts) + "."
+
+
 def offer_text(offer_ctx: dict, tz_name: str = Settings.business_timezone) -> str | None:
     offer = offer_ctx["offer"]
     product = offer_ctx["product"]
@@ -61,7 +77,7 @@ def offer_text(offer_ctx: dict, tz_name: str = Settings.business_timezone) -> st
     if best.offer is None:
         return None
     discount_str = _format_discount_pct(best.offer.discount_pct)
-    ends_date = offer["ends_at"].astimezone(ZoneInfo(tz_name)).strftime("%Y-%m-%d")
+    ends_date = offer_end_date(offer["ends_at"], tz_name)
     return (
         f"Special offer on {product['name']} ({product['unit_name']}): "
         f"{discount_str} off — ${best.unit_price:.2f} per {product['unit_name']} until {ends_date}."
