@@ -765,7 +765,7 @@ class OrderBot:
             source=source,
             draft=draft,
             message_id=inbound_id,
-            question_text=caption or (NO_MESSAGE_QUESTION if reading.intent == "question" else ""),
+            question_text=caption or (NO_MESSAGE_QUESTION if reading and reading.intent == "question" else ""),
         )
         self._record_reply(conversation_id, inbound_id, reply)
         return reply
