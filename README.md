@@ -217,6 +217,7 @@ One process runs four things side by side, so slow work for Staff does not delay
 | Files | Gemini for photos and PDFs, `openpyxl` and `xlrd` for spreadsheets, `fpdf2` for receipts |
 | Dashboard | Next.js (TypeScript), Tailwind CSS, Recharts, `exceljs`, Supabase Auth and Realtime |
 | Public website | Static HTML, CSS and JS in `dashboard/public/site/`, shown at `/` to signed-out visitors |
+| Hosting | Bot on one Google Cloud `e2-micro` (Debian 12, run by systemd), dashboard and public site on Vercel, data in Supabase |
 
 ---
 
@@ -504,7 +505,7 @@ npm start
 
 Open `http://localhost:3000`. Signed out, `/` shows the public landing page, and **Staff sign in** opens the Order Desk.
 
-To host it on Vercel, set the project root to `dashboard` and add the same three variables. The bot runs separately, since it uses long polling.
+To host it on Vercel, set the project root to `dashboard` and add the same three variables. The bot runs separately, since it uses long polling. The live bot runs on a small Google Cloud machine; [docs/setup.md](docs/setup.md#run-the-bot-on-a-server) has the steps.
 
 ---
 
@@ -529,6 +530,7 @@ Two scripts in [`bot/tests/eval/`](bot/tests/eval) score the live model: `learni
 - **One Telegram user per Account.** Two people from the same café cannot both order yet.
 - **All Staff have the same rights.** There are no roles.
 - **AI cost is not recorded.** Calls per message are limited by design, but token use is not logged.
+- **No alert when the bot stops.** Its service restarts it after a crash, but nobody is told if the machine goes down. The AI key is on Google's free plan: 500 calls a day and 15 a minute per model.
 - **Next:** delivery updates, letting Staff choose which follow-up to send, and answering waiting questions when a matching answer is confirmed.
 
 ---
