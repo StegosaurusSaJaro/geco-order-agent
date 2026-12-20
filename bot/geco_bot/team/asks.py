@@ -21,6 +21,8 @@ MAX_QUESTION_CHARS = 200
 READ_LIMITS = {"question": MAX_QUESTION_CHARS, "event_names": MAX_EVENT_NAMES, "change_requests": changes.MAX_CARDS_PER_REPLY}
 MIN_CLOSE_CHARS = 4
 MIN_WORD_CHARS = 3
+MIN_ACCOUNT_WORD_CHARS = 4
+MAX_TALK_CHARS = 200
 CLOSE_RATIO = 0.8
 SKIP_WORDS = frozenset({"the", "and", "of", "for", "with", "co", "ltd", "inc", "pack", "large", "small"})
 NUMBER_WORDS = frozenset(
@@ -33,7 +35,7 @@ NO_ANSWER_KEYS = ("cannot_help",)
 LOOKUP_WORDS = {"product": "that product", "account": "that Account", "sales": "those sales figures", "product_ranking": "that product ranking"}
 KEEP_EMPTY = {"product": ("sku", "category"), "account": ("account",), "category": ("category",)}
 GROUPS = {"sku": "product", "account": "account", "category": "category"}
-BUSINESS_STEMS = ("stock", "order", "sale", "price", "cost", "deliver", "offer", "supplier", "customer", "buyer", "account", "product", "payment", "paid", "invoice", "open", "close", "busy")
+BUSINESS_STEMS = ("stock", "order", "sale", "price", "cost", "deliver", "offer", "supplier", "customer", "buyer", "account", "product", "payment", "paid", "invoice", "open", "close", "busy", "busier", "busiest")
 UNCLEAR_PART = "I could not tell what to look up for another part of your question. Please ask it again on its own."
 CUT_OFF = "I answered the first three parts. Please ask the rest again."
 NOUNS = {"sku": "product", "account": "Account", "category": "category"}
@@ -65,6 +67,7 @@ NAMES_SQL = (
 )
 QUOTED = re.compile(r'"[^"]*"')
 FIGURE = re.compile(r"\d[\d,.]*")
+WORD = re.compile(r"\w+")
 
 
 class ChatRead(BaseModel):
@@ -196,6 +199,23 @@ def _carried(out: list[lookups.Ask | str], field: str, items: list[tuple[str, st
     return {key for ask in out if isinstance(ask, lookups.Ask) and (key := _resolve(items, getattr(ask, field)))}
 
 
+def _capitalised_account(text: str, items: list[tuple[str, str, list[str]]], product_words: set[str]) -> list[str]:
+    owners: dict[str, set[str]] = {}
+    for key, _, terms in items:
+        for term in terms:
+            for word in _words(term):
+                owners.setdefault(word, set()).add(key)
+    found: list[str] = []
+    for match in WORD.finditer(text):
+        word, before = match.group(), text[: match.start()].rstrip()
+        if not before or before[-1] in ".!?" or not word[0].isupper() or word.isupper() or len(word) < MIN_ACCOUNT_WORD_CHARS:
+            continue
+        keys = set() if lookups.NORMALISE(word) in product_words else owners.get(lookups.NORMALISE(word), set())
+        if len(keys) == 1 and not keys & set(found):
+            found.append(next(iter(keys)))
+    return found
+
+
 def _complete(asked: list[lookups.Ask], text: str, recent: str, names: Names) -> list[lookups.Ask | str]:
     out: list[lookups.Ask | str] = list(asked)
     for field, kinds in ASK_FIELDS:
@@ -215,22 +235,28 @@ def _complete(asked: list[lookups.Ask], text: str, recent: str, names: Names) ->
                 continue
             else:
                 out[index] = f"Which {NOUNS[field]} do you mean?"
+        if field == "account" and not here:
+            products = _items(names, "sku")
+            product_words = {w for key, _, terms in products if key in _named(text, products) for term in terms for w in _words(term)}
+            here = _capitalised_account(text, items, product_words)
         carried = _carried(out, field, items)
+        left = [k for k in here if k not in carried]
         empty = [i for i, ask in enumerate(out) if isinstance(ask, lookups.Ask) and ask.about in kinds and not (getattr(ask, field) or "").strip()]
-        if not here or carried & set(here):
+        if not left:
             continue
-        if len(here) == 1:
+        if len(left) == 1:
             for index in empty:
                 if field not in KEEP_EMPTY.get(out[index].group_by, ()):
-                    out[index] = out[index].model_copy(update={field: here[0]})
-        elif len(here) > MAX_SPLIT:
+                    out[index] = out[index].model_copy(update={field: left[0]})
+        elif len(left) > MAX_SPLIT:
             for index in empty:
-                out[index] = f"Which {NOUNS[field]} do you mean: {', '.join(labels[k] for k in here[:MAX_CHOICES])}?"
+                out[index] = f"Which {NOUNS[field]} do you mean: {', '.join(labels[k] for k in left[:MAX_CHOICES])}?"
         else:
             for index in reversed(empty):
                 ask = out[index]
                 group = "total" if ask.group_by == GROUPS[field] else ask.group_by
-                out[index : index + 1] = [ask.model_copy(update={field: key, "group_by": group}) for key in here]
+                out[index : index + 1] = [ask.model_copy(update={field: key, "group_by": group}) for key in left]
+        out = [ask for i, ask in enumerate(out) if not isinstance(ask, lookups.Ask) or ask not in out[:i]]
     return out
 
 
@@ -282,7 +308,7 @@ def _plain(words: str, names: Names | None, *, business: bool) -> bool:
 
 def talk_reply(read: ChatRead, names: Names) -> tuple[str, dict]:
     words = agents.sanitize_prompt_name(read.talk) if read.talk else ""
-    return (words if _plain(words, names, business=True) else TALK_FALLBACK), {**answers.empty_advice_view(), "key": "talk", "links": [], "follow_ups": []}
+    return (words if len(words) <= MAX_TALK_CHARS and _plain(words, names, business=True) else TALK_FALLBACK), {**answers.empty_advice_view(), "key": "talk", "links": [], "follow_ups": []}
 
 
 def question_reply(read: ChatRead, names: Names | None = None) -> tuple[str, dict]:

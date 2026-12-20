@@ -236,7 +236,7 @@ OAT, SOY, ARABICA, THIRD_WAVE, KAPE, HARBORFRONT = "DRY-OAT-1L", "DRY-SOY-1L", "
 ORDINARY_SENTENCES = [
     "how is coffee selling", "what sold this morning", "sales by group of products", "how many cafe accounts ordered", "what is the grand total",
     "range of sales this week", "how are medium orders", "water sales", "bag sales", "extra sales", "sales of the third week", "sales of fresh items",
-    "clear sales", "bread sales", "tea sales", "sales from Manila", "what is the price of oat milk this morning",
+    "clear sales", "bread sales", "tea sales", "sales from manila", "what is the price of oat milk this morning",
 ]
 
 
@@ -382,7 +382,7 @@ def test_a_question_with_a_figure_or_a_name_is_replaced(question):
     assert view["key"] == "ask_what_meant"
 
 
-@pytest.mark.parametrize("words", ["Stock looks healthy today.", "Yes, we are open on Sundays.", "Your last order arrived.", "Prices are free.", "Deliveries are fast.", "We are busy."])
+@pytest.mark.parametrize("words", ["Stock looks healthy today.", "Yes, we are open on Sundays.", "Your last order arrived.", "Prices are free.", "Deliveries are fast.", "We are busy.", "We are busier on Fridays.", "It is the busiest week."])
 def test_talk_with_a_business_word_is_replaced(words):
     reply, _ = asks.talk_reply(ChatRead(answer="talk", talk=words), REAL)
 
@@ -456,3 +456,67 @@ def test_cost_without_a_tier_price_prints_no_empty_margin_line(db):
 
     assert "5.00 USD" in text
     assert "Margin" not in text
+
+
+C1_SENTENCES = [
+    "how is coffee selling", "what sold this morning", "sales by group of products", "how many cafe accounts ordered", "what is the grand total",
+    "range of sales this week", "how are medium orders", "water sales", "bag sales", "extra sales", "sales of the third week", "sales of fresh items",
+    "what is the single origin trend", "clear sales", "bread sales",
+]
+
+
+def _unique_account_words():
+    accounts = REAL.accounts
+    pairs = []
+    for account in accounts:
+        for word in lookups.NORMALISE(account).split():
+            owners = [a for a in accounts if word in lookups.NORMALISE(a).split()]
+            if len(word) >= asks.MIN_ACCOUNT_WORD_CHARS and owners == [account]:
+                pairs.append((account, word))
+    return pairs
+
+
+def test_two_empty_asks_with_two_named_items_give_one_ask_each():
+    two = _complete([_sales(), _sales()], "did oat milk and soy milk sell better this month")
+    one_empty = _complete([_sales(sku=OAT), _sales()], "did oat milk and soy milk sell better this month")
+
+    assert _fields(two) == [(OAT, None, None, "total"), (SOY, None, None, "total")]
+    assert _fields(one_empty) == [(OAT, None, None, "total"), (SOY, None, None, "total")]
+
+
+def test_nothing_is_added_when_every_named_item_is_carried():
+    out = _complete([_sales(sku=OAT), _sales(sku=SOY)], "did oat milk and soy milk sell better this month")
+
+    assert _fields(out) == [(OAT, None, None, "total"), (SOY, None, None, "total")]
+
+
+@pytest.mark.parametrize("account,word", _unique_account_words())
+def test_a_capitalised_word_of_one_account_name_fills_an_empty_account(account, word):
+    (ask,) = _complete([_sales()], f"did {word.capitalize()} order anything this week?")
+
+    assert ask.account == account
+
+
+@pytest.mark.parametrize("text", C1_SENTENCES + ["what sold this morning", "the grand total", "Morning sales", "did HARBORFRONT order this week?", "Hello. Harborfront ordered?"])
+def test_ordinary_or_misplaced_capitals_fill_no_account(text):
+    (ask,) = _complete([_sales()], text)
+
+    assert ask.account is None
+
+
+def test_a_capitalised_account_word_never_replaces_the_ai_choice():
+    (out,) = _complete([_sales(account=HARBORFRONT)], "did Crestview order anything this week?")
+
+    assert out == "Which Account do you mean?"
+
+
+def test_a_long_talk_reply_is_replaced():
+    reply, _ = asks.talk_reply(ChatRead(answer="talk", talk="Wonderful. " * 30), REAL)
+
+    assert reply == asks.TALK_FALLBACK
+
+
+def test_a_word_of_a_named_product_does_not_name_an_account():
+    (ask,) = _complete([_sales()], "how are sales of House Espresso Arabica Beans doing this month")
+
+    assert (ask.sku, ask.account) == ("COF-ARB-1K", None)
