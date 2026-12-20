@@ -2,7 +2,7 @@
 
 <img src=".github/assets/landing-page.jpg" alt="Iloilo Superb Mart landing page: Wholesale ordering on Telegram, with a Start on Telegram button" width="100%">
 
-# GECO Order Agent
+# Iloilo Superb Mart Order Agent
 
 **Wholesale ordering on Telegram. The AI reads the message, code prices the order, and people approve what matters.**
 
@@ -23,7 +23,7 @@
 
 Food and beverage wholesalers take orders all day through chat messages, spreadsheets and PDF purchase orders. Typing each one in by hand is slow, misses orders sent after hours, and causes unit and price mistakes.
 
-**GECO Order Agent** takes those orders on Telegram. A Buyer writes the way they normally would. The bot turns the message into a priced draft in that Account's own prices, and the Buyer taps **Confirm**. Staff work from a web dashboard and step in only for the cases that need a person.
+**Iloilo Superb Mart Order Agent** takes those orders on Telegram. A Buyer writes the way they normally would. The bot turns the message into a priced draft in that Account's own prices, and the Buyer taps **Confirm**. Staff work from a web dashboard and step in only for the cases that need a person.
 
 | Sprint | What it added |
 |---|---|

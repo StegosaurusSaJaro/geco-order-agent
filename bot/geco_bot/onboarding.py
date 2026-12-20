@@ -2,14 +2,14 @@ import re
 from dataclasses import dataclass
 
 WELCOME = (
-    "Welcome to GECO! You're not registered yet, so let's set up your account. "
+    "Welcome to Iloilo Superb Mart! You're not registered yet, so let's set up your account. "
     "It takes four quick questions. What is your business name?"
 )
 
 QUESTIONS = {
     "business_name": "What is your business name?",
     "contact_name": "Thanks. What is your name? (the person who will place orders)",
-    "phone": "What phone number can GECO reach you on? Tap the button below, or type it.",
+    "phone": "What phone number can Iloilo Superb Mart reach you on? Tap the button below, or type it.",
     "address": "Where should orders be delivered? (street, building, city)",
 }
 
@@ -19,15 +19,15 @@ INVALID_PHONE = "Please tap Share my number below, or type a valid phone number.
 INVALID_PHONE_OTHER_CONTACT = "Please share your own phone number, or type it."
 INVALID_ADDRESS = "Please type a delivery address between 5 and 300 characters."
 SUBMITTED_REPLY = (
-    "Thanks! GECO will review your details and message you here once your account is approved."
+    "Thanks! Iloilo Superb Mart will review your details and message you here once your account is approved."
 )
 PENDING_REPLY = (
-    "Your details are with GECO for review. We'll message you here once you're approved."
+    "Your details are with Iloilo Superb Mart for review. We'll message you here once you're approved."
 )
 UNKNOWN_FILE_REPLY = "Please answer with a text message."
-GROUP_SIGNUP_REPLY = "Please message me directly to sign up with GECO."
+GROUP_SIGNUP_REPLY = "Please message me directly to sign up with Iloilo Superb Mart."
 REJECTED_NOTICE = (
-    "Sorry, we couldn't approve your GECO account. Please contact GECO for help. "
+    "Sorry, we couldn't approve your Iloilo Superb Mart account. Please contact Iloilo Superb Mart for help. "
     "You can message here again to sign up with different details."
 )
 

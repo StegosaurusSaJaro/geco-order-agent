@@ -57,7 +57,7 @@ export function buildCsv(rows: ExportRow[]): string {
 
 export async function buildXlsx(orderRows: OrderExportRow[], rows: ExportRow[]): Promise<Buffer> {
   const workbook = new ExcelJS.Workbook();
-  workbook.creator = 'GECO Order Dashboard';
+  workbook.creator = 'Iloilo Superb Mart Order Desk';
   workbook.created = new Date();
 
   const ordersSheet = workbook.addWorksheet('Orders');

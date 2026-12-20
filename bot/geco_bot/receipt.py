@@ -47,7 +47,7 @@ def build_receipt_pdf(order: dict, compress: bool = True) -> bytes:
     pdf.add_page()
 
     pdf.set_font("Helvetica", "B", 18)
-    pdf.cell(0, 10, "GECO Asia", new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(0, 10, "Iloilo Superb Mart", new_x="LMARGIN", new_y="NEXT")
     pdf.set_font("Helvetica", "", 13)
     pdf.cell(0, 8, "Order confirmation", new_x="LMARGIN", new_y="NEXT")
     pdf.ln(4)

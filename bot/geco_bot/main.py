@@ -36,7 +36,7 @@ from geco_bot.team import calc as team_calc, runner as team_runner, store as tea
 
 log = logging.getLogger(__name__)
 
-UNKNOWN_SENDER = "Sorry, this Telegram account is not registered with GECO. Please contact your account manager."
+UNKNOWN_SENDER = "Sorry, this Telegram account is not registered with Iloilo Superb Mart. Please contact your account manager."
 READ_FAILED = "Sorry, I couldn't read that, please try again"
 FILES_LATER = "Please type your order as a message for now"
 VOICE_MAX_SECONDS = 60
@@ -55,7 +55,7 @@ ALREADY_HANDLED = CONFIRM_REPLIES["handled"]
 RECEIPT_UNAVAILABLE = "Receipt is only available for confirmed orders."
 RESEND_FILE_REPLY = "Please send the file again"
 RESEND_ORDER_REPLY = "Please send your order again so I can build a fresh draft."
-REJECT_NOTICE_TEXT = "Sorry, we couldn't accept order {ref}. A member of the GECO team will contact you shortly."
+REJECT_NOTICE_TEXT = "Sorry, we couldn't accept order {ref}. A member of the Iloilo Superb Mart team will contact you shortly."
 OPEN_DRAFT_REMINDER = "You still have an open draft"
 CURRENT_DRAFT_HEADING = "Here is your draft:"
 NO_MESSAGE_QUESTION = "(Photo or file sent with no message)"
