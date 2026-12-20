@@ -370,6 +370,7 @@ export function KnowledgeView({
   const selectedConflicts = selectedEntry ? toEntries(conflictsByEntry.get(selectedEntry.id) ?? []) : [];
   const selectedRelated = selectedEntry ? toEntries(relatedByEntry.get(selectedEntry.id) ?? []) : [];
   const settleConfirmsSelected = selectedWaiting && selectedConflicts.length === 1;
+  const confirmBlockedByConflict = selectedWaiting && selectedConflicts.length > 0;
 
   const settleSelected = (other: KnowledgeEntryItem, mode: SettleMode) => {
     if (!selectedEntry) return;
@@ -693,15 +694,31 @@ export function KnowledgeView({
               <div className="flex flex-wrap gap-2 border-t border-border bg-sidebar/60 px-4 py-3.5">
                 {selectedWaiting ? (
                   <>
-                    <Button type="button" disabled={pending} onClick={() => confirmSelected(true)}>
+                    <Button
+                      type="button"
+                      disabled={pending || confirmBlockedByConflict}
+                      aria-describedby={confirmBlockedByConflict ? 'confirm-conflict-note' : undefined}
+                      onClick={() => confirmSelected(true)}
+                    >
                       {pending ? 'Working…' : 'Confirm and next'}
                     </Button>
-                    <Button type="button" variant="outline" disabled={pending} onClick={() => confirmSelected(false)}>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      disabled={pending || confirmBlockedByConflict}
+                      aria-describedby={confirmBlockedByConflict ? 'confirm-conflict-note' : undefined}
+                      onClick={() => confirmSelected(false)}
+                    >
                       Confirm
                     </Button>
                     <Button type="button" variant="outline" disabled={pending} onClick={undoSelected} className="ml-auto border-red-200 text-destructive hover:text-destructive">
                       Stop using
                     </Button>
+                    {confirmBlockedByConflict ? (
+                      <p id="confirm-conflict-note" className="w-full text-xs text-muted-foreground">
+                        Settle the conflict above first.
+                      </p>
+                    ) : null}
                   </>
                 ) : (
                   <Button type="button" variant="outline" disabled={pending} onClick={undoSelected} className="ml-auto border-red-200 text-destructive hover:text-destructive">
