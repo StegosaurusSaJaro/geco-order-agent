@@ -1,7 +1,10 @@
+from pathlib import Path
+import re
+
 import pytest
 
 from conftest import scalar
-from geco_bot.team import agents, asks, context, lookups, runner, store, topics
+from geco_bot.team import agents, answers, asks, changes, context, lookups, runner, store, topics
 from geco_bot.team.asks import ChatRead
 from geco_bot.team.lookups import Ask
 from test_team_sql import staff_call
@@ -69,7 +72,7 @@ def test_several_asks_answer_in_order_with_a_blank_line(db, monkeypatch):
     reply, view, _ = _handle(db, monkeypatch, read)
     expected = [topics.answer_topic(db, topic, AS_OF).text for topic in ("low_stock", "events", "offers")]
 
-    assert reply == "\n\n".join(expected)
+    assert reply == "\n\n".join([*expected, asks.CUT_OFF])
     assert len(view["follow_ups"]) <= 3
 
 
@@ -222,54 +225,202 @@ def test_schema_has_no_long_list_of_allowed_values():
     assert set(asks.TOPIC_HELP) == set(lookups.TOPIC_NAMES)
 
 
-def _complete(asks_in, text, recent=""):
-    return asks._complete(asks_in, text, recent, NAMES)
+SEED = (Path(__file__).resolve().parents[2] / "supabase" / "seed.sql").read_text(encoding="utf-8")
+REAL = asks.Names(
+    products=tuple({"sku": m[1], "name": m[2], "category": m[3], "aliases": re.findall(r"'([^']*)'", m[4])} for m in re.finditer(r"\('([A-Z0-9-]+)', '([^']+)', '(\w+)', '\w+', [\d.]+, ARRAY\[([^\]]*)\]\)", SEED)),
+    accounts=tuple(re.findall(r"\('1000000\d-[^']*', '([^']+)', '\w+', \d, ", SEED)) + ("Sunbeam Demo Cafe", "Bayview Demo Hotel"),
+    events=("Christmas",),
+    suppliers=("Dairy Direct Co",),
+)
+OAT, SOY, ARABICA, THIRD_WAVE, KAPE, HARBORFRONT = "DRY-OAT-1L", "DRY-SOY-1L", "COF-ARB-1K", "Third Wave Roastery", "Kapé Corner", "Harborfront Dining Co."
+ORDINARY_SENTENCES = [
+    "how is coffee selling", "what sold this morning", "sales by group of products", "how many cafe accounts ordered", "what is the grand total",
+    "range of sales this week", "how are medium orders", "water sales", "bag sales", "extra sales", "sales of the third week", "sales of fresh items",
+    "clear sales", "bread sales", "tea sales", "sales from Manila", "what is the price of oat milk this morning",
+]
 
 
-def test_one_named_product_is_filled_in():
-    (ask,) = _complete([Ask(about="sales", group_by="account")], "who buys the most oat milk?")
-
-    assert ask.sku == "DRY-OAT-1L"
+def _sales(**fields) -> Ask:
+    return Ask(**{"about": "sales", "measure": "sales", "group_by": "total", "period": "this_month", **fields})
 
 
-def test_one_named_account_and_category_are_filled_in():
-    (account,) = _complete([Ask(about="account")], "how is bistro doing?")
-    (sales,) = _complete([Ask(about="sales", group_by="product")], "best dairy this month?")
-
-    assert account.account == "Bistro Verde"
-    assert sales.category == "dairy"
+def _complete(asks_in, text, recent="", names=REAL):
+    return asks._complete(asks_in, text, recent, names)
 
 
-def test_several_named_ask_which_one():
-    (question,) = _complete([Ask(about="product", details=["stock"])], "stock of oat milk and cream?")
-
-    assert question == "Which product do you mean: Oat Milk, Whipping Cream?"
+def _fields(out):
+    return [o if isinstance(o, str) else (o.sku, o.account, o.category, o.group_by) for o in out]
 
 
-def test_nothing_named_leaves_the_ask_alone():
-    ask = Ask(about="sales", group_by="account")
+@pytest.mark.parametrize("text", ORDINARY_SENTENCES)
+def test_ordinary_words_name_nothing(text):
+    (ask,) = _complete([_sales()], text)
 
-    assert _complete([ask], "who buys the most?") == [ask]
+    assert (ask.account, ask.category) == (None, None)
+    assert ask.sku in (None, OAT if "oat milk" in text else None)
 
 
-def test_a_product_the_ai_made_up_is_treated_as_not_named():
-    (one,) = _complete([Ask(about="product", sku="COF-ARB-1K", details=["stock"])], "how much oat milk do we have?")
-    (none,) = _complete([Ask(about="product", sku="COF-ARB-1K", details=["stock"])], "how much do we have?")
+def test_a_two_word_run_unique_to_one_item_names_it():
+    (ask,) = _complete([_sales()], "what is the single origin trend")
 
-    assert one.sku == "DRY-OAT-1L"
-    assert none == "Which product do you mean?"
+    assert ask.sku == "COF-ETH-1K"
+
+
+def test_every_full_name_and_alias_names_its_item_or_nothing():
+    wrong = []
+    for field in ("sku", "account"):
+        items = asks._items(REAL, field)
+        for key, _, terms in items:
+            for term in terms:
+                named = asks._named(f"sales of {term}", items)
+                if named and named != [key]:
+                    wrong.append((term, named))
+
+    assert not wrong
+
+
+def test_one_named_item_fills_each_empty_field_unless_an_ask_carries_it():
+    (product,) = _complete([_sales()], "how much oat milk did we sell")
+    (account,) = _complete([Ask(about="account")], "how is Third Wave doing")
+    (category,) = _complete([_sales()], "sales of dairy")
+    carried = [Ask(about="topic", topic="low_stock"), _sales(sku=OAT), _sales()]
+
+    assert (product.sku, account.account, category.category) == (OAT, THIRD_WAVE, "dairy")
+    assert [getattr(a, "sku", None) for a in _complete(carried, "low stock and oat milk sales")] == [None, OAT, None]
+
+
+def test_a_ranking_is_never_filled_with_the_item_it_groups_by():
+    (by_product,) = _complete([_sales(group_by="product")], "what sells best besides oat milk")
+    (by_category,) = _complete([_sales(group_by="product")], "best dairy this month")
+    (by_account,) = _complete([_sales(group_by="account")], "who is the top account, Third Wave?")
+    (by_group,) = _complete([_sales(group_by="category")], "which dairy sells best")
+
+    assert (by_product.sku, by_category.category, by_account.account, by_group.category) == (None, None, None, None)
+
+
+def test_an_account_is_not_added_to_a_product_ask_unless_named():
+    (ask,) = _complete([Ask(about="product", sku=OAT, details=["price"])], "what is the price of oat milk this morning")
+
+    assert ask.account is None
+
+
+def test_several_named_become_one_ask_each_in_the_order_named():
+    split = _complete([_sales(group_by="product")], "did soy milk or oat milk sell better this month")
+    accounts = _complete([_sales(sku=OAT, group_by="account")], "who bought more oat milk, Third Wave or Kape Corner?")
+
+    assert _fields(split) == [(SOY, None, None, "total"), (OAT, None, None, "total")]
+    assert _fields(accounts) == [(OAT, THIRD_WAVE, None, "total"), (OAT, KAPE, None, "total")]
+
+
+def test_four_named_ask_which_one():
+    (question,) = _complete([_sales()], "compare oat milk, soy milk, decaf and matcha sales")
+
+    assert question.startswith("Which product do you mean: ")
+
+
+def test_the_ai_choice_stays_for_a_typo_or_a_nickname():
+    kept = [
+        _complete([_sales(sku=ARABICA)], "sales of arabika this month"),
+        _complete([_sales(account=KAPE)], "sales of kape this month"),
+        _complete([_sales(account=HARBORFRONT)], "sales for harbourfront"),
+        _complete([_sales(sku=SOY)], "how is the soya selling"),
+    ]
+
+    assert [(o.sku, o.account) for (o,) in kept] == [(ARABICA, None), (None, KAPE), (None, HARBORFRONT), (SOY, None)]
 
 
 def test_a_follow_up_keeps_the_subject_from_the_recent_messages():
-    ask = Ask(about="sales", sku="DRY-OAT-1L", period="last_month")
+    ask = _sales(sku=OAT, period="last_month")
 
     assert _complete([ask], "and last month?", "how much oat milk did we sell? You sold 5 cartons of Oat Milk") == [ask]
 
 
-def test_an_unlisted_word_is_not_a_name():
-    ask = Ask(about="sales", group_by="day")
+def test_a_plainly_named_other_item_replaces_the_ai_choice_even_when_it_was_in_the_recent_messages():
+    (ask,) = _complete([_sales(sku=OAT)], "what about arabica?", "sales of oat milk")
+    (named,) = _complete([_sales(sku=OAT)], "what about soy milk?", "sales of oat milk")
 
-    assert _complete([ask], "sales of large orders") == [ask]
+    assert (ask.sku, named.sku) == (ARABICA, SOY)
+
+
+def test_a_choice_nobody_named_is_asked_about():
+    (one,) = _complete([Ask(about="product", sku=ARABICA, details=["stock"])], "how much do we have?")
+
+    assert one == "Which product do you mean?"
+
+
+def test_a_value_not_in_our_lists_is_left_to_the_lookup():
+    ask = _sales(sku="???", account="!!!", category="zzz")
+
+    assert _complete([ask], "how much oat milk do we have?") == [ask]
+
+
+@pytest.mark.parametrize("question", ["Do you mean 5 or 6?", "Is it five or six?", "Do you mean Oat Milk or Soy Milk?", "Which Account, Third Wave?", ""])
+def test_a_question_with_a_figure_or_a_name_is_replaced(question):
+    reply, view = asks.question_reply(ChatRead(answer="ask_what_meant", question=question), REAL)
+
+    assert reply == answers.ask_what_meant()[0]
+    assert view["key"] == "ask_what_meant"
+
+
+@pytest.mark.parametrize("words", ["Stock looks healthy today.", "Yes, we are open on Sundays.", "Your last order arrived.", "Prices are free.", "Deliveries are fast.", "We are busy."])
+def test_talk_with_a_business_word_is_replaced(words):
+    reply, _ = asks.talk_reply(ChatRead(answer="talk", talk=words), REAL)
+
+    assert reply == asks.TALK_FALLBACK
+
+
+def test_an_answer_and_an_unclear_part_end_with_one_line(db, monkeypatch):
+    read = ChatRead(answer="records", asks=[Ask(about="topic", topic="low_stock"), Ask(about="account")])
+    reply, _, _ = _handle(db, monkeypatch, read)
+
+    assert reply.endswith(f"\n\n{asks.UNCLEAR_PART}")
+    assert asks.CUT_OFF not in reply
+
+
+def test_more_than_three_asks_end_with_the_cut_off_line_only(db, monkeypatch):
+    read = ChatRead(answer="records", asks=[Ask(about="topic", topic="low_stock"), Ask(about="account"), Ask(about="topic", topic="events"), Ask(about="topic", topic="offers")])
+    reply, _, _ = _handle(db, monkeypatch, read)
+
+    assert reply.endswith(f"\n\n{asks.CUT_OFF}")
+    assert asks.UNCLEAR_PART not in reply
+
+
+def test_a_split_into_four_asks_is_cut_to_three(db, monkeypatch):
+    read = ChatRead(answer="records", asks=[_sales(group_by="product"), Ask(about="topic", topic="low_stock"), Ask(about="topic", topic="events")])
+    reply, _, _ = _handle(db, monkeypatch, read, text="did oat milk or arabica beans sell better, and any low stock or events?")
+
+    assert reply.endswith(asks.CUT_OFF)
+
+
+def test_a_change_failing_after_the_read_is_not_run_again(db, monkeypatch):
+    calls = []
+
+    def fake(_agent, _model, _instruction, _prompt, schema):
+        calls.append(schema)
+        return context.ChatDecision(answer="cannot_help")
+
+    def boom(*_a, **_k):
+        raise RuntimeError("connection dropped")
+
+    _seed_prototype(db)
+    goal_id = _ask_goal(db, "set oat milk stock to 40")
+    monkeypatch.setattr(asks, "read_message", lambda *_a, **_k: ChatRead(answer="change"))
+    monkeypatch.setattr(changes, "answer_changes", boom)
+    monkeypatch.setattr(agents, "invoke_llm", fake)
+
+    with pytest.raises(RuntimeError, match="connection dropped"):
+        runner.handle_goal(db, goal_id, AS_OF)
+    assert calls == []
+
+
+def test_the_read_keeps_the_list_caps_and_cuts_a_longer_one():
+    read = ChatRead.model_validate({"answer": "change", "question": "q" * 300, "event_names": list("abcdefgh"), "change_requests": [{"kind": "stock", "sku": "A", "quantity": 1}] * 9, "asks": [{"about": "topic", "topic": "events"}] * 4})
+
+    assert (len(read.question), len(read.event_names), len(read.change_requests), len(read.asks)) == (200, 5, 3, 4)
+
+
+def test_the_unused_view_type_is_gone():
+    assert not hasattr(runner, "LookupReplyView")
 
 
 def test_accent_is_ignored_in_both_directions(db):

@@ -38,10 +38,6 @@ class ReplyView(TypedDict):
     key: NotRequired[str]
 
 
-class LookupReplyView(ReplyView):
-    follow_ups: list[str]
-
-
 def _default_as_of(as_of: date | None) -> date:
     return as_of if as_of is not None else datetime.now(calc.MANILA_TZ).date()
 
@@ -186,29 +182,30 @@ def _routed_reply(db: Database, goal: dict, as_of: date, loaded: QuestionContext
         return None
     try:
         read = asks.read_message(db, goal, as_of, loaded.briefing)
-        names, staff_text = loaded.briefing.names, goal.get("staff_text") or ""
-        recent = " ".join(f"{m.get('staff_text') or ''} {m.get('reply') or ''}" for m in loaded.briefing.recent_messages)
-        if read.answer == "records":
-            return asks.answer_asks(db, read, as_of, staff_text, names=names, recent=recent)
-        if read.answer == "event_stock":
-            return event_stock.answer(loaded.stock_check, read.event_names, read.sku)
-        if read.answer == "prepare":
-            fixed_plan, omitted = _build_plan(loaded.inputs, as_of)
-            return answers.answer_prepare(fixed_plan, omitted)
-        if read.answer == "why_amount":
-            return answers.answer_question(db, "why_amount", as_of, inputs=loaded.inputs, sku=read.sku, staff_text=staff_text)
-        if read.answer in ("offer_recipients", "progress"):
-            return answers.answer_question(db, read.answer, as_of, inputs=loaded.inputs)
-        if read.answer == "change":
-            return changes.answer_changes(db, goal["id"], read.change_requests)
-        if read.answer == "point_to_button":
-            return answers.point_to_button(read.button)
-        if read.answer == "ask_what_meant":
-            return asks.question_reply(read)
-        if read.answer == "talk":
-            return asks.talk_reply(read, names)
     except Exception:
         log.warning("Team chat read failed; using the snapshot path", exc_info=True)
+        return None
+    names, staff_text = loaded.briefing.names, goal.get("staff_text") or ""
+    recent = " ".join(f"{m.get('staff_text') or ''} {m.get('reply') or ''}" for m in loaded.briefing.recent_messages)
+    if read.answer == "records":
+        return asks.answer_asks(db, read, as_of, staff_text, names=names, recent=recent)
+    if read.answer == "event_stock":
+        return event_stock.answer(loaded.stock_check, read.event_names, read.sku)
+    if read.answer == "prepare":
+        fixed_plan, omitted = _build_plan(loaded.inputs, as_of)
+        return answers.answer_prepare(fixed_plan, omitted)
+    if read.answer == "why_amount":
+        return answers.answer_question(db, "why_amount", as_of, inputs=loaded.inputs, sku=read.sku, staff_text=staff_text)
+    if read.answer in ("offer_recipients", "progress"):
+        return answers.answer_question(db, read.answer, as_of, inputs=loaded.inputs)
+    if read.answer == "change":
+        return changes.answer_changes(db, goal["id"], read.change_requests)
+    if read.answer == "point_to_button":
+        return answers.point_to_button(read.button)
+    if read.answer == "ask_what_meant":
+        return asks.question_reply(read, names)
+    if read.answer == "talk":
+        return asks.talk_reply(read, names)
     return None
 
 

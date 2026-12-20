@@ -1,9 +1,10 @@
 from dataclasses import dataclass
 from datetime import date
+from difflib import SequenceMatcher
 import re
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from geco_bot.db import Database
 from geco_bot.team import agents, answers, changes, lookups, snapshot, topics
@@ -14,7 +15,12 @@ MAX_LINKS = 2
 MAX_RECENT = 6
 MAX_REPLY_ECHO = 200
 MAX_CHOICES = 4
-MIN_GRAM_CHARS = 3
+MAX_SPLIT = 3
+MAX_EVENT_NAMES = 5
+MAX_QUESTION_CHARS = 200
+READ_LIMITS = {"question": MAX_QUESTION_CHARS, "event_names": MAX_EVENT_NAMES, "change_requests": changes.MAX_CARDS_PER_REPLY}
+MIN_CLOSE_CHARS = 4
+CLOSE_RATIO = 0.8
 SKIP_WORDS = frozenset({"the", "and", "of", "for", "with", "co", "ltd", "inc", "pack", "large", "small"})
 NUMBER_WORDS = frozenset(
     "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty thirty forty fifty sixty seventy eighty ninety hundred thousand million billion dozen".split()
@@ -24,6 +30,11 @@ NOT_IN_RECORDS = "I don't have that in our records."
 EXAMPLE_TOPICS = ("low_stock", "open_questions", "brief_today")
 NO_ANSWER_KEYS = ("cannot_help",)
 LOOKUP_WORDS = {"product": "that product", "account": "that Account", "sales": "those sales figures", "product_ranking": "that product ranking"}
+KEEP_EMPTY = {"product": ("sku", "category"), "account": ("account",), "category": ("category",)}
+GROUPS = {"sku": "product", "account": "account", "category": "category"}
+BUSINESS_STEMS = ("stock", "order", "sale", "price", "cost", "deliver", "offer", "supplier", "customer", "buyer", "account", "product", "payment", "paid", "invoice", "open", "close", "busy")
+UNCLEAR_PART = "I could not tell what to look up for another part of your question. Please ask it again on its own."
+CUT_OFF = "I answered the first three parts. Please ask the rest again."
 NOUNS = {"sku": "product", "account": "Account", "category": "category"}
 ASK_FIELDS = (("sku", ("product", "sales")), ("account", ("account", "product", "sales")), ("category", ("sales",)))
 REQUIRED_FIELD = {"product": "sku", "account": "account"}
@@ -59,11 +70,16 @@ class ChatRead(BaseModel):
     answer: Literal["records", "talk", "not_in_records", "event_stock", "prepare", "why_amount", "offer_recipients", "progress", "change", "point_to_button", "ask_what_meant"]
     asks: list[lookups.Ask] = Field(default_factory=list)
     talk: str | None = None
-    question: str | None = None
-    event_names: list[str] = Field(default_factory=list)
+    question: str | None = Field(default=None, max_length=MAX_QUESTION_CHARS)
+    event_names: list[str] = Field(default_factory=list, max_length=MAX_EVENT_NAMES)
     sku: str | None = None
     button: Literal["Do all", "Approve", "Reject"] | None = None
-    change_requests: list[changes.ChangeProposal] = Field(default_factory=list)
+    change_requests: list[changes.ChangeProposal] = Field(default_factory=list, max_length=changes.MAX_CARDS_PER_REPLY)
+
+    @field_validator("question", "event_names", "change_requests", mode="before")
+    @classmethod
+    def _cut_down(cls, value, info):
+        return value[: READ_LIMITS[info.field_name]] if isinstance(value, (str, list)) else value
 
 
 @dataclass(frozen=True)
@@ -129,25 +145,35 @@ def read_message(db: Database, goal: dict, as_of: date, data) -> ChatRead:
 
 def _items(names: Names, field: str) -> list[tuple[str, str, list[str]]]:
     if field == "sku":
-        return [(p["sku"], p["name"], [p["name"], *p["aliases"]]) for p in names.products]
+        return [(p["sku"], p["name"], [p["name"], *p["aliases"], p["sku"]]) for p in names.products]
     if field == "account":
         return [(a, a, [a]) for a in names.accounts]
-    return [(c, c.replace("_", " "), [c]) for c in names.categories]
+    return [(c, c.replace("_", " "), [c.replace("_", " ")]) for c in names.categories]
+
+
+def _words(term: str) -> list[str]:
+    return lookups.NORMALISE(term).split()
 
 
 def _grams(term: str) -> set[str]:
-    words = [w for w in lookups.NORMALISE(term).split() if w not in SKIP_WORDS and len(w) >= MIN_GRAM_CHARS and w.isalpha()]
-    return {" ".join(words[i:j]) for i in range(len(words)) for j in range(i + 1, len(words) + 1)}
+    words = _words(term)
+    return {" ".join(words[i:j]) for i in range(len(words)) for j in range(i + 2, len(words) + 1) if not set(words[i:j]) <= SKIP_WORDS}
 
 
-def _named(text: str, items: list[tuple[str, str, list[str]]]) -> list[str]:
+def _named(text: str, items: list[tuple[str, str, list[str]]], *, parts: bool = True) -> list[str]:
     owners: dict[str, set[str]] = {}
     for key, _, terms in items:
-        for gram in set().union(*(_grams(t) for t in terms)) | {lookups.NORMALISE(key)}:
-            owners.setdefault(gram, set()).add(key)
+        for term in terms:
+            for gram in {" ".join(_words(term)), *(_grams(term) if parts else ())}:
+                owners.setdefault(gram, set()).add(key)
     padded = f" {lookups.NORMALISE(text)} "
-    hit = {next(iter(keys)) for gram, keys in owners.items() if len(keys) == 1 and f" {gram} " in padded}
-    return [key for key, _, _ in items if key in hit]
+    first: dict[str, int] = {}
+    for gram, keys in owners.items():
+        at = padded.find(f" {gram} ") if gram and len(keys) == 1 else -1
+        if at >= 0:
+            key = next(iter(keys))
+            first[key] = min(at, first.get(key, at))
+    return sorted(first, key=first.get)
 
 
 def _resolve(items: list[tuple[str, str, list[str]]], value: str | None) -> str | None:
@@ -155,25 +181,60 @@ def _resolve(items: list[tuple[str, str, list[str]]], value: str | None) -> str 
     return next((key for key, label, _ in items if wanted and wanted in (lookups.NORMALISE(key), lookups.NORMALISE(label))), None)
 
 
+def _close(text: str, terms: list[str]) -> bool:
+    heard = [w for w in _words(text) if len(w) >= MIN_CLOSE_CHARS]
+    return any(SequenceMatcher(None, h, w).ratio() >= CLOSE_RATIO for term in terms for w in _words(term) for h in heard)
+
+
+def _only_word_of(text: str, items: list[tuple[str, str, list[str]]]) -> set[str]:
+    owners: dict[str, set[str]] = {}
+    for key, _, terms in items:
+        for word in {w for term in terms for w in _words(term) if len(w) >= MIN_CLOSE_CHARS and w.isalpha() and w not in SKIP_WORDS}:
+            owners.setdefault(word, set()).add(key)
+    return {next(iter(keys)) for word in set(_words(text)) if len(keys := owners.get(word, ())) == 1}
+
+
+def _carried(out: list[lookups.Ask | str], field: str, items: list[tuple[str, str, list[str]]]) -> set[str]:
+    return {key for ask in out if isinstance(ask, lookups.Ask) and (key := _resolve(items, getattr(ask, field)))}
+
+
 def _complete(asked: list[lookups.Ask], text: str, recent: str, names: Names) -> list[lookups.Ask | str]:
     out: list[lookups.Ask | str] = list(asked)
     for field, kinds in ASK_FIELDS:
         items = _items(names, field)
         labels = {key: label for key, label, _ in items}
-        here, seen = _named(text, items), set(_named(f"{text} {recent}", items))
+        terms = {key: found for key, _, found in items}
+        parts = field != "category"
+        here, before = _named(text, items, parts=parts), set(_named(recent, items, parts=parts))
         for index, ask in enumerate(out):
-            if isinstance(ask, str) or ask.about not in kinds:
+            key = _resolve(items, getattr(ask, field)) if isinstance(ask, lookups.Ask) and ask.about in kinds else None
+            if key is None or key in here:
                 continue
-            value = getattr(ask, field)
-            if _resolve(items, value) in seen:
+            others = [k for k in here if k != key]
+            if len(others) == 1:
+                out[index] = ask.model_copy(update={field: others[0]})
+            elif _close(text, terms[key]):
                 continue
-            filled = bool((value or "").strip())
-            if len(here) == 1:
-                out[index] = ask.model_copy(update={field: here[0]})
-            elif here:
-                out[index] = f"Which {NOUNS[field]} do you mean: {', '.join(labels[k] for k in here[:MAX_CHOICES])}?"
-            elif filled:
+            elif len(only := _only_word_of(text, items) - {key}) == 1:
+                out[index] = ask.model_copy(update={field: next(iter(only))})
+            elif key not in before:
                 out[index] = f"Which {NOUNS[field]} do you mean?"
+        carried = _carried(out, field, items)
+        empty = [i for i, ask in enumerate(out) if isinstance(ask, lookups.Ask) and ask.about in kinds and not (getattr(ask, field) or "").strip()]
+        if not here or carried & set(here):
+            continue
+        if len(here) == 1:
+            for index in empty:
+                if field not in KEEP_EMPTY.get(out[index].group_by, ()):
+                    out[index] = out[index].model_copy(update={field: here[0]})
+        elif len(here) > MAX_SPLIT:
+            for index in empty:
+                out[index] = f"Which {NOUNS[field]} do you mean: {', '.join(labels[k] for k in here[:MAX_CHOICES])}?"
+        else:
+            for index in reversed(empty):
+                ask = out[index]
+                group = "total" if ask.group_by == GROUPS[field] else ask.group_by
+                out[index : index + 1] = [ask.model_copy(update={field: key, "group_by": group}) for key in here]
     return out
 
 
@@ -203,12 +264,14 @@ def records_view(parts: list[topics.LookupAnswer]) -> dict:
 
 
 def answer_asks(db: Database, read: ChatRead, as_of: date, staff_text: str, *, names: Names | None = None, recent: str = "") -> tuple[str, dict] | None:
-    completed = _complete(read.asks[:MAX_ASKS], staff_text, recent, names if names is not None else load_names(db))
-    ready = [ask for ask in completed if _answerable(ask)]
+    completed = _complete(list(read.asks), staff_text, recent, names if names is not None else load_names(db))
+    kept = completed[:MAX_ASKS]
+    ready = [ask for ask in kept if _answerable(ask)]
     if not ready:
         return None
     parts = [_lookup(db, ask, as_of) for ask in ready]
-    return "\n\n".join(part.text for part in parts), records_view(parts)
+    notes = [CUT_OFF] if len(completed) > MAX_ASKS else [UNCLEAR_PART] if len(ready) < len(kept) else []
+    return "\n\n".join([part.text for part in parts] + notes), records_view(parts)
 
 
 def mentions_a_name(text: str, names: Names) -> bool:
@@ -216,15 +279,19 @@ def mentions_a_name(text: str, names: Names) -> bool:
     return any(_named(text, items) for items in groups)
 
 
+def _plain(words: str, names: Names | None, *, business: bool) -> bool:
+    tokens = _words(words)
+    return bool(tokens) and not re.search(r"\d", words) and not NUMBER_WORDS & set(tokens) and not (names and mentions_a_name(words, names)) and not (business and any(t.startswith(BUSINESS_STEMS) for t in tokens))
+
+
 def talk_reply(read: ChatRead, names: Names) -> tuple[str, dict]:
     words = agents.sanitize_prompt_name(read.talk) if read.talk else ""
-    safe = bool(words) and not re.search(r"\d", words) and not NUMBER_WORDS & set(lookups.NORMALISE(words).split()) and not mentions_a_name(words, names)
-    return (words if safe else TALK_FALLBACK), {**answers.empty_advice_view(), "key": "talk", "links": [], "follow_ups": []}
+    return (words if _plain(words, names, business=True) else TALK_FALLBACK), {**answers.empty_advice_view(), "key": "talk", "links": [], "follow_ups": []}
 
 
-def question_reply(read: ChatRead) -> tuple[str, dict]:
+def question_reply(read: ChatRead, names: Names | None = None) -> tuple[str, dict]:
     question = agents.sanitize_prompt_name(read.question) if read.question else ""
-    if not question:
+    if not _plain(question, names, business=False):
         return answers.ask_what_meant()
     return question[:MAX_REPLY_ECHO], {**answers.empty_advice_view(), "key": "ask_what_meant", "links": [], "follow_ups": []}
 
