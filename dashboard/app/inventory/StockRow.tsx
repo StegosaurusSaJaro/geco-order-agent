@@ -87,7 +87,7 @@ export function StockRow({
                 key={event.id}
                 variant="secondary"
                 title={event.name}
-                className="min-w-0 max-w-full sm:max-w-[200px] justify-start font-normal text-muted-foreground"
+                className="min-w-0 max-w-full justify-start font-normal text-muted-foreground"
               >
                 <span className="truncate">{event.name}</span>
               </Badge>
