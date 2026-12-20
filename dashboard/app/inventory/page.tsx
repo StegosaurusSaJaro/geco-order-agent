@@ -15,9 +15,11 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
+import { buildForecastEvents, type EventRow } from '@/lib/events';
 import { one } from '@/lib/format';
 import { pageWindow, parsePage, slicePage } from '@/lib/pagination';
 import { requireUser } from '@/lib/supabase';
+import { EventBanner } from './EventBanner';
 import { InventoryFilters } from './InventoryFilters';
 import { StockRow } from './StockRow';
 
@@ -92,16 +94,22 @@ async function InventoryContent({
   category: string;
   q: string;
 }) {
-  const [{ data, error }, { data: sentOrdersData }] = await Promise.all([
-    supabase
-      .from('products')
-      .select(
-        'sku, name, category, unit_code, list_price, stock_qty, units_of_measure(name)'
-      )
-      .eq('active', true)
-      .order('sku', { ascending: true }),
-    supabase.from('supplier_orders').select('id').eq('status', 'sent'),
-  ]);
+  const [{ data, error }, { data: sentOrdersData }, { data: eventsData, error: eventsError }] =
+    await Promise.all([
+      supabase
+        .from('products')
+        .select(
+          'sku, name, category, unit_code, list_price, stock_qty, units_of_measure(name)'
+        )
+        .eq('active', true)
+        .order('sku', { ascending: true }),
+      supabase.from('supplier_orders').select('id').eq('status', 'sent'),
+      supabase
+        .from('events')
+        .select(
+          'id, name, sales_rise_from, sales_rise_to, multiplier, affected_skus'
+        ),
+    ]);
 
   const sentOrderIds = ((sentOrdersData ?? []) as SentOrderRow[]).map(
     (order) => order.id
@@ -138,6 +146,11 @@ async function InventoryContent({
       return a.sku.localeCompare(b.sku);
     });
 
+  const activeSkuSet = new Set(allProducts.map((product) => product.sku));
+  const { activeEvents, eventsBySku } = eventsError
+    ? { activeEvents: [], eventsBySku: new Map<string, { id: number; name: string }[]>() }
+    : buildForecastEvents((eventsData ?? []) as EventRow[], activeSkuSet);
+
   const needle = q.toLowerCase();
   const filtered = allProducts.filter((product) => {
     if (category && product.category !== category) return false;
@@ -167,6 +180,8 @@ async function InventoryContent({
             : `${allProducts.length} active ${allProducts.length === 1 ? 'product' : 'products'} · Whole packs only`}
         </p>
       </div>
+
+      <EventBanner events={activeEvents} loadError={Boolean(eventsError)} />
 
       <InventoryFilters
         category={category}
@@ -229,6 +244,7 @@ async function InventoryContent({
                     <StockRow
                       sku={product.sku}
                       name={product.name}
+                      events={eventsBySku.get(product.sku) ?? []}
                       categoryLabel={product.categoryLabel}
                       unitCode={product.unitCode}
                       unitName={product.unitName}

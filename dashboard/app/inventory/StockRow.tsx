@@ -13,6 +13,7 @@ import { updateStockAction, type StockUpdateState } from './actions';
 type StockRowProps = {
   sku: string;
   name: string;
+  events: readonly { id: number; name: string }[];
   categoryLabel: string;
   unitCode: string;
   unitName: string | null;
@@ -24,6 +25,7 @@ type StockRowProps = {
 export function StockRow({
   sku,
   name,
+  events,
   categoryLabel,
   unitCode,
   unitName,
@@ -77,7 +79,21 @@ export function StockRow({
         {sku}
       </TableCell>
       <TableCell className="pl-3 md:pl-2 whitespace-normal md:min-w-[160px] font-medium">
-        {name}
+        <div>{name}</div>
+        {events.length > 0 ? (
+          <div className="mt-1 flex w-0 min-w-full flex-wrap gap-1">
+            {events.map((event) => (
+              <Badge
+                key={event.id}
+                variant="secondary"
+                title={event.name}
+                className="min-w-0 max-w-full justify-start font-normal text-muted-foreground"
+              >
+                <span className="truncate">{event.name}</span>
+              </Badge>
+            ))}
+          </div>
+        ) : null}
       </TableCell>
       <TableCell className="hidden md:table-cell text-sm text-muted-foreground">
         {categoryLabel}
