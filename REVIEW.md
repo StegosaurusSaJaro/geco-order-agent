@@ -52,7 +52,7 @@ Changes to row policies, grants, `security definer` functions or sign-in are Hig
 ## Merging and re-syncs
 
 - A branch does not have to be up to date with `capstone` to merge. CI runs on every push to `capstone`; a red run there is fixed before the next merge.
-- Merging `capstone` into a PR keeps its earlier verdict when CI passes on the new head and no file the PR changes was also changed on `capstone` since that verdict. Otherwise the gate reruns and the verdict is redone. This replaces the maintainer's rule that a gate run holds only for one head and base SHA.
+- Merging `capstone` into a PR keeps its earlier verdict when CI passes on the new head and no file the PR changes was also changed on `capstone` since that verdict. Otherwise the gate reruns and the verdict is redone. This matches the maintainer's setup (rule 7).
 
 ## When no model qualifies to verify
 
