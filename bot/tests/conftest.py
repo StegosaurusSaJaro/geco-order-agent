@@ -4,6 +4,7 @@ import socket
 import subprocess
 import tempfile
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 import psycopg
@@ -54,14 +55,24 @@ def server():
         shutil.rmtree(temp, ignore_errors=True)
 
 
-@pytest.fixture
-def db(server):
+@contextmanager
+def fresh_database(server):
     name = "t_" + uuid.uuid4().hex[:12]
     with psycopg.connect(f"{server}/postgres", autocommit=True) as conn:
         conn.execute(f"create database {name} template {TEMPLATE_DB}")
     database = Database(f"{server}/{name}")
-    yield database
-    database.close()
+    try:
+        yield database
+    finally:
+        database.close()
+        with psycopg.connect(f"{server}/postgres", autocommit=True) as conn:
+            conn.execute(f"drop database if exists {name} with (force)")
+
+
+@pytest.fixture
+def db(server):
+    with fresh_database(server) as database:
+        yield database
 
 
 @pytest.fixture(autouse=True)

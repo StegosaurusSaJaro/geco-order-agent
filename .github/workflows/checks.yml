@@ -2,7 +2,7 @@ name: checks
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, edited]
+    types: [opened, synchronize, reopened]
     branches: [capstone, main]
   push:
     branches: [capstone, main]
@@ -15,7 +15,43 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      bot: ${{ steps.areas.outputs.bot }}
+      database: ${{ steps.areas.outputs.database }}
+      dashboard: ${{ steps.areas.outputs.dashboard }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Find the areas this change touches
+        id: areas
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" != "pull_request" ]; then
+            printf 'bot=true\ndatabase=true\ndashboard=true\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed=$(git diff --name-only HEAD^1 HEAD)
+          removed_pages=$(git diff --name-only --no-renames --diff-filter=D HEAD^1 HEAD | grep -E '^dashboard/app/.*page\.tsx$' || true)
+          workflows='^\.github/workflows/'
+          touches() { grep -qE "$1|$workflows" <<< "$changed" && echo true || echo false; }
+          bot=$(touches '^(bot|supabase)/')
+          if [ -n "$removed_pages" ]; then bot=true; fi
+          {
+            echo "bot=$bot"
+            echo "database=$(touches '^(supabase/|scripts/check-db\.ps1$)')"
+            echo "dashboard=$(touches '^dashboard/')"
+          } >> "$GITHUB_OUTPUT"
+          echo "$changed"
+
   bot:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.bot == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
@@ -32,6 +68,8 @@ jobs:
         run: PG_BIN="$(pg_config --bindir)" uv run --frozen pytest -q
 
   database:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.database == 'true') }}
     runs-on: windows-2025
     timeout-minutes: 15
     steps:
@@ -45,6 +83,8 @@ jobs:
           ./scripts/check-db.ps1
 
   dashboard:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.dashboard == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     defaults:
